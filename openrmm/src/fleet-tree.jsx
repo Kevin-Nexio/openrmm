@@ -1,6 +1,6 @@
 /* Shared Client > Site > device projection. Input is already authorized,
    filtered and sorted by the screen. Never build branches from fleet totals. */
-function fleetTreeRows(rows, orgOf, idOf, closed = {}) {
+function fleetTreeRows(rows, orgOf, idOf, closed = {}, opts = {}) {
   const clients = new Map();
   for (const row of rows) {
     const org = orgOf(row) || {};
@@ -9,24 +9,34 @@ function fleetTreeRows(rows, orgOf, idOf, closed = {}) {
     const clientUnavailable = !org.client_id && !!org.site_id;
     const clientKey = 'client:' + (org.client_id || (clientUnavailable ? 'unavailable' : 'unassigned'));
     const siteKey = 'site:' + (org.site_id || 'unassigned:' + clientKey);
+    const clientLabel = org.client?.trim();
+    const siteLabel = org.site?.trim();
     if (!clients.has(clientKey)) clients.set(clientKey, {
-      kind: 'client', key: clientKey, name: org.client?.trim() || t(org.client_id || clientUnavailable ? 'fleetTree.unknownClient' : 'fleetTree.noClient'), sites: new Map(), count: 0,
+      kind: 'client', key: clientKey, fallback: !org.client_id || !clientLabel,
+      name: clientLabel || t(org.client_id || clientUnavailable ? 'fleetTree.unknownClient' : 'fleetTree.noClient'),
+      sites: new Map(), count: 0,
     });
     const client = clients.get(clientKey);
     if (!client.sites.has(siteKey)) client.sites.set(siteKey, {
-      kind: 'site', key: siteKey, name: org.site?.trim() || t(org.site_id ? 'fleetTree.unknownSite' : 'fleetTree.noSite'), rows: [], count: 0,
+      kind: 'site', key: siteKey, fallback: !org.site_id || !siteLabel,
+      name: siteLabel || t(org.site_id ? 'fleetTree.unknownSite' : 'fleetTree.noSite'),
+      rows: [], count: 0,
     });
     const site = client.sites.get(siteKey);
     site.rows.push({ kind: 'agent', key: 'agent:' + idOf(row), row });
     client.count++; site.count++;
   }
-  const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true }) || a.key.localeCompare(b.key);
+  const byName = (dir) => (a, b) => {
+    if (a.fallback !== b.fallback) return a.fallback ? 1 : -1;
+    const compared = a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true }) || a.key.localeCompare(b.key);
+    return (dir === 'desc' ? -1 : 1) * compared;
+  };
   const out = [];
-  for (const client of [...clients.values()].sort(byName)) {
+  for (const client of [...clients.values()].sort(byName(opts.clientDir))) {
     const expanded = !closed[client.key];
     out.push({ kind: client.kind, key: client.key, name: client.name, count: client.count, expanded });
     if (!expanded) continue;
-    for (const site of [...client.sites.values()].sort(byName)) {
+    for (const site of [...client.sites.values()].sort(byName(opts.siteDir))) {
       const expanded = !closed[site.key];
       out.push({ kind: site.kind, key: site.key, name: site.name, count: site.count, expanded });
       if (expanded) out.push(...site.rows);
@@ -55,7 +65,10 @@ function useFleetTree(screen, available, search) {
     try { localStorage.setItem(storageKey, value); } catch (e) {}
   };
   const toggle = (key) => {
-    if (query) setSearched((s) => ({ query, closed: { ...(s.query === query ? s.closed : {}), [key]: !closed[key] } }));
+    if (query) setSearched((s) => {
+      const cur = s.query === query ? s.closed : {};
+      return { query, closed: { ...cur, [key]: !cur[key] } };
+    });
     else setManual((s) => ({ ...s, [key]: !s[key] }));
   };
   return { mode, setMode, closed, toggle, available };
@@ -70,10 +83,10 @@ function FleetViewChoice({ tree }) {
 }
 
 function FleetGroupRow({ node, colSpan, onToggle }) {
-  return <tr data-fleet-group={node.key} className="bg-elevated/50 border-b border-line">
+  return <tr data-fleet-group={node.key} className="bg-elevated border-b border-line">
     <td colSpan={colSpan} className={node.kind === 'site' ? 'ps-8 pe-4 py-1.5' : 'px-4 py-2'}>
       <button type="button" aria-expanded={node.expanded} onClick={(event) => { event.stopPropagation(); onToggle(node.key); }}
-        className="inline-flex items-center gap-2 text-[12.5px] font-medium text-ink hover:text-brandhi">
+        className="w-full text-left inline-flex items-center gap-2 text-[12.5px] font-medium text-ink hover:text-brandhi">
         <Icon name={node.expanded ? 'chevdown' : 'chevright'} size={12} />
         <span className="text-faint text-[11px]">{t(node.kind === 'client' ? 'devices.col.client' : 'devices.col.site')}</span>
         <span>{node.name}</span><span className="text-faint tabular">{tn('devices.agentCount', node.count)}</span>

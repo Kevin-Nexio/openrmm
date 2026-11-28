@@ -94,7 +94,7 @@ function PatchesScreen({ navigate }) {
 // Keep the API order for ties and missing values last in either direction.
 // Sort actual counts and timestamps, never their formatted display strings.
 function complianceRows(data, search, sort) {
-  const needle = search.toLowerCase();
+  const needle = search.trim().toLowerCase();
   const values = {
     hostname: (r) => r.hostname, description: (r) => r.description, os: (r) => r.os,
     status: (r) => r.status ? t('comp.' + r.status) : null,

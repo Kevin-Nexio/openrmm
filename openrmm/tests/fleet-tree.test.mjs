@@ -73,7 +73,7 @@ test('projection uses stable IDs for duplicate labels, counts only its inputs an
   assert.equal(result.find((n) => n.key === 'site:s1').count, 2);
   assert.ok(result.find((n) => n.key === 'client:missing-client').name.includes('unknownClient'));
   assert.ok(result.find((n) => n.key === 'site:missing-site').name.includes('unknownSite'));
-  assert.deepEqual(result.filter((n) => n.kind === 'agent').map((n) => n.key), ['agent:none', 'agent:missing', 'agent:2', 'agent:3', 'agent:10']);
+  assert.deepEqual(result.filter((n) => n.kind === 'agent').map((n) => n.key), ['agent:2', 'agent:3', 'agent:10', 'agent:none', 'agent:missing']);
   assert.deepEqual(ui.projection(input.slice(1, 3), (r) => r, (r) => r.id).filter((n) => n.kind === 'client').map((n) => n.key), ['client:a']);
 });
 function queriesRefresh(ui, screen) {
@@ -167,4 +167,46 @@ test('a legacy compliance response with labels but no IDs remains flat', () => {
   assert.equal(ui.find((n) => n.props['data-fleet-group']).length, 0);
   assert.equal(ui.button('fleetTree.tree'), undefined);
   ui.search('acme'); assert.equal(ui.rows().length, 3, 'authorized labels remain searchable');
+});
+
+test('group rows use a generated background token and full-width toggle button', () => {
+  const ui = harness('devices');
+  const row = ui.group('client:c1');
+  assert.ok(row.props.className.split(/\s+/).includes('bg-elevated'));
+  assert.ok(!row.props.className.includes('bg-elevated/50'), 'dormant Tailwind opacity token renders transparent');
+  const btn = ui.find((n) => n.type === 'tr' && n.props['data-fleet-group'] === 'client:c1')[0].children[0].children[0];
+  assert.ok(btn.props.className.split(/\s+/).includes('w-full'));
+});
+
+test('Devices dropdown filters temporarily expand collapsed branches and whitespace search is ignored', () => {
+  const ui = harness('devices');
+  ui.toggle('client:c2');
+  assert.deepEqual(ui.rows(), ['two', 'ten', 'none']);
+  // Whitespace-only query keeps rows visible and preserves manual collapse.
+  ui.search('   ');
+  assert.deepEqual(ui.rows(), ['two', 'ten', 'none']);
+  ui.search('');
+  // Selecting status=offline temporarily expands collapsed client:c2.
+  const selects = ui.find((n) => n.type === 'Select');
+  const statusSelect = selects.find((s) => s.props.value === 'all' && s.children.flat(Infinity).some((c) => c?.props?.value === 'offline'));
+  statusSelect.props.onChange({ target: { value: 'offline' } }); ui.render();
+  assert.deepEqual(ui.rows(), ['other']);
+  assert.equal(ui.expanded('client:c2'), true);
+  // Clearing the dropdown restores manual collapse.
+  const statusSelectActive = ui.find((n) => n.type === 'Select').find((s) => s.props.value === 'offline');
+  statusSelectActive.props.onChange({ target: { value: 'all' } }); ui.render();
+  assert.deepEqual(ui.rows(), ['two', 'ten', 'none']);
+  assert.equal(ui.expanded('client:c2'), false);
+});
+
+test('Devices Client sort header reverses client branch order while keeping unassigned last', () => {
+  const ui = harness('devices');
+  ui.queries['clients-all'].clients = [{ id: 'c1', name: 'Alpha' }, { id: 'c2', name: 'Zeta' }];
+  ui.render();
+  const clientOrder = () => ui.find((n) => n.type === 'tr' && String(n.props['data-fleet-group'] || '').startsWith('client:')).map((n) => n.props['data-fleet-group']);
+  assert.deepEqual(clientOrder(), ['client:c1', 'client:c2', 'client:unassigned']);
+  ui.click('devices.col.client'); // asc
+  assert.deepEqual(clientOrder(), ['client:c1', 'client:c2', 'client:unassigned']);
+  ui.click('devices.col.client'); // desc
+  assert.deepEqual(clientOrder(), ['client:c2', 'client:c1', 'client:unassigned']);
 });

@@ -129,17 +129,20 @@ function DevicesScreen({ navigate }) {
   const groups = canSeeOrg ? groupsQ.data?.groups || [] : [];
   const sites = canSeeOrg ? sitesQ.data?.sites || [] : [];
   const clients = canSeeOrg ? clientsQ.data?.clients || [] : [];
-  const siteName = (id) => sites.find((s) => s.id === id)?.name || '—';
-  const clientOfSite = (id) => sites.find((s) => s.id === id)?.client_id || '';
+  const siteById = new Map(sites.map((s) => [s.id, s]));
+  const clientById = new Map(clients.map((c) => [c.id, c]));
+  const groupById = new Map(groups.map((g) => [g.id, g]));
+  const siteName = (id) => siteById.get(id)?.name || '—';
+  const clientOfSite = (id) => siteById.get(id)?.client_id || '';
   // A device belongs to a client (company) through its site; unassigned devices
   // and sites whose client is gone both fall back to the em dash.
-  const clientName = (siteId) => clients.find((c) => c.id === clientOfSite(siteId))?.name || '—';
+  const clientName = (siteId) => clientById.get(clientOfSite(siteId))?.name || '—';
   // A department (device group) sits under a site; most devices have none.
-  const departmentName = (groupId) => (groupId && groups.find((g) => g.id === groupId)?.name) || '—';
+  const departmentName = (groupId) => (groupId && groupById.get(groupId)?.name) || '—';
 
-  const needle = q.toLowerCase();
+  const needle = q.trim().toLowerCase();
   const filtered = devices.filter((d) => {
-    if (q && !(d.hostname.toLowerCase().includes(needle) || (d.description || '').toLowerCase().includes(needle) || (canSeeOrg && [clientName(d.site_id), siteName(d.site_id)].some((name) => name !== '—' && name.toLowerCase().includes(needle))) || (d.logged_in_user || '').toLowerCase().includes(needle) || d.tags.some((tag) => tag.includes(needle)))) return false;
+    if (needle && !(d.hostname.toLowerCase().includes(needle) || (d.description || '').toLowerCase().includes(needle) || (canSeeOrg && [clientName(d.site_id), siteName(d.site_id)].some((name) => name !== '—' && name.toLowerCase().includes(needle))) || (d.logged_in_user || '').toLowerCase().includes(needle) || d.tags.some((tag) => tag.includes(needle)))) return false;
     if (userF === 'with' && !d.logged_in_user) return false;
     if (userF === 'none' && d.logged_in_user) return false;
     if (osF !== 'all' && window.osFamily(d.os) !== osF) return false;
@@ -161,11 +164,23 @@ function DevicesScreen({ navigate }) {
   const sortBy = (key) => setSort((s) => ({ key, dir: s.key === key && s.dir === 'asc' ? 'desc' : 'asc' }));
   const optionalCols = DEVICE_OPTIONAL_COLUMNS.map((key) => ({ key }));
   const visibleCount = 3 + DEVICE_OPTIONAL_COLUMNS.filter(shows).length;
-  const tree = window.FleetTree.use('devices', canSeeOrg && sites.length > 0, q);
-  const entries = tree.mode === 'tree' ? window.FleetTree.project(filtered, (d) => ({
-    site_id: d.site_id, site: sites.find((site) => site.id === d.site_id)?.name,
-    client_id: clientOfSite(d.site_id), client: clients.find((client) => client.id === clientOfSite(d.site_id))?.name,
-  }), (d) => d.id, tree.closed) : filtered.map((row) => ({ kind: 'agent', key: 'agent:' + row.id, row }));
+  const filterKey = [
+    needle,
+    osF !== 'all' ? 'os:' + osF : '',
+    statusF !== 'all' ? 'status:' + statusF : '',
+    roleF !== 'all' ? 'role:' + roleF : '',
+    userF !== 'all' ? 'user:' + userF : '',
+    canSeeOrg && clientF !== 'all' ? 'client:' + clientF : '',
+  ].filter(Boolean).join('|');
+  const tree = window.FleetTree.use('devices', canSeeOrg && sites.length > 0, filterKey);
+  const entries = tree.mode === 'tree' ? window.FleetTree.project(filtered, (d) => {
+    const site = siteById.get(d.site_id);
+    const client = site ? clientById.get(site.client_id) : null;
+    return { site_id: d.site_id, site: site?.name, client_id: site?.client_id || '', client: client?.name };
+  }, (d) => d.id, tree.closed, {
+    clientDir: sort.key === 'client' ? sort.dir : 'asc',
+    siteDir: sort.key === 'site' ? sort.dir : 'asc',
+  }) : filtered.map((row) => ({ kind: 'agent', key: 'agent:' + row.id, row }));
   // A sortable header cell (a render helper, not a component, so the header
   // keeps its focus across renders).
   const sortTh = (k, label, className = 'px-3') => (
