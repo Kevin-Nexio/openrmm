@@ -6,29 +6,29 @@ tag.
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-11-28
+
 ### Added
 
 - **Group devices and patch compliance by client, site, and department.** Both
   tables offer expandable organization groups (showing departments under sites
   that use them) and remember the chosen view. Search and filters open matching
   branches, and bulk scans include every matching device in collapsed groups.
+  The compliance report adds `client_id`, `site_id`, and `group_id` without
+  changing access scope. Thanks to Kevin-Nexio for the contribution in
+  [#320](https://github.com/openrmm-project/openrmm/pull/320).
 
-### Fixed
+### Security
 
 - **Recheck queued alert recipients before delivery.** Before each SMTP attempt,
   verify the current account, address, access, and subscriptions against the
   device scope and rule recorded when the message was queued. Queue all
   recipients and consume the pending incident transition in one transaction.
   Migration 044 adds optional delivery context and keeps old outbox rows.
+  Thanks to Kevin-Nexio for the contribution in
+  [#322](https://github.com/openrmm-project/openrmm/pull/322).
 
-- **A refused database password now says what usually causes it.** When
-  PostgreSQL refuses the server's password (SQLSTATE 28P01), the server log
-  adds that the bundled postgres container sets the password only when it
-  creates its data volume, so a volume left by an earlier install keeps that
-  install's password. `deploy/QUICKSTART.md` has a new Troubleshooting section
-  for it: how to confirm it, and how to start again on a new installation. It
-  also covers the first administrator's call failing on port 443 while Caddy
-  has not started ([#319](https://github.com/openrmm-project/openrmm/pull/319)).
+### Fixed
 
 - **Audit log: aligned filters and a two-line detail.**
   - **Filter bar:**
@@ -39,7 +39,23 @@ tag.
       dates.
   - **Detail column:** shows two lines. A longer detail gets an "Expand details"
     button that shows the rest in place. The CSV export still carries every
-    detail in full.
+    detail in full ([#332](https://github.com/openrmm-project/openrmm/pull/332)).
+- **Console OS labels show the product name instead of Go GOOS.** Devices and
+  reports now display `macOS`, `Windows`, and `Linux` rather than raw `darwin`
+  or lowercase identifiers. Thanks to ryantgrimes for the contribution in
+  [#329](https://github.com/openrmm-project/openrmm/pull/329).
+- **English placeholder and button in the macOS native chat window.** The
+  in-session chat window on macOS now uses `"Type a message…"` and `"Send"`,
+  matching Windows and Linux. Thanks to ryantgrimes for the contribution in
+  [#331](https://github.com/openrmm-project/openrmm/pull/331).
+- **A refused database password now says what usually causes it.** When
+  PostgreSQL refuses the server's password (SQLSTATE 28P01), the server log
+  adds that the bundled postgres container sets the password only when it
+  creates its data volume, so a volume left by an earlier install keeps that
+  install's password. `deploy/QUICKSTART.md` has a new Troubleshooting section
+  for it: how to confirm it, and how to start again on a new installation. It
+  also covers the first administrator's call failing on port 443 while Caddy
+  has not started ([#319](https://github.com/openrmm-project/openrmm/pull/319)).
 
 ### Changed
 
