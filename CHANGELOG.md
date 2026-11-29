@@ -6,6 +6,13 @@ tag.
 
 ## [Unreleased]
 
+### Added
+
+- **Group devices and patch compliance by client, site, and department.** Both
+  tables offer expandable organization groups (showing departments under sites
+  that use them) and remember the chosen view. Search and filters open matching
+  branches, and bulk scans include every matching device in collapsed groups.
+
 ### Fixed
 
 - **Recheck queued alert recipients before delivery.** Before each SMTP attempt,

@@ -26,6 +26,16 @@
   "mailtpl.sharedTestLimit": "The shared email test limit has been reached. Try again next hour.",
   "mailtpl.example": "Sample data only. Previewing does not save changes or send email.",
 
+  'fleetTree.view': 'View',
+  'fleetTree.flat': 'List',
+  'fleetTree.tree': 'Organization',
+  'fleetTree.noClient': 'No client',
+  'fleetTree.noSite': 'No site',
+  'fleetTree.noDepartment': 'No department',
+  'fleetTree.unknownClient': 'Client unavailable',
+  'fleetTree.unknownSite': 'Site unavailable',
+  'fleetTree.unknownDepartment': 'Department unavailable',
+
   // ---- navigation
   'nav.dashboard': 'Dashboard',
   'nav.chat': 'AI Chat',

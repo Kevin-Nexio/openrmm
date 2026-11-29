@@ -29,6 +29,16 @@
   "mailtpl.sharedTestLimit": "O limite de e-mails de teste do serviço compartilhado foi atingido. Tente novamente na próxima hora.",
   "mailtpl.example": "Apenas dados de exemplo. A prévia não salva alterações nem envia e-mails.",
 
+  'fleetTree.view': 'Visualização',
+  'fleetTree.flat': 'Lista',
+  'fleetTree.tree': 'Organização',
+  'fleetTree.noClient': 'Sem cliente',
+  'fleetTree.noSite': 'Sem local',
+  'fleetTree.noDepartment': 'Sem departamento',
+  'fleetTree.unknownClient': 'Cliente indisponível',
+  'fleetTree.unknownSite': 'Local indisponível',
+  'fleetTree.unknownDepartment': 'Departamento indisponível',
+
   'nav.dashboard': 'Painel',
   'nav.chat': 'Chat com IA',
   'nav.alerts': 'Alertas',

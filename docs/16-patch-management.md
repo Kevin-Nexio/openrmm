@@ -177,3 +177,21 @@ click it again to reverse the order. Counts sort numerically and last scans
 chronologically; empty values stay last in either direction. Row actions stay
 attached to the displayed device. The report API adds `description` to each
 row without changing existing fields or the caller’s access scope.
+
+The Organization view groups devices by their existing Client, Site and
+Department IDs. Sites show a Department level when at least one device in that
+site belongs to a department; sites with no departments list their devices
+directly under the site. The tree starts expanded when authorized organization
+metadata is available. List view remains available; the choice is stored per
+signed-in user and screen in this browser. No organization hierarchy or
+department assignment is changed.
+
+Column sorts apply within each branch in the tree; client, site and department
+branches sort by name, then ID, with unassigned and unavailable groups last.
+Counts reflect only authorized devices matching the current filters. Searching a
+hostname, description, client, site or department temporarily opens matching
+branches; clearing search restores manual expansion. Polling keeps the current
+expansion and selected device. Scan all includes every filtered device, even
+inside collapsed branches. The report adds `client_id`, `site_id` and `group_id`
+without changing its access scope. Devices uses a neutral list when the viewer
+lacks `clients.view` or organization metadata is unavailable.
