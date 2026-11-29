@@ -142,7 +142,7 @@ function DevicesScreen({ navigate }) {
 
   const needle = q.trim().toLowerCase();
   const filtered = devices.filter((d) => {
-    if (needle && !(d.hostname.toLowerCase().includes(needle) || (d.description || '').toLowerCase().includes(needle) || (canSeeOrg && [clientName(d.site_id), siteName(d.site_id)].some((name) => name !== '—' && name.toLowerCase().includes(needle))) || (d.logged_in_user || '').toLowerCase().includes(needle) || d.tags.some((tag) => tag.includes(needle)))) return false;
+    if (needle && !(d.hostname.toLowerCase().includes(needle) || (d.description || '').toLowerCase().includes(needle) || (canSeeOrg && [clientName(d.site_id), siteName(d.site_id), departmentName(d.group_id)].some((name) => name !== '—' && name.toLowerCase().includes(needle))) || (d.logged_in_user || '').toLowerCase().includes(needle) || d.tags.some((tag) => tag.includes(needle)))) return false;
     if (userF === 'with' && !d.logged_in_user) return false;
     if (userF === 'none' && d.logged_in_user) return false;
     if (osF !== 'all' && window.osFamily(d.os) !== osF) return false;
@@ -172,14 +172,21 @@ function DevicesScreen({ navigate }) {
     userF !== 'all' ? 'user:' + userF : '',
     canSeeOrg && clientF !== 'all' ? 'client:' + clientF : '',
   ].filter(Boolean).join('|');
-  const tree = window.FleetTree.use('devices', canSeeOrg && sites.length > 0, filterKey);
+  const tree = window.FleetTree.use('devices', canSeeOrg && (sites.length > 0 || groups.length > 0), filterKey);
   const entries = tree.mode === 'tree' ? window.FleetTree.project(filtered, (d) => {
-    const site = siteById.get(d.site_id);
+    const group = d.group_id ? groupById.get(d.group_id) : null;
+    const siteId = d.site_id || group?.site_id || '';
+    const site = siteId ? siteById.get(siteId) : null;
     const client = site ? clientById.get(site.client_id) : null;
-    return { site_id: d.site_id, site: site?.name, client_id: site?.client_id || '', client: client?.name };
+    return {
+      site_id: siteId, site: site?.name,
+      client_id: site?.client_id || '', client: client?.name,
+      group_id: d.group_id || '', department: group?.name,
+    };
   }, (d) => d.id, tree.closed, {
     clientDir: sort.key === 'client' ? sort.dir : 'asc',
     siteDir: sort.key === 'site' ? sort.dir : 'asc',
+    deptDir: sort.key === 'department' ? sort.dir : 'asc',
   }) : filtered.map((row) => ({ kind: 'agent', key: 'agent:' + row.id, row }));
   // A sortable header cell (a render helper, not a component, so the header
   // keeps its focus across renders).
@@ -255,7 +262,7 @@ function DevicesScreen({ navigate }) {
               if (entry.kind !== 'agent') return <window.FleetTree.GroupRow key={entry.key} node={entry} colSpan={visibleCount} onToggle={tree.toggle} />;
               const d = entry.row;
               return <tr key={entry.key} data-agent-id={d.id} onClick={() => setSelected(d.id)} className="cursor-pointer hover:bg-elevated/50 transition group">
-                <td className={tree.mode === 'tree' ? 'ps-12 pe-4 py-3' : 'px-4 py-3'}>
+                <td className={tree.mode === 'tree' ? (entry.depth === 3 ? 'ps-16 pe-4 py-3' : 'ps-12 pe-4 py-3') : 'px-4 py-3'}>
                   <div className="flex items-center gap-2.5">
                     <span className={cx('h-2 w-2 rounded-full shrink-0', d.status === 'online' ? 'bg-ok' : 'bg-bad')} />
                     <div className="text-[13px] font-medium text-ink truncate group-hover:text-brandhi transition-colors">{d.hostname}</div>

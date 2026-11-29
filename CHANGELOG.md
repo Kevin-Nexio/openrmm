@@ -8,8 +8,9 @@ tag.
 
 ### Added
 
-- **Group devices and patch compliance by client and site.** Both tables
-  offer expandable groups and remember the chosen view. Search opens matching
+- **Group devices and patch compliance by client, site, and department.** Both
+  tables offer expandable organization groups (showing departments under sites
+  that use them) and remember the chosen view. Search and filters open matching
   branches, and bulk scans include every matching device in collapsed groups.
 
 ### Fixed

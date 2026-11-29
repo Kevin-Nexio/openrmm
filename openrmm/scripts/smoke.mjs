@@ -56,8 +56,8 @@ const aiTask = { id: 'task-ai', agent_id: 'dev-1', name: 'AI cleanup task', shel
 // The fleet: who is logged in where (Devices ▸ Logged-in user), with a device
 // no one is logged in to and one offline with its last report.
 const fleet = [
-  { id: 'dev-1', site_id: 'site-main', hostname: 'SMOKE-PC', description: 'Smoke device', os: 'Linux', arch: 'amd64', version: '1.0.0', status: 'online', tags: [], last_seen: '2026-01-01T00:00:00Z', logged_in_user: 'ACME\\zoe', logged_in_user_since: '2026-01-01T00:00:00Z', last_boot_at: '2026-01-01T00:00:00Z' },
-  { id: 'dev-2', site_id: 'site-main', hostname: 'ALPHA-WS', description: '', os: 'windows', arch: 'amd64', version: '0.11.0', status: 'online', tags: [], last_seen: '2026-01-01T00:00:00Z', logged_in_user: 'AzureAD\\Ana', last_boot_at: '2025-12-01T00:00:00Z' },
+  { id: 'dev-1', site_id: 'site-main', group_id: 'dept-ops', hostname: 'SMOKE-PC', description: 'Smoke device', os: 'Linux', arch: 'amd64', version: '1.0.0', status: 'online', tags: [], last_seen: '2026-01-01T00:00:00Z', logged_in_user: 'ACME\\zoe', logged_in_user_since: '2026-01-01T00:00:00Z', last_boot_at: '2026-01-01T00:00:00Z' },
+  { id: 'dev-2', site_id: 'site-main', group_id: 'dept-ops', hostname: 'ALPHA-WS', description: '', os: 'windows', arch: 'amd64', version: '0.11.0', status: 'online', tags: [], last_seen: '2026-01-01T00:00:00Z', logged_in_user: 'AzureAD\\Ana', last_boot_at: '2025-12-01T00:00:00Z' },
   { id: 'dev-3', site_id: 'site-remote', hostname: 'BETA-SRV', description: '', os: 'windows', arch: 'amd64', version: '0.11.0', status: 'offline', tags: [], last_seen: '2025-12-31T00:00:00Z', logged_in_user: '' },
 ];
 
@@ -70,8 +70,8 @@ const deviceJobs = [
 // Patches > Compliance: descriptions belong to devices, counts sort as
 // numbers, and dates with offsets must be compared by their actual instant.
 const complianceRows = [
-  { agent_id: 'dev-1', client_id: 'client-north', client: 'Acme North', site_id: 'site-main', site: 'Primary', hostname: 'SMOKE-PC', description: 'Room 10', os: 'linux', status: 'critical', missing_total: 10, missing_security: 10, approved: 2, failed: 0, reboot_pending: false, last_scan: '2026-01-01T00:00:00Z' },
-  { agent_id: 'dev-2', client_id: 'client-north', client: 'Acme North', site_id: 'site-main', site: 'Primary', hostname: 'ALPHA-WS', description: 'Room 2', os: 'windows', status: 'at_risk', missing_total: 2, missing_security: 0, approved: 1, failed: 0, reboot_pending: false, last_scan: '2026-01-01T01:00:00+02:00' },
+  { agent_id: 'dev-1', client_id: 'client-north', client: 'Acme North', site_id: 'site-main', site: 'Primary', group_id: 'dept-ops', department: 'Operations', hostname: 'SMOKE-PC', description: 'Room 10', os: 'linux', status: 'critical', missing_total: 10, missing_security: 10, approved: 2, failed: 0, reboot_pending: false, last_scan: '2026-01-01T00:00:00Z' },
+  { agent_id: 'dev-2', client_id: 'client-north', client: 'Acme North', site_id: 'site-main', site: 'Primary', group_id: 'dept-ops', department: 'Operations', hostname: 'ALPHA-WS', description: 'Room 2', os: 'windows', status: 'at_risk', missing_total: 2, missing_security: 0, approved: 1, failed: 0, reboot_pending: false, last_scan: '2026-01-01T01:00:00+02:00' },
   { agent_id: 'dev-3', client_id: 'client-south', client: 'Acme South', site_id: 'site-remote', site: 'Remote site', hostname: 'BETA-SRV', description: '', os: 'windows', status: 'unknown', missing_total: 0, missing_security: 0, approved: 0, failed: 0, reboot_pending: false },
 ];
 
@@ -302,6 +302,7 @@ const server = createServer(async (req, res) => {
       if (pathname === '/api/alerts') return json(res, 200, { alerts: [] });
       if (pathname === '/api/sites') return json(res, 200, { sites: [{ id: 'site-main', client_id: 'client-north', name: 'Primary' }, { id: 'site-remote', client_id: 'client-south', name: 'Remote site' }] });
       if (pathname === '/api/clients') return json(res, 200, { clients: [{ id: 'client-north', name: 'Acme North' }, { id: 'client-south', name: 'Acme South' }] });
+      if (pathname === '/api/groups') return json(res, 200, { groups: [{ id: 'dept-ops', site_id: 'site-main', name: 'Operations' }] });
       if (pathname === '/api/chat/sessions') return json(res, 200, { sessions: [] });
       return json(res, 200, {});
     }
@@ -849,13 +850,19 @@ async function fleetTreeBrowserFlow() {
   const type = (input, text) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, text); input.dispatchEvent(new Event('input', { bubbles: true })); };
   const assert = (condition, message) => { if (!condition) throw new Error(message); };
   (await wait(() => button('Devices'))).click();
-  await wait(() => group('client:client-north'));
-  assert(ids() === 'dev-2,dev-1,dev-3', 'Initially expanded devices, sorted within their sites');
+  await wait(() => group('client:client-north') && group('dept:dept-ops'));
+  assert(!group('dept:unassigned:site:site-remote'), 'Sites without departments do not emit an empty department row');
+  assert(ids() === 'dev-2,dev-1,dev-3', 'Initially expanded devices, sorted within their departments');
+  group('dept:dept-ops').click();
+  await wait(() => ids() === 'dev-3');
+  const input = [...document.querySelectorAll('input')].find((el) => /search/i.test(el.placeholder || ''));
+  type(input, 'Operations'); await wait(() => ids() === 'dev-2,dev-1');
+  type(input, ''); await wait(() => ids() === 'dev-3');
+  group('dept:dept-ops').click(); await wait(() => ids() === 'dev-2,dev-1,dev-3');
   const site = group('site:site-main'); site.focus(); site.click();
   await wait(() => ids() === 'dev-3');
   assert(document.activeElement === site, 'Chevron retains focus');
   assert(!button('Inventory'), 'A group toggle does not open device details');
-  const input = [...document.querySelectorAll('input')].find((el) => /search/i.test(el.placeholder || ''));
   type(input, 'Smoke device'); await wait(() => ids() === 'dev-1');
   type(input, ''); await wait(() => ids() === 'dev-3');
   group('site:site-main').click(); await wait(() => ids() === 'dev-2,dev-1,dev-3');
@@ -869,9 +876,9 @@ async function fleetTreeBrowserFlow() {
   type(input, ''); await wait(() => ids() === 'dev-1,dev-2,dev-3');
   button('List').click(); await wait(() => !group('client:client-north'));
   assert(localStorage.getItem('rmm-fleet-view:user-1:devices') === 'flat', 'List choice is saved for this viewer');
-  button('Clients and sites').click(); await wait(() => group('client:client-north'));
+  button('Organization').click(); await wait(() => group('client:client-north') && group('dept:dept-ops'));
   (await wait(() => button('Patches'))).click();
-  await wait(() => document.querySelector('input[placeholder="Filter devices…"]') && group('site:site-main') && button('Missing', document.querySelector('thead')));
+  await wait(() => document.querySelector('input[placeholder="Filter devices…"]') && group('dept:dept-ops') && button('Missing', document.querySelector('thead')));
   button('Missing', document.querySelector('thead')).click(); await wait(() => ids() === 'dev-2,dev-1,dev-3');
   button('Missing', document.querySelector('thead')).click(); await wait(() => ids() === 'dev-1,dev-2,dev-3');
   group('site:site-main').click(); await wait(() => ids() === 'dev-3');

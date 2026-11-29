@@ -25,11 +25,13 @@
 
   'fleetTree.view': 'Paparan',
   'fleetTree.flat': 'Senarai',
-  'fleetTree.tree': 'Pelanggan dan tapak',
+  'fleetTree.tree': 'Organisasi',
   'fleetTree.noClient': 'Tiada pelanggan',
   'fleetTree.noSite': 'Tiada tapak',
+  'fleetTree.noDepartment': 'Tiada jabatan',
   'fleetTree.unknownClient': 'Pelanggan tidak tersedia',
   'fleetTree.unknownSite': 'Tapak tidak tersedia',
+  'fleetTree.unknownDepartment': 'Jabatan tidak tersedia',
 
   'nav.dashboard': "Papan pemuka",
   'nav.chat': "Sembang AI",

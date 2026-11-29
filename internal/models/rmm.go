@@ -628,6 +628,7 @@ type ComplianceRow struct {
 	OS            string     `json:"os"`
 	ClientID      string     `json:"client_id"`
 	SiteID        string     `json:"site_id"`
+	GroupID       string     `json:"group_id"`
 	Client        string     `json:"client"`
 	Site          string     `json:"site"`
 	Department    string     `json:"department"`

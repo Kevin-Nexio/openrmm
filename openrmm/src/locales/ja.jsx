@@ -25,11 +25,13 @@
 
   'fleetTree.view': '表示',
   'fleetTree.flat': '一覧',
-  'fleetTree.tree': 'クライアントとサイト',
+  'fleetTree.tree': '組織',
   'fleetTree.noClient': 'クライアントなし',
   'fleetTree.noSite': 'サイトなし',
+  'fleetTree.noDepartment': '部門なし',
   'fleetTree.unknownClient': 'クライアント情報なし',
   'fleetTree.unknownSite': 'サイト情報なし',
+  'fleetTree.unknownDepartment': '部門情報なし',
 
   'nav.dashboard': 'ダッシュボード',
   'nav.chat': 'AI チャット',

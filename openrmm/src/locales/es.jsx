@@ -25,11 +25,13 @@
 
   'fleetTree.view': 'Vista',
   'fleetTree.flat': 'Lista',
-  'fleetTree.tree': 'Clientes y sitios',
+  'fleetTree.tree': 'Organización',
   'fleetTree.noClient': 'Sin cliente',
   'fleetTree.noSite': 'Sin sitio',
+  'fleetTree.noDepartment': 'Sin departamento',
   'fleetTree.unknownClient': 'Cliente no disponible',
   'fleetTree.unknownSite': 'Sitio no disponible',
+  'fleetTree.unknownDepartment': 'Departamento no disponible',
 
   'nav.dashboard': 'Panel',
   'nav.chat': 'Chat con IA',

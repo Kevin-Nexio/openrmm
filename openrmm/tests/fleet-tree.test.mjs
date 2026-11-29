@@ -210,3 +210,78 @@ test('Devices Client sort header reverses client branch order while keeping unas
   ui.click('devices.col.client'); // desc
   assert.deepEqual(clientOrder(), ['client:c2', 'client:c1', 'client:unassigned']);
 });
+
+test('sites with departments add a third level, keep unassigned last and omit departments when unused', () => {
+  for (const screen of ['devices', 'compliance']) {
+    const ui = harness(screen);
+    ui.queries.groups.groups = [
+      { id: 'g-ops', site_id: 's1', name: 'Operations' },
+      { id: 'g-fin', site_id: 's1', name: 'Finance' },
+      { id: 'g-dup', site_id: 's2', name: 'Finance' },
+    ];
+    if (screen === 'devices') {
+      ui.queries.devices.devices[0].group_id = 'g-ops';
+      ui.queries.devices.devices.push({ id: 'fin', hostname: 'Ledger', description: '', site_id: 's1', group_id: 'g-fin', os: 'linux', tags: [], status: 'online' });
+      // 'two' stays in s1 without a department; 'other' stays in s2 without a department.
+    } else {
+      ui.queries.compliance.rows[0].group_id = 'g-ops';
+      ui.queries.compliance.rows[0].department = 'Operations';
+      ui.queries.compliance.rows.push({ agent_id: 'fin', hostname: 'Ledger', client_id: 'c1', client: 'Acme', site_id: 's1', site: 'Main', group_id: 'g-fin', department: 'Finance', missing_total: 0 });
+    }
+    ui.render();
+    assert.ok(ui.group('dept:g-fin'), `${screen}: named department rendered`);
+    assert.ok(ui.group('dept:g-ops'), `${screen}: second named department rendered`);
+    assert.ok(ui.group('dept:unassigned:site:s1'), `${screen}: mixed site groups remaining devices in noDepartment`);
+    assert.equal(ui.group('dept:unassigned:site:s2'), undefined, `${screen}: site without departments omits department level`);
+    const s1Depts = ui.find((n) => n.type === 'tr' && String(n.props['data-fleet-group'] || '').startsWith('dept:')).map((n) => n.props['data-fleet-group']);
+    assert.deepEqual(s1Depts, ['dept:g-fin', 'dept:g-ops', 'dept:unassigned:site:s1']);
+    // Collapsing a single department hides only its devices.
+    ui.toggle('dept:g-ops');
+    assert.deepEqual(ui.rows(), ['fin', 'two', 'other', 'none']);
+    // Searching by department name temporarily re-opens the collapsed department.
+    ui.search('operations');
+    assert.deepEqual(ui.rows(), ['ten']);
+    assert.equal(ui.expanded('dept:g-ops'), true);
+    ui.search('');
+    assert.equal(ui.expanded('dept:g-ops'), false);
+    // Collapsing the parent site hides every department inside it.
+    ui.toggle('site:s1');
+    assert.equal(ui.group('dept:g-fin'), undefined);
+    assert.equal(ui.group('dept:g-ops'), undefined);
+    assert.deepEqual(ui.rows(), ['other', 'none']);
+  }
+});
+
+test('Devices Department sort header reverses named departments while keeping noDepartment last and unknown departments distinct', () => {
+  const ui = harness('devices');
+  ui.queries.groups.groups = [
+    { id: 'g-a', site_id: 's1', name: 'Alpha' },
+    { id: 'g-z', site_id: 's1', name: 'Zeta' },
+  ];
+  ui.queries.devices.devices = [
+    { id: 'd1', hostname: 'Host 1', site_id: 's1', group_id: 'g-a', os: 'linux', tags: [], status: 'online' },
+    { id: 'd2', hostname: 'Host 2', site_id: 's1', group_id: 'g-z', os: 'linux', tags: [], status: 'online' },
+    { id: 'd3', hostname: 'Host 3', site_id: 's1', os: 'linux', tags: [], status: 'online' },
+    { id: 'd4', hostname: 'Host 4', site_id: 's1', group_id: 'g-lost', os: 'linux', tags: [], status: 'online' },
+  ];
+  ui.render();
+  const deptOrder = () => ui.find((n) => n.type === 'tr' && String(n.props['data-fleet-group'] || '').startsWith('dept:')).map((n) => n.props['data-fleet-group']);
+  assert.deepEqual(deptOrder(), ['dept:g-a', 'dept:g-z', 'dept:unassigned:site:s1', 'dept:g-lost']);
+  const labels = ui.find((n) => n.type === 'span').flatMap((n) => n.children);
+  assert.ok(labels.includes('fleetTree.noDepartment'));
+  assert.ok(labels.includes('fleetTree.unknownDepartment'));
+  ui.click('devices.col.department'); // asc
+  assert.deepEqual(deptOrder().slice(0, 2), ['dept:g-a', 'dept:g-z']);
+  ui.click('devices.col.department'); // desc
+  assert.deepEqual(deptOrder().slice(0, 2), ['dept:g-z', 'dept:g-a']);
+  assert.deepEqual(deptOrder().slice(2).sort(), ['dept:g-lost', 'dept:unassigned:site:s1']);
+});
+
+test('Devices without clients.view does not search department names', () => {
+  const ui = harness('devices', { org: false });
+  ui.queries.groups.groups = [{ id: 'g-secret', site_id: 's1', name: 'Payroll' }];
+  ui.queries.devices.devices[0].group_id = 'g-secret';
+  ui.render();
+  ui.search('payroll');
+  assert.equal(ui.rows().length, 0);
+});

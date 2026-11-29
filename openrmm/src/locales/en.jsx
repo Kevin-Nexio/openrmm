@@ -28,11 +28,13 @@
 
   'fleetTree.view': 'View',
   'fleetTree.flat': 'List',
-  'fleetTree.tree': 'Clients and sites',
+  'fleetTree.tree': 'Organization',
   'fleetTree.noClient': 'No client',
   'fleetTree.noSite': 'No site',
+  'fleetTree.noDepartment': 'No department',
   'fleetTree.unknownClient': 'Client unavailable',
   'fleetTree.unknownSite': 'Site unavailable',
+  'fleetTree.unknownDepartment': 'Department unavailable',
 
   // ---- navigation
   'nav.dashboard': 'Dashboard',

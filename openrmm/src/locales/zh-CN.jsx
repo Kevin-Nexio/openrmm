@@ -25,11 +25,13 @@
 
   'fleetTree.view': '视图',
   'fleetTree.flat': '列表',
-  'fleetTree.tree': '客户和站点',
+  'fleetTree.tree': '组织',
   'fleetTree.noClient': '无客户',
   'fleetTree.noSite': '无站点',
+  'fleetTree.noDepartment': '无部门',
   'fleetTree.unknownClient': '客户不可用',
   'fleetTree.unknownSite': '站点不可用',
+  'fleetTree.unknownDepartment': '部门不可用',
 
   'nav.dashboard': '仪表板',
   'nav.chat': 'AI 聊天',

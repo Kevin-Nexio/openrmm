@@ -25,11 +25,13 @@
 
   'fleetTree.view': 'Вид',
   'fleetTree.flat': 'Список',
-  'fleetTree.tree': 'Клиенты и площадки',
+  'fleetTree.tree': 'Организация',
   'fleetTree.noClient': 'Без клиента',
   'fleetTree.noSite': 'Без площадки',
+  'fleetTree.noDepartment': 'Без отдела',
   'fleetTree.unknownClient': 'Клиент недоступен',
   'fleetTree.unknownSite': 'Площадка недоступна',
+  'fleetTree.unknownDepartment': 'Отдел недоступен',
 
   'nav.dashboard': "Панель управления",
   'nav.chat': "Чат с ИИ",
