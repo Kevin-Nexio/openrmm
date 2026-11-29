@@ -1032,6 +1032,8 @@
   'audit.col.time': 'Zeit',
   'audit.col.target': 'Ziel',
   'audit.col.detail': 'Details',
+  'audit.expandDetail': 'Details einblenden',
+  'audit.collapseDetail': 'Details ausblenden',
   'audit.empty': 'Keine Einträge',
   'audit.noMatch': 'Nichts passt zu diesen Filtern.',
   'audit.nothingYet': 'Es wurde noch nichts aufgezeichnet.',

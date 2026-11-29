@@ -1032,6 +1032,8 @@
   'audit.col.time': '时间',
   'audit.col.target': '目标',
   'audit.col.detail': '详情',
+  'audit.expandDetail': '展开详情',
+  'audit.collapseDetail': '收起详情',
   'audit.empty': '没有记录',
   'audit.noMatch': '没有符合这些筛选条件的内容。',
   'audit.nothingYet': '尚未记录任何内容。',

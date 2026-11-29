@@ -1038,6 +1038,8 @@
   'audit.col.time': 'Horário',
   'audit.col.target': 'Alvo',
   'audit.col.detail': 'Detalhe',
+  'audit.expandDetail': 'Expandir detalhes',
+  'audit.collapseDetail': 'Recolher detalhes',
   'audit.empty': 'Nenhum registro',
   'audit.noMatch': 'Nada corresponde a esses filtros.',
   'audit.nothingYet': 'Nada foi registrado ainda.',

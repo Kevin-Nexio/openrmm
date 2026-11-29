@@ -23,6 +23,17 @@ tag.
   also covers the first administrator's call failing on port 443 while Caddy
   has not started ([#319](https://github.com/openrmm-project/openrmm/pull/319)).
 
+- **Audit log: aligned filters and a two-line detail.**
+  - **Filter bar:**
+    - The Target ID field now lines up with the other filters. Its hint, which
+      sat under the box and lifted it, is now the field's tooltip.
+    - Export CSV stays to the right of Target ID. On a narrow window they move
+      to the next line together, rather than the button dropping under the
+      dates.
+  - **Detail column:** shows two lines. A longer detail gets an "Expand details"
+    button that shows the rest in place. The CSV export still carries every
+    detail in full.
+
 ### Changed
 
 - **The development Compose stack has its own project name, `openrmm-dev`.**

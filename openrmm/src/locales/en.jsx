@@ -1045,6 +1045,8 @@
   'audit.col.time': 'Time',
   'audit.col.target': 'Target',
   'audit.col.detail': 'Detail',
+  'audit.expandDetail': 'Expand details',
+  'audit.collapseDetail': 'Collapse details',
   'audit.empty': 'No entries',
   'audit.noMatch': 'Nothing matches these filters.',
   'audit.nothingYet': 'Nothing has been recorded yet.',

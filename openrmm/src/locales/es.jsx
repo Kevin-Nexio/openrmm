@@ -1032,6 +1032,8 @@
   'audit.col.time': 'Hora',
   'audit.col.target': 'Destino',
   'audit.col.detail': 'Detalle',
+  'audit.expandDetail': 'Expandir detalles',
+  'audit.collapseDetail': 'Contraer detalles',
   'audit.empty': 'Sin entradas',
   'audit.noMatch': 'Nada coincide con estos filtros.',
   'audit.nothingYet': 'Todavía no se ha registrado nada.',

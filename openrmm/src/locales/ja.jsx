@@ -1032,6 +1032,8 @@
   'audit.col.time': '日時',
   'audit.col.target': '対象',
   'audit.col.detail': '詳細',
+  'audit.expandDetail': '詳細を展開',
+  'audit.collapseDetail': '詳細を折りたたむ',
   'audit.empty': 'エントリはありません',
   'audit.noMatch': 'このフィルターに一致するものはありません。',
   'audit.nothingYet': 'まだ何も記録されていません。',

@@ -404,15 +404,20 @@ function AuditScreen() {
             {(facetsQ.data?.actions || []).map((a) => <option key={a} value={a}>{tEnum('audit.res', a)}</option>)}
           </Select>
         </Field>
-        <Field label={t('audit.targetId')} className="flex-1 min-w-[200px]"
-          hint={t('audit.targetIdHint')}>
-          <Input className="mono" value={targetF} onChange={onFilter(setTargetF)} placeholder="uuid…" /> {/* i18n-ignore: a format, not words */}
-        </Field>
-        {hasFilters && <Button variant="ghost" onClick={resetFilters}>{t('action.clear')}</Button>}
-        <Button variant="secondary" icon="download" onClick={exportCSV}
-          disabled={!total || exporting}>
-          {exporting ? t('audit.exporting') : t('audit.exportCsv', { n: total })}
-        </Button>
+        {/* Target ID and the buttons wrap as one group, so Export CSV stays to
+            the right of the field instead of dropping under the dates. The
+            hint is the input's tooltip: as a line under the input it made this
+            field taller than the others, which lifted its label and box. */}
+        <div className="flex flex-1 basis-[380px] min-w-0 items-end gap-2">
+          <Field label={t('audit.targetId')} className="flex-1 min-w-0">
+            <Input className="mono" value={targetF} onChange={onFilter(setTargetF)} placeholder="uuid…" title={t('audit.targetIdHint')} /> {/* i18n-ignore: a format, not words */}
+          </Field>
+          {hasFilters && <Button variant="ghost" className="shrink-0" onClick={resetFilters}>{t('action.clear')}</Button>}
+          <Button variant="secondary" icon="download" className="shrink-0" onClick={exportCSV}
+            disabled={!total || exporting}>
+            {exporting ? t('audit.exporting') : t('audit.exportCsv', { n: total })}
+          </Button>
+        </div>
       </div></Card>
 
       <Card className="overflow-hidden">
@@ -442,7 +447,7 @@ function AuditScreen() {
                   <td className="px-3 py-3 text-[13px] text-ink [overflow-wrap:anywhere]" title={e.actor}>{displayActor(e.actor)}</td>
                   <td className="px-3 py-3" title={e.action}><span className={cx('flex items-start gap-1.5 text-[12.5px]', m.c)}><Icon name={m.icon} size={13} className="shrink-0 mt-[3px]" /><span className="min-w-0">{window.auditActionLabel(e.action)}</span></span></td>
                   <td className="px-3 py-3 text-[12.5px] text-muted [overflow-wrap:anywhere]" title={e.target}>{displayTarget(e)}</td>
-                  <td className="px-4 py-3 text-[12px] text-faint [overflow-wrap:anywhere]">{window.auditDetailText(e.detail, [e.target, displayTarget(e)])}</td>
+                  <td className="px-4 py-3 text-[12px] text-faint [overflow-wrap:anywhere]"><AuditDetail text={window.auditDetailText(e.detail, [e.target, displayTarget(e)])} /></td>
                 </tr>
               );
             })}
@@ -468,6 +473,38 @@ function AuditScreen() {
         </div>
       )}
     </Page>
+  );
+}
+
+// The detail cell shows two lines. A long detail (a whole policy, a list of ids)
+// made its row many lines tall and pushed the others apart. The button appears
+// only when the text is actually cut at the current width, and the CSV export
+// always carries the full detail.
+function AuditDetail({ text }) {
+  const ref = useRef(null);
+  const [open, setOpen] = useState(false);
+  const [clipped, setClipped] = useState(false);
+  React.useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || open) return undefined;
+    const measure = () => setClipped(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [text, open]);
+  if (!text) return null;
+  return (
+    <>
+      <div ref={ref} className={open ? undefined : 'line-clamp-2'}>{text}</div>
+      {(clipped || open) && (
+        <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}
+          className="mt-1 text-[11.5px] font-medium text-brand hover:text-brandhi">
+          {open ? t('audit.collapseDetail') : t('audit.expandDetail')}
+        </button>
+      )}
+    </>
   );
 }
 

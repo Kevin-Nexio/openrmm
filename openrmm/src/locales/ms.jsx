@@ -1003,6 +1003,8 @@
   'audit.col.time': "Masa yang",
   'audit.col.target': "Sasaran",
   'audit.col.detail': "Butiran",
+  'audit.expandDetail': "Kembangkan butiran",
+  'audit.collapseDetail': "Sembunyikan butiran",
   'audit.empty': "Tiada entri",
   'audit.noMatch': "Tiada apa-apa yang sesuai dengan filter ini.",
   'audit.nothingYet': "Tiada apa-apa yang telah direkodkan sehingga kini.",

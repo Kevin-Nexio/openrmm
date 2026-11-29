@@ -1003,6 +1003,8 @@
   'audit.col.time': "시간",
   'audit.col.target': "대상",
   'audit.col.detail': "세부 정보",
+  'audit.expandDetail': "세부 정보 펼치기",
+  'audit.collapseDetail': "세부 정보 접기",
   'audit.empty': "입력 없음",
   'audit.noMatch': "이 필터와는 아무런 일치가 없습니다.",
   'audit.nothingYet': "아직 아무것도 기록되지 않았습니다.",

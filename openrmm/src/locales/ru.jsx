@@ -1003,6 +1003,8 @@
   'audit.col.time': "Время",
   'audit.col.target': "Объект",
   'audit.col.detail': "Подробности",
+  'audit.expandDetail': "Развернуть подробности",
+  'audit.collapseDetail': "Свернуть подробности",
   'audit.empty': "Никаких входов",
   'audit.noMatch': "Ничто не соответствует этим фильтрам.",
   'audit.nothingYet': "Пока ничего не было записано.",
