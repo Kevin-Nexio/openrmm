@@ -20,6 +20,16 @@ tag.
     the server starts; job writes wait while it runs. It took 5 seconds for 6
     million jobs (2.2 GB) on that VM. The index takes about 40 bytes per task
     run.
+- **The quick start's first-admin step works with the console allow-list.**
+  Step 4 of `deploy/QUICKSTART.md` sent the bootstrap request to the console's
+  name, through Caddy. With `CONSOLE_ALLOWED_RANGES` set to an office range, as
+  step 2 recommends, Caddy refused it with 403. The request comes from the
+  server itself, and Caddy sees the server's own address over IPv4, or the
+  Docker network's gateway over IPv6 and loopback. Step 4 now goes to the
+  console's local port, `127.0.0.1:9443`, which also answers before the
+  certificates are ready. Troubleshooting covers both 403 answers, and step 2
+  asks for the office's IPv6 prefix too
+  ([#338](https://github.com/openrmm-project/openrmm/pull/338)).
 
 ## [0.13.1] - 2026-11-28
 
