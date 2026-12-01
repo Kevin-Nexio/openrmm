@@ -1459,3 +1459,9 @@ ALTER TABLE agents
     ADD COLUMN IF NOT EXISTS device_key_issue_count INTEGER NOT NULL DEFAULT 0,
     ADD COLUMN IF NOT EXISTS device_key_changed_at TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS device_key_changed_by TEXT NOT NULL DEFAULT '';
+
+-- Migration 045: the last run of a task on a device comes from one index entry.
+CREATE INDEX IF NOT EXISTS idx_jobs_task_agent_created
+    ON jobs (task_id, agent_id, created_at DESC)
+    WHERE task_id IS NOT NULL;
+DROP INDEX IF EXISTS idx_jobs_task;

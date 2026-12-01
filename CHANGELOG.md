@@ -6,6 +6,21 @@ tag.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The scheduler no longer slows down as job history grows.** Every 30
+  seconds it looks up, for each task on each connected device, when the task
+  last ran there. That lookup read every job the task had ever created, on
+  every device, and jobs are kept. Migration 045 adds an index that answers it
+  from one entry (`idx_jobs_task_agent_created`) and drops `idx_jobs_task`,
+  which it replaces. A device's task list uses the same lookup.
+  - Measured on a 3-vCPU lab VM with 6 million jobs: a lookup went from about
+    70 ms to 0.3 ms, and 200 of them from about 10 s to under 20 ms.
+  - Upgrade: the migration builds the index over the `jobs` table once, when
+    the server starts; job writes wait while it runs. It took 5 seconds for 6
+    million jobs (2.2 GB) on that VM. The index takes about 40 bytes per task
+    run.
+
 ## [0.13.1] - 2026-11-28
 
 ### Added

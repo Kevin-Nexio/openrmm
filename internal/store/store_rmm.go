@@ -1841,7 +1841,9 @@ func (s *Store) AgentIDsForPolicy(ctx context.Context, policyID string) ([]strin
 	return ids, rows.Err()
 }
 
-// LastTaskRunTime returns when a task last produced a job on an agent.
+// LastTaskRunTime returns when a task last produced a job on an agent. The
+// scheduler asks it for each task on each connected device every tick;
+// idx_jobs_task_agent_created answers it from one index entry.
 func (s *Store) LastTaskRunTime(ctx context.Context, taskID, agentID string) (time.Time, error) {
 	var t *time.Time
 	err := s.pool.QueryRow(ctx,
