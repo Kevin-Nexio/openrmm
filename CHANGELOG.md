@@ -6,6 +6,17 @@ tag.
 
 ## [Unreleased]
 
+### Changed
+
+- **Consistent Hostname headers and device Description in Reports.** The
+  reports and patch compliance tables now label the hostname column the same
+  way as the device list ("Hostname" instead of "Host") in every console
+  language. The software, hardware and agents reports also add a Description
+  column right after the hostname: the text an operator gives a device in its
+  Notes tab, already shown in the device list. Report search and the console's
+  CSV download include it, and the streamed CSV export (`export_inventory`)
+  adds `description` as its last column.
+
 ### Fixed
 
 - **The scheduler no longer slows down as job history grows.** Every 30

@@ -33,9 +33,9 @@ index (`idx_inventory_data`) backs the JSONB lookups.
 
 | Report | One row per | Columns |
 |--------|-------------|---------|
-| `software` | (package, machine) | name, version, manufacturer, hostname, client, site, department |
-| `hardware` | machine with inventory | hostname, os, arch, manufacturer, model, serial_number, cpu_model, cpu_cores, mem_total_bytes, gpu, storage, storage_bytes, bios, platform, platform_version, kernel_version, ip, mac, client, site, department, last_logged_in_user, last_logged_in_user_at |
-| `machines` | machine (online or not) | hostname, os, arch, status, agent_version, cpu_model, mem_total_bytes, ip, mac, client, site, department, logged_in_user, last_seen, collected_at |
+| `software` | (package, machine) | name, version, manufacturer, hostname, description, client, site, department |
+| `hardware` | machine with inventory | hostname, description, os, arch, manufacturer, model, serial_number, cpu_model, cpu_cores, mem_total_bytes, gpu, storage, storage_bytes, bios, platform, platform_version, kernel_version, ip, mac, client, site, department, last_logged_in_user, last_logged_in_user_at |
+| `machines` | machine (online or not) | hostname, description, os, arch, status, agent_version, cpu_model, mem_total_bytes, ip, mac, client, site, department, logged_in_user, last_seen, collected_at |
 
 The UI labels the `hardware` tab **Hardware & System** and the `machines` tab
 **Agents** (the report keys `hardware` / `machines` are unchanged). The Agents
@@ -104,7 +104,9 @@ link to `GET /api/exports/csv`: the CSV streams from the database to the
 operator's browser without passing through the model, and the link works only for
 the account that asked, re-checked against its current scope. MCP and AI Chat do
 not advertise or execute either tool without `reports.view`. Read-only: neither
-creates a job.
+creates a job. The streamed CSV's columns are the report's fields in a fixed
+order, and a field added later goes last (`description` is the last column of
+every report), so a script that reads them by position keeps working.
 
 ## Frontend
 

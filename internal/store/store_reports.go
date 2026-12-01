@@ -71,6 +71,7 @@ type SoftwareRow struct {
 	Version      string `json:"version"`
 	Manufacturer string `json:"manufacturer"`
 	Hostname     string `json:"hostname"`
+	Description  string `json:"description"`
 	Client       string `json:"client"`
 	Site         string `json:"site"`
 	Department   string `json:"department"`
@@ -83,7 +84,7 @@ func (s *Store) SoftwareReport(ctx context.Context, f ReportFilter) ([]SoftwareR
 	q := `
 		SELECT COALESCE(sw->>'name',''), COALESCE(sw->>'version',''),
 		       COALESCE(sw->>'manufacturer', sw->>'publisher', sw->>'vendor', ''),
-		       a.hostname, COALESCE(cl.name,''), COALESCE(s.name,''), COALESCE(g.name,'')
+		       a.hostname, a.description, COALESCE(cl.name,''), COALESCE(s.name,''), COALESCE(g.name,'')
 		FROM inventory inv
 		JOIN agents a ON a.id = inv.agent_id` + reportJoins + `
 		CROSS JOIN LATERAL jsonb_array_elements(
@@ -99,7 +100,7 @@ func (s *Store) SoftwareReport(ctx context.Context, f ReportFilter) ([]SoftwareR
 	var out []SoftwareRow
 	for rows.Next() {
 		var r SoftwareRow
-		if err := rows.Scan(&r.Name, &r.Version, &r.Manufacturer, &r.Hostname, &r.Client, &r.Site, &r.Department); err != nil {
+		if err := rows.Scan(&r.Name, &r.Version, &r.Manufacturer, &r.Hostname, &r.Description, &r.Client, &r.Site, &r.Department); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -113,6 +114,7 @@ func (s *Store) SoftwareReport(ctx context.Context, f ReportFilter) ([]SoftwareR
 // summary of the GPU(s) and storage device(s).
 type HardwareRow struct {
 	Hostname     string `json:"hostname"`
+	Description  string `json:"description"`
 	OS           string `json:"os"`
 	Arch         string `json:"arch"`
 	Manufacturer string `json:"manufacturer"`
@@ -151,7 +153,7 @@ const netIfaces = `CASE WHEN jsonb_typeof(inv.data->'network_interfaces')='array
 func (s *Store) HardwareReport(ctx context.Context, f ReportFilter) ([]HardwareRow, error) {
 	where, args := f.where()
 	q := `
-		SELECT a.hostname, a.os, a.arch,
+		SELECT a.hostname, a.description, a.os, a.arch,
 		       COALESCE(inv.data->'hardware'->>'manufacturer',''),
 		       COALESCE(inv.data->'hardware'->>'system_model',''),
 		       COALESCE(inv.data->'hardware'->>'serial_number',''),
@@ -186,7 +188,7 @@ func (s *Store) HardwareReport(ctx context.Context, f ReportFilter) ([]HardwareR
 	var out []HardwareRow
 	for rows.Next() {
 		var r HardwareRow
-		if err := rows.Scan(&r.Hostname, &r.OS, &r.Arch, &r.Manufacturer, &r.Model, &r.Serial,
+		if err := rows.Scan(&r.Hostname, &r.Description, &r.OS, &r.Arch, &r.Manufacturer, &r.Model, &r.Serial,
 			&r.CPUModel, &r.CPUCores, &r.MemTotalByte, &r.GPU, &r.Storage, &r.StorageBytes, &r.BIOS,
 			&r.Platform, &r.PlatformVer, &r.Kernel, &r.IP, &r.MAC, &r.Client, &r.Site, &r.Department,
 			&r.LastLoggedInUser, &r.LastLoggedInUserAt); err != nil {
@@ -200,6 +202,7 @@ func (s *Store) HardwareReport(ctx context.Context, f ReportFilter) ([]HardwareR
 // MachineRow is one machine in the fleet (parque) report.
 type MachineRow struct {
 	Hostname     string     `json:"hostname"`
+	Description  string     `json:"description"`
 	OS           string     `json:"os"`
 	Arch         string     `json:"arch"`
 	Status       string     `json:"status"`
@@ -222,7 +225,7 @@ type MachineRow struct {
 func (s *Store) MachinesReport(ctx context.Context, f ReportFilter) ([]MachineRow, error) {
 	where, args := f.where()
 	q := `
-		SELECT a.hostname, a.os, a.arch, a.status, a.version,
+		SELECT a.hostname, a.description, a.os, a.arch, a.status, a.version,
 		       COALESCE(inv.data->>'cpu_model',''),
 		       COALESCE((inv.data->>'mem_total_bytes')::bigint, 0),
 		       COALESCE((SELECT string_agg(NULLIF(ni->>'ipv4',''), ', ')
@@ -243,7 +246,7 @@ func (s *Store) MachinesReport(ctx context.Context, f ReportFilter) ([]MachineRo
 	var out []MachineRow
 	for rows.Next() {
 		var r MachineRow
-		if err := rows.Scan(&r.Hostname, &r.OS, &r.Arch, &r.Status, &r.AgentVersion,
+		if err := rows.Scan(&r.Hostname, &r.Description, &r.OS, &r.Arch, &r.Status, &r.AgentVersion,
 			&r.CPUModel, &r.MemTotalByte, &r.IP, &r.MAC, &r.Client, &r.Site, &r.Department,
 			&r.LoggedInUser, &r.LastSeen, &r.CollectedAt); err != nil {
 			return nil, err
