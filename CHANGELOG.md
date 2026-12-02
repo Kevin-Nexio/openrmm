@@ -32,6 +32,24 @@ tag.
 
 ### Fixed
 
+- **The device inventory's Storage card shows disks, inside its box.** macOS
+  reports every mount, and the card listed them all: the long path of an
+  internal asset volume pushed the text out of the card, device and automount
+  file systems (`devfs`, `autofs`) showed 0 GB with an empty bar, and the
+  system's own APFS volumes (`/System/Volumes/Preboot`, `VM`, `Update`, `Data`)
+  repeated the startup disk's numbers. On a Mac the card now shows the startup
+  disk once, as `/`, and external volumes under `/Volumes`, as Finder does.
+  On Linux, the read-only `squashfs` image of every installed snap
+  (`/snap/<name>/<revision>`) no longer shows as a full disk. The raw JSON view
+  keeps every mount. On every OS, a long mount path ends in an ellipsis (whole
+  on hover), and a volume under 10 GB shows one decimal (`0.5 GB`) instead of
+  `0 GB`. The console filter works with every agent version.
+  - The updated agent no longer reports these mounts at all, in the inventory
+    and in the `disk` device query (AI chat and MCP `query_device`): on a Mac
+    it skips volumes flagged hidden from Finder (`nobrowse`) and under
+    `/System/`, keeping `/`; everywhere it skips `devfs`, `autofs` and
+    `squashfs`, and a mount with no size. It no longer reads the usage of an
+    automount point, which could make the system mount it.
 - **The scheduler no longer slows down as job history grows.** Every 30
   seconds it looks up, for each task on each connected device, when the task
   last ran there. That lookup read every job the task had ever created, on

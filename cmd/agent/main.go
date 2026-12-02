@@ -1587,19 +1587,8 @@ func collectInventory() json.RawMessage {
 		data["mem_total_bytes"] = m.Total
 		data["mem_used_percent"] = inventoryPercent(m.UsedPercent)
 	}
-	if parts, err := disk.Partitions(false); err == nil {
-		var disks []map[string]any
-		for _, p := range parts {
-			if u, err := disk.Usage(p.Mountpoint); err == nil {
-				disks = append(disks, map[string]any{
-					"mount":        p.Mountpoint,
-					"fstype":       p.Fstype,
-					"total_bytes":  u.Total,
-					"used_percent": inventoryPercent(u.UsedPercent),
-				})
-			}
-		}
-		data["disks"] = disks
+	if vols, err := storageVolumes(context.Background()); err == nil {
+		data["disks"] = inventoryDisks(vols)
 	}
 	data["hardware"] = collectHardware()
 	data["network_interfaces"] = collectNetwork()

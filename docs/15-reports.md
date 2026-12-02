@@ -15,7 +15,8 @@ client/site/department.
 Each agent upserts one `inventory` row (`agent_id` PK, `data JSONB`,
 `collected_at`) — the **latest snapshot** (no history; see *Future work*). The
 JSONB carries `cpu_model`, `cpu_cores`, `mem_total_bytes`, `platform`,
-`platform_version`, `kernel_version`, `disks[]`, `network_interfaces[]`,
+`platform_version`, `kernel_version`, `disks[]` (storage volumes only, each
+`{mount, fstype, total_bytes, used_percent}`), `network_interfaces[]`,
 `software[]` (each `{name, version, manufacturer}`, collected per-OS) and a nested
 `hardware{}` object (`manufacturer`, `system_model`, `serial_number`, `bios`,
 `motherboard{}`, `storage_devices[]`, `gpus[]`). The hardware report flattens

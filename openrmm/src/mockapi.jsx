@@ -138,6 +138,31 @@ const qs = (o) => {
   const s = u.toString(); return s ? '?' + s : '';
 };
 
+/* The disks a person would call storage. An agent reports every mount:
+   - on a Mac, device and automount file systems with no size (devfs, autofs),
+     and the system's own APFS volumes (/System/Volumes/Preboot, VM, Update,
+     Data, and asset volumes under /System/Library), which share the startup
+     disk's space and repeat its numbers. Finder shows that disk once, as "/",
+     and so does the console; external volumes (/Volumes/...) stay;
+   - on Linux, a read-only squashfs image for every installed snap revision
+     (/snap/<name>/<revision>), always 100% full: installed software, not
+     storage, and each one showed a red "full" bar.
+   The raw JSON keeps every mount. */
+const INVENTORY_PSEUDO_FS = ['devfs', 'autofs', 'squashfs'];
+function inventoryVolumes(disks, os) {
+  const mac = String(os || '').toLowerCase() === 'darwin';
+  return (Array.isArray(disks) ? disks : []).filter((x) => x
+    && Number(x.total_bytes) > 0
+    && !INVENTORY_PSEUDO_FS.includes(String(x.fstype || '').toLowerCase())
+    && !(mac && String(x.mount || '').startsWith('/System/')));
+}
+// Whole GB from 10 GB up, one decimal below: a small volume reads 0.5 GB, not 0.
+function inventoryGB(bytes) {
+  const gb = Number(bytes) / 1e9;
+  if (!Number.isFinite(gb) || gb < 0) return undefined;
+  return gb >= 10 ? Math.round(gb) : Math.round(gb * 10) / 10;
+}
+
 /* ---------- adapter: real (flat) inventory -> UI's structured shape ---------- */
 function adaptInventory(inv) {
   const d = (inv && inv.data) || {};
@@ -156,10 +181,11 @@ function adaptInventory(inv) {
     storage_devices: asArray(rawHardware.storage_devices || d.storage_devices),
     gpus: asArray(rawHardware.gpus || d.gpus),
   };
-  const disks = (d.disks || []).map((x) => ({
+  const disks = inventoryVolumes(d.disks, d.os).map((x) => ({
     mount: x.mount, fs: x.fstype,
-    total_gb: x.total_bytes ? Math.round(x.total_bytes / 1e9) : undefined,
-    free_gb: x.total_bytes != null && x.used_percent != null ? Math.round((x.total_bytes * (100 - x.used_percent) / 100) / 1e9) : undefined,
+    total_gb: inventoryGB(x.total_bytes),
+    free_gb: x.used_percent != null ? inventoryGB(x.total_bytes * (100 - x.used_percent) / 100) : undefined,
+    used_pct: x.used_percent != null && Number.isFinite(Number(x.used_percent)) ? Math.round(Number(x.used_percent)) : undefined,
   }));
   return {
     agent_id: inv && inv.agent_id,
