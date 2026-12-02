@@ -747,6 +747,9 @@ func (s *Server) getConfig(w http.ResponseWriter, r *http.Request) {
 		"jobs": map[string]any{
 			"allow_unapproved": eff.JobsAllowUnapproved,
 		},
+		"devices": map[string]any{
+			"macos_name": eff.MacOSNameSource,
+		},
 		"server": map[string]any{
 			"version":  serverVersion(s.cfg),
 			"base_url": s.cfg.PublicURL,
@@ -808,7 +811,7 @@ func (s *Server) updateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	before, _ := settings.Effective(r.Context(), s.store, s.cfg)
 	eff, err := settings.Save(r.Context(), s.store, s.cfg, in)
-	if errors.Is(err, settings.ErrRustDeskDefaultDisabled) || errors.Is(err, settings.ErrInvalidRemoteE2EPolicy) {
+	if errors.Is(err, settings.ErrRustDeskDefaultDisabled) || errors.Is(err, settings.ErrInvalidRemoteE2EPolicy) || errors.Is(err, settings.ErrInvalidMacOSName) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -839,6 +842,21 @@ func (s *Server) updateConfig(w http.ResponseWriter, r *http.Request) {
 
 	changed := changedSettings(before, eff, in)
 	_ = s.store.AddAudit(r.Context(), actorOf(r), "config.update", "app_settings", settings.AuditDetail(changed))
+
+	// Every Mac takes the name the option asks for at once, rather than as each
+	// agent reconnects. Done whenever the request carries the option, not only
+	// when it changes, so saving again repairs a rename that failed; the
+	// rename only touches Macs whose shown name differs.
+	if before.MacOSNameSource != eff.MacOSNameSource || strings.TrimSpace(in.Devices.MacOSName) != "" {
+		n, err := s.store.ApplyMacOSNameSource(r.Context(), eff.MacOSNameSource)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "devices.macos_name saved, but renaming the Macs failed (save again to retry): "+err.Error())
+			return
+		}
+		if n > 0 {
+			log.Printf("config: devices.macos_name=%s renamed %d Mac(s)", eff.MacOSNameSource, n)
+		}
+	}
 	s.getConfig(w, r)
 }
 
@@ -881,6 +899,7 @@ func changedSettings(before, after settings.Editable, in settings.SaveRequest) [
 	add("remote.e2e_policy", before.RemoteE2EPolicy != after.RemoteE2EPolicy)
 	add("ai.autonomy_paused", before.AIAutonomyPaused != after.AIAutonomyPaused)
 	add("jobs.allow_unapproved", before.JobsAllowUnapproved != after.JobsAllowUnapproved)
+	add("devices.macos_name", before.MacOSNameSource != after.MacOSNameSource)
 	return out
 }
 

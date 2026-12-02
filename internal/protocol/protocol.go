@@ -119,10 +119,14 @@ const DeviceKeyUnavailable = "unavailable"
 // RegisterReq is the first message an agent sends. On first enrollment it carries
 // an EnrollToken; afterwards it carries its AgentID + AgentToken.
 type RegisterReq struct {
-	EnrollToken     string `json:"enroll_token,omitempty"`
-	AgentID         string `json:"agent_id,omitempty"`
-	AgentToken      string `json:"agent_token,omitempty"`
-	Hostname        string `json:"hostname"`
+	EnrollToken string `json:"enroll_token,omitempty"`
+	AgentID     string `json:"agent_id,omitempty"`
+	AgentToken  string `json:"agent_token,omitempty"`
+	Hostname    string `json:"hostname"`
+	// ComputerName is the Computer Name set on a Mac, sent beside the hostname
+	// the OS reports (which on some networks is a name the network gives the Mac).
+	// Other OSes and older agents leave it empty.
+	ComputerName    string `json:"computer_name,omitempty"`
 	OS              string `json:"os"`
 	Arch            string `json:"arch"`
 	Version         string `json:"version"`

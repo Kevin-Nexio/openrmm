@@ -2749,6 +2749,8 @@ function ConfigPanel() {
       autonomy_paused: !!c.ai.autonomy_paused,
       // An older server sends only server.allow_unapproved_jobs.
       allow_unapproved: !!(c.jobs ? c.jobs.allow_unapproved : c.server?.allow_unapproved_jobs),
+      // An older server has no option and names every Mac by its hostname.
+      macos_name: c.devices?.macos_name || 'hostname',
     });
   }, [c]);
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
@@ -2760,6 +2762,7 @@ function ConfigPanel() {
         ai: { provider: form.ai_provider, base_url: form.ai_base_url, model: form.ai_model, api_key: form.ai_api_key, autonomy_paused: form.autonomy_paused },
         remote: { default: form.remote_default, meshcentral_url: form.meshcentral_url, meshcentral_user: form.meshcentral_user, meshcentral_token_key: form.meshcentral_token_key, meshcentral_enabled: form.meshcentral_enabled, meshcentral_match_hostname: form.meshcentral_match_hostname, meshcentral_shared_account: form.meshcentral_shared_account, rustdesk_enabled: form.rustdesk_enabled, guest_access: form.guest_access, e2e_policy: form.e2e_policy },
         jobs: { allow_unapproved: form.allow_unapproved },
+        ...(c.devices ? { devices: { macos_name: form.macos_name } } : {}),
       });
       set('ai_api_key', ''); set('meshcentral_token_key', '');
       toast.success(t('cfg.saved'), t('cfg.savedMsg'));
@@ -2787,6 +2790,13 @@ function ConfigPanel() {
         <Field label={t('cfg.unapprovedJobs')} hint={t('cfg.unapprovedJobsHint')}><Select value={form.allow_unapproved ? 'on' : 'off'} disabled={!can('settings.manage')} onChange={(e) => set('allow_unapproved', e.target.value === 'on')}><option value="off">{t('cfg.disabled')}</option><option value="on">{t('cfg.enabled')}</option></Select></Field>
         {form.allow_unapproved && <div className="mt-3 flex items-start gap-2 rounded-xl border border-bad/25 bg-badsoft px-3 py-2.5 text-[12px] text-ink"><Icon name="info" size={14} className="mt-0.5 shrink-0 text-bad" />{t('cfg.unapprovedJobsWarn')}</div>}
       </Card>
+      {/* How the console names a Mac: the hostname its OS reports (on some
+          networks a name the network gives it) or the Computer Name set on
+          the Mac. */}
+      {c.devices && <Card className="p-4">
+        <div className="flex items-center gap-2 mb-3"><div className="h-8 w-8 rounded-lg bg-elevated border border-line flex items-center justify-center text-muted"><Icon name="devices" size={15} /></div><div className="text-[13px] font-semibold text-ink">{t('cfg.devices')}</div></div>
+        <Field label={t('cfg.macosName')} hint={t('cfg.macosNameHint')}><Select value={form.macos_name} disabled={!can('settings.manage')} onChange={(e) => set('macos_name', e.target.value)}><option value="hostname">{t('cfg.macosNameHostname')}</option><option value="computer_name">{t('cfg.macosNameComputer')}</option></Select></Field>
+      </Card>}
       <RemoteProviderSettings form={form} onChange={set} remote={c.remote} canManage={can('settings.manage')} />
       <Card className="p-4 md:col-span-2">
         <div className="flex items-center gap-2 mb-3"><div className="h-8 w-8 rounded-lg bg-elevated border border-line flex items-center justify-center text-muted"><Icon name="shield" size={15} /></div><div className="text-[13px] font-semibold text-ink">{t('cfg.server')}</div></div>

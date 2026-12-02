@@ -142,7 +142,7 @@ function DevicesScreen({ navigate }) {
 
   const needle = q.trim().toLowerCase();
   const filtered = devices.filter((d) => {
-    if (needle && !(d.hostname.toLowerCase().includes(needle) || (d.description || '').toLowerCase().includes(needle) || (canSeeOrg && [clientName(d.site_id), siteName(d.site_id), departmentName(d.group_id)].some((name) => name !== '—' && name.toLowerCase().includes(needle))) || (d.logged_in_user || '').toLowerCase().includes(needle) || d.tags.some((tag) => tag.includes(needle)))) return false;
+    if (needle && !(window.deviceNames(d).some((name) => name.toLowerCase().includes(needle)) || (d.description || '').toLowerCase().includes(needle) || (canSeeOrg && [clientName(d.site_id), siteName(d.site_id), departmentName(d.group_id)].some((name) => name !== '—' && name.toLowerCase().includes(needle))) || (d.logged_in_user || '').toLowerCase().includes(needle) || d.tags.some((tag) => tag.includes(needle)))) return false;
     if (userF === 'with' && !d.logged_in_user) return false;
     if (userF === 'none' && d.logged_in_user) return false;
     if (osF !== 'all' && window.osFamily(d.os) !== osF) return false;
@@ -439,7 +439,7 @@ function BulkDeployModal({ open, onClose, devices, sites, clients, navigate }) {
   const ready = ids.length > 0 && (source === 'library' ? !!lib && !missing : !!script.trim());
   const toggle = (id) => setSel((s) => ({ ...s, [id]: !s[id] }));
   const filtered = devices.filter((d) =>
-    (!q || d.hostname.toLowerCase().includes(q.toLowerCase()) || (d.description || '').toLowerCase().includes(q.toLowerCase())) &&
+    (!q || window.deviceNames(d).some((name) => name.toLowerCase().includes(q.toLowerCase())) || (d.description || '').toLowerCase().includes(q.toLowerCase())) &&
     (!companyF || companyOf(d) === companyF) &&
     (!siteF || d.site_id === siteF) &&
     (!deptF || d.group_id === deptF));

@@ -6,6 +6,19 @@ tag.
 
 ## [Unreleased]
 
+### Added
+
+- **Choose how Macs are named.** On some networks a Mac's hostname is a name
+  the network gives it (reported: `imac.localdomain` on a UniFi network), not
+  the name set on the Mac. A new setting, **Settings → Devices
+  → macOS device name**, names Macs by the hostname their OS reports (the
+  default, as before) or by the **Computer Name** set on the Mac. Changing it renames every Mac at
+  once. The console keeps one Hostname column, and device search finds a Mac
+  by either name. Opening a Mac in MeshCentral by hostname keeps using the
+  hostname its OS reports.
+  - Needs the agent update: an older agent does not report the Computer Name,
+    and its Mac keeps its hostname. Migration 046 adds the reported names.
+
 ### Changed
 
 - **Consistent Hostname headers and device Description in Reports.** The

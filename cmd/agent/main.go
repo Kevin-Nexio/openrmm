@@ -385,6 +385,7 @@ func (a *agent) handshake(conn *websocket.Conn) error {
 	a.mu.Unlock()
 	reg := protocol.RegisterReq{
 		Hostname:        hostname,
+		ComputerName:    computerName(),
 		OS:              runtime.GOOS,
 		Arch:            runtime.GOARCH,
 		Version:         agentVersion,

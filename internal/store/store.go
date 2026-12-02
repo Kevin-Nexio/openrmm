@@ -108,7 +108,8 @@ func scanAgent(row pgx.Row) (*models.Agent, error) {
 		&a.SiteID, &a.GroupID, &a.Tags, &a.MeshID, &a.LastSeen, &a.RevokedAt, &a.CreatedAt, &a.EnrollTokenID, &a.MonitoringScopeSince,
 		&a.OSRole, &a.RoleOverride, &a.LoggedInUser, &a.LoggedInUserSince, &a.LastLoggedInUser, &a.LastLoggedInUserAt, &a.LastBootAt,
 		&a.DevicePublicKey, &a.DeviceKeyIssue, &a.PendingDevicePublicKey, &a.DeviceKeyIssueSince, &a.DeviceKeyIssueSeenAt,
-		&a.DeviceKeyIssueIP, &a.DeviceKeyIssueVersion, &a.DeviceKeyIssueCount, &a.DeviceKeyChangedAt, &a.DeviceKeyChangedBy)
+		&a.DeviceKeyIssueIP, &a.DeviceKeyIssueVersion, &a.DeviceKeyIssueCount, &a.DeviceKeyChangedAt, &a.DeviceKeyChangedBy,
+		&a.ReportedHostname, &a.ComputerName)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -119,7 +120,7 @@ func scanAgent(row pgx.Row) (*models.Agent, error) {
 	return &a, nil
 }
 
-const agentCols = `id, hostname, description, note, os, arch, version, status, site_id, group_id, tags, mesh_id, last_seen, revoked_at, created_at, enroll_token_id, monitoring_scope_since, os_role, role_override, logged_in_user, logged_in_user_since, last_logged_in_user, last_logged_in_user_at, last_boot_at, device_public_key, device_key_issue, pending_device_public_key, device_key_issue_since, device_key_issue_seen_at, device_key_issue_ip, device_key_issue_version, device_key_issue_count, device_key_changed_at, device_key_changed_by`
+const agentCols = `id, hostname, description, note, os, arch, version, status, site_id, group_id, tags, mesh_id, last_seen, revoked_at, created_at, enroll_token_id, monitoring_scope_since, os_role, role_override, logged_in_user, logged_in_user_since, last_logged_in_user, last_logged_in_user_at, last_boot_at, device_public_key, device_key_issue, pending_device_public_key, device_key_issue_since, device_key_issue_seen_at, device_key_issue_ip, device_key_issue_version, device_key_issue_count, device_key_changed_at, device_key_changed_by, reported_hostname, computer_name`
 
 // SetAgentMeta updates the operator-editable identification fields: description
 // (shown in the device list) and note (a private observation, detail-only).
@@ -249,12 +250,16 @@ func (s *Store) ListAgents(ctx context.Context) ([]models.Agent, error) {
 	return out, rows.Err()
 }
 
-// SearchAgents finds agents whose hostname matches a query (scope-tree search).
+// SearchAgents finds agents whose name matches a query (scope-tree search): the
+// hostname shown, the hostname the OS reports or a Mac's Computer Name, so a
+// device is found by either name whatever devices.macos_name shows.
 func (s *Store) SearchAgents(ctx context.Context, q string, limit int) ([]models.Agent, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
-	rows, err := s.pool.Query(ctx, `SELECT `+agentCols+` FROM agents WHERE hostname ILIKE '%' || $1 || '%' ORDER BY hostname LIMIT $2`, q, limit)
+	rows, err := s.pool.Query(ctx, `SELECT `+agentCols+` FROM agents
+		 WHERE hostname ILIKE '%' || $1 || '%' OR reported_hostname ILIKE '%' || $1 || '%' OR computer_name ILIKE '%' || $1 || '%'
+		 ORDER BY hostname LIMIT $2`, q, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -358,12 +363,21 @@ var ErrAgentOSChanged = errors.New("the device reported a different OS than it e
 // suddenly names another OS is not believed — it could otherwise move itself
 // into the policies (scripts, script variable values) meant for that OS. Only
 // an OS never recorded is filled in. ErrAgentOSChanged tells the caller.
-func (s *Store) RefreshAgentInfo(ctx context.Context, id, hostname, os, arch, version string) error {
+//
+// The names follow the same rule: a Computer Name, and a shown name taken from
+// it, are kept only for a device enrolled as a Mac. A Windows or Linux device
+// that now claims to be a Mac keeps the hostname it reports and no Computer
+// Name.
+func (s *Store) RefreshAgentInfo(ctx context.Context, id string, names AgentNames, os, arch, version string) error {
 	var kept string
 	err := s.pool.QueryRow(ctx,
-		`UPDATE agents SET hostname=$2, os=CASE WHEN os = '' THEN $3 ELSE os END, arch=$4, version=$5, last_seen=now()
+		`UPDATE agents SET
+		        hostname = CASE WHEN lower(CASE WHEN os = '' THEN $3 ELSE os END) IN ('darwin', 'macos') THEN $2 ELSE $6 END,
+		        reported_hostname=$6,
+		        computer_name = CASE WHEN lower(CASE WHEN os = '' THEN $3 ELSE os END) IN ('darwin', 'macos') THEN $7 ELSE '' END,
+		        os=CASE WHEN os = '' THEN $3 ELSE os END, arch=$4, version=$5, last_seen=now()
 		 WHERE id=$1 AND revoked_at IS NULL RETURNING os`,
-		id, hostname, os, arch, version).Scan(&kept)
+		id, names.Shown, os, arch, version, names.Reported, names.ComputerName).Scan(&kept)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -374,6 +388,37 @@ func (s *Store) RefreshAgentInfo(ctx context.Context, id, hostname, os, arch, ve
 		return ErrAgentOSChanged
 	}
 	return nil
+}
+
+// AgentNames are the names a device reports and the one the console shows for
+// it (models.ShownHostname chooses Shown from the other two).
+type AgentNames struct {
+	Shown, Reported, ComputerName string
+}
+
+// HostnameOnly is the names of a device that reports a hostname and nothing
+// else, shown as reported.
+func HostnameOnly(hostname string) AgentNames {
+	return AgentNames{Shown: hostname, Reported: hostname}
+}
+
+// ApplyMacOSNameSource renames every Mac as devices.macos_name now asks: by
+// its Computer Name, where its agent reported one, or by its reported
+// hostname. It returns how many devices changed name. A Mac whose agent never
+// reported a hostname of its own (one not seen since migration 046 kept
+// its last one) keeps the name it has.
+func (s *Store) ApplyMacOSNameSource(ctx context.Context, source string) (int64, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE agents SET hostname = CASE
+		    WHEN $1 = 'computer_name' AND computer_name <> '' THEN computer_name
+		    ELSE reported_hostname END
+		WHERE lower(os) IN ('darwin', 'macos') AND reported_hostname <> ''
+		  AND hostname IS DISTINCT FROM CASE
+		    WHEN $1 = 'computer_name' AND computer_name <> '' THEN computer_name
+		    ELSE reported_hostname END`, source)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
 }
 
 // RevokeAgent invalidates the device credential while preserving the endpoint's

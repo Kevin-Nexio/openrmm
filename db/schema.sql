@@ -1465,3 +1465,8 @@ CREATE INDEX IF NOT EXISTS idx_jobs_task_agent_created
     ON jobs (task_id, agent_id, created_at DESC)
     WHERE task_id IS NOT NULL;
 DROP INDEX IF EXISTS idx_jobs_task;
+
+-- Migration 046: the names a device reports, from which its hostname is chosen.
+ALTER TABLE agents
+    ADD COLUMN IF NOT EXISTS reported_hostname TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS computer_name TEXT NOT NULL DEFAULT '';

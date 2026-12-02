@@ -6,6 +6,9 @@ import { transformSync } from 'esbuild';
 const shared = await readFile(new URL('../src/fleet-tree.jsx', import.meta.url), 'utf8');
 const devices = await readFile(new URL('../src/screens-devices.jsx', import.meta.url), 'utf8');
 const patches = await readFile(new URL('../src/screens-patches.jsx', import.meta.url), 'utf8');
+// The device list finds a device by every name it has (labels.jsx).
+const labels = await readFile(new URL('../src/labels.jsx', import.meta.url), 'utf8');
+const deviceNames = new Function(labels.slice(labels.indexOf('function deviceNames('), labels.indexOf('\nwindow.auditActionLabel')) + '\nreturn deviceNames;')();
 const data = () => ({
   'sites-all': { sites: [{ id: 's1', client_id: 'c1', name: 'Main' }, { id: 's2', client_id: 'c2', name: 'Main' }] },
   'clients-all': { clients: [{ id: 'c2', name: 'Acme' }, { id: 'c1', name: 'Acme' }, { id: 'empty', name: 'Empty client' }] },
@@ -34,7 +37,7 @@ function harness(screen = 'devices', { org = true, storage = new Map(), userId =
     t: (key) => key, tn: (key, n) => `${key} ${n}`, timeAgo: (v) => v, formatList: (v) => v.join(', '),
     cx: (...v) => v.filter(Boolean).join(' '), inputCls: '', DEVICE_ROLES: [],
     localStorage: { getItem: (key) => storage.get(key), setItem: (key, value) => storage.set(key, value) },
-    window: { dataBus: { emit() {} }, ColumnPicker: 'ColumnPicker', osLabel: (v) => v, osFamily: (v) => v },
+    window: { dataBus: { emit() {} }, ColumnPicker: 'ColumnPicker', osLabel: (v) => v, osFamily: (v) => v, deviceNames },
     api: new Proxy({}, { get: (_, name) => async (...args) => { calls.push({ name, args }); return {}; } }),
     ...Object.fromEntries(['Page', 'PageHeader', 'Card', 'Icon', 'Input', 'Button', 'Select', 'Skeleton', 'EmptyState', 'OsIcon', 'StatusPill', 'ComplianceBadge', 'ConfirmDialog', 'PendingDeviceOperations', 'DeviceDetail', 'BulkDeployModal', 'Tip'].map((v) => [v, v])),
   };
