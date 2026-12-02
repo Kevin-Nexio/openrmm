@@ -428,7 +428,7 @@ jobs:
           cp deploy/public/install.sh deploy/public/install.ps1 deploy/public/uninstall.sh release/
           cp LICENSE THIRD_PARTY_NOTICES release/
           go build -buildvcs=false -o rmm-sign ./cmd/rmm-sign
-      - uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+      - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
       - name: Generate SBOM and checksums
         run: |
           syft dir:release -o spdx-json=release/SBOM.spdx.json
