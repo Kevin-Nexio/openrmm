@@ -19,6 +19,18 @@ tag.
   - Needs the agent update: an older agent does not report the Computer Name,
     and its Mac keeps its hostname. Migration 046 adds the reported names.
 
+### Security
+
+- **The release's SBOM is made away from the signing keys.** Syft, which
+  writes the SBOM, is a program the release workflow downloads when it runs.
+  It ran in the job that signs the release, where a compromised Syft release
+  could have read the signing keys and requested the job's OIDC token. It now
+  runs in a job of its own, with no secrets and a read-only token. The signing
+  job takes from it only a file named `SBOM.spdx.json` that parses as SPDX, and
+  takes the binaries by the IDs they were uploaded under, so an artifact
+  replaced under the same name is refused. The workflow policy check now keeps
+  third-party actions out of jobs that hold signing keys.
+
 ### Changed
 
 - **Consistent Hostname headers and device Description in Reports.** The
