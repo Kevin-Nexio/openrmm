@@ -21,11 +21,11 @@
 
 services:
   server:
-    image: ${OPENRMM_SERVER_IMAGE:-ghcr.io/openrmm-project/openrmm-server:0.13.1@sha256:3c2bfc5b7224040c3e563fbed4596c5fdcf160b439fc8e68ed3ba505d8b3fbd5}
+    image: ${OPENRMM_SERVER_IMAGE:-ghcr.io/openrmm-project/openrmm-server:0.13.2@sha256:15add6cc8f924375a13efdf1833a523b9fde465930ed81a42408bbdabb9b387e}
     build: !reset null
 
   frontend:
-    image: ${OPENRMM_FRONTEND_IMAGE:-ghcr.io/openrmm-project/openrmm-frontend:0.13.1@sha256:8cb6b84e3c973ecaf1ea23074460b11ef192cee91be270b7e1b508443ab4b87e}
+    image: ${OPENRMM_FRONTEND_IMAGE:-ghcr.io/openrmm-project/openrmm-frontend:0.13.2@sha256:033d72c337e0b72a98800e5e8f4a18fc6a472fc793404d6e64d2b332a3fc9d78}
     build: !reset null
     depends_on:
       artifacts:
@@ -39,7 +39,7 @@ services:
   # exits. Every installer and agent verifies these files against the release
   # key, so this service is a transport, not a trust boundary.
   artifacts:
-    image: ${OPENRMM_ARTIFACTS_IMAGE:-ghcr.io/openrmm-project/openrmm-artifacts:0.13.1@sha256:6a658b35a5f6133ae464a62bd3fc33aed70e1581aef5fc44e2075b1c5a92a3e1}
+    image: ${OPENRMM_ARTIFACTS_IMAGE:-ghcr.io/openrmm-project/openrmm-artifacts:0.13.2@sha256:91428e3716063afff19f845ba5dd487e5e8ba5d016927993b342034607b12c53}
     # The image runs as nginx's uid, but a new named volume belongs to root:
     # the copy runs as root, with no capabilities and no network, and leaves
     # world-readable files that nginx serves.
