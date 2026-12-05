@@ -156,6 +156,11 @@ func ValidateSchedule(t *Task) error {
 		return err
 	}
 	t.Timezone = tz
+	timeout, err := NormalizeJobTimeout(t.TimeoutSec)
+	if err != nil {
+		return err
+	}
+	t.TimeoutSec = timeout
 	switch t.ScheduleKind {
 	case ScheduleInterval:
 		if t.IntervalSec <= 0 {

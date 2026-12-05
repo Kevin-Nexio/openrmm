@@ -113,6 +113,7 @@ function JobCard({ job, device, defaultOpen, focused }) {
           <div className="text-[12px] text-faint mt-1 flex items-center gap-1.5 flex-wrap">
             <OsIcon os={device?.os} size={12} /><span className="text-muted">{device?.hostname || job.agent_id}</span>
             <span>·</span><span className="mono">{job.type === 'device_query' ? t('jobs.deviceQuery') : job.shell}</span>
+            {job.timeout_sec && (isAwaiting || job.timeout_sec !== 600) && <><span>·</span><span>{t('jobs.timeoutValue', { duration: fmtDuration(job.timeout_sec) })}</span></>}
             <span>·</span><span title={ai ? undefined : job.created_by}>{ai ? <span className="text-brandhi">{t('jobs.by', { who: t('jobs.aiAssistant') })}</span> : t('jobs.by', { who: jobCreator(job) })}</span>
             <span>·</span><span>{timeAgo(job.created_at)}</span>
             {job.approved_by && <><span>·</span><span className={job.autonomy ? 'text-brandhi' : undefined} title={job.approved_by}>{job.autonomy ? t('jobs.autonomyBasis', { basis: jobApprover(job) }) : t('jobs.approvedBy', { who: jobApprover(job) })}</span></>}
@@ -215,6 +216,7 @@ function BatchCard({ jobs, devMap, defaultOpen }) {
           </div>
           <div className="text-[12px] text-faint mt-1 flex items-center gap-1.5 flex-wrap">
             <span className="mono">{head.shell}</span><span>·</span>
+            {head.timeout_sec && (isAwaiting || head.timeout_sec !== 600) && <><span>{t('jobs.timeoutValue', { duration: fmtDuration(head.timeout_sec) })}</span><span>·</span></>}
             <span>{ai ? <span className="text-brandhi">{t('jobs.by', { who: t('jobs.aiAssistant') })}</span> : t('jobs.by', { who: jobCreator(head) })}</span><span>·</span>
             <span>{timeAgo(head.created_at)}</span>
             {Object.entries(counts).map(([s, n]) => <span key={s} className="inline-flex items-center gap-1"><span>·</span><StatusPill status={s} size="sm" /> {n}</span>)}

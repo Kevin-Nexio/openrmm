@@ -169,6 +169,10 @@ type JobMsg struct {
 	Type      string    `json:"type"`
 	Shell     string    `json:"shell"`
 	Script    string    `json:"script"`
+	// TimeoutSec is the maximum execution time in seconds for this job (5..86400).
+	// Agents that predate this field ignore it and keep their 10-minute default;
+	// updated agents enforce it and fall back to 10 minutes when 0 or out of range.
+	TimeoutSec int `json:"timeout_sec,omitempty"`
 	// Params are a released library script's declared parameters. The agent
 	// passes each one as an OPENRMM_PARAM_<NAME> environment variable and never
 	// splices it into the script text. Agents before 0.10.0 ignore them, which

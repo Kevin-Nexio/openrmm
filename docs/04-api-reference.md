@@ -161,7 +161,7 @@ acknowledges that confirmation.
 | Method | Path | Permission | Description |
 |--------|------|------------|-------------|
 | GET | `/api/jobs?agent_id=&limit=` | `jobs.view` | List jobs (newest first) |
-| POST | `/api/jobs` | `jobs.create` | Create/propose an approval-gated job: `{agent_id, shell, script, description, require_approval}`. An optional `variables` list of script variable names gives the job their values for the device at dispatch, as a library run gets them; it takes `scripts.manage` and `scripts.variables` on an unrestricted principal (what binding them to a saved script takes), refuses CMD and unknown names, and, like any job, waits for approval unless `require_approval: false` comes from a caller who may skip it ([25](25-script-variables.md#api)) |
+| POST | `/api/jobs` | `jobs.create` | Create/propose an approval-gated job: `{agent_id, shell, script, description, timeout_sec?, require_approval}`. `timeout_sec` is optional (5–86400, default 600). An optional `variables` list of script variable names gives the job their values for the device at dispatch, as a library run gets them; it takes `scripts.manage` and `scripts.variables` on an unrestricted principal (what binding them to a saved script takes), refuses CMD and unknown names, and, like any job, waits for approval unless `require_approval: false` comes from a caller who may skip it ([25](25-script-variables.md#api)) |
 | POST | `/api/jobs/bulk` | `jobs.create` | Mass deployment — one script to many devices, approval-gated |
 | GET | `/api/jobs/{id}` | `jobs.view` | One job (with result) |
 | POST | `/api/jobs/{id}/approve` | `jobs.manage` | Approve → dispatch |
@@ -183,9 +183,9 @@ none.
 `POST /jobs` body:
 ```json
 { "agent_id": "...", "shell": "bash", "script": "...",
-  "description": "...", "require_approval": true }
+  "description": "...", "timeout_sec": 600, "require_approval": true }
 ```
-`require_approval` defaults to `true`. `false` is honored only when the instance
+`timeout_sec` is optional (`5`–`86400` whole seconds, default `600`). An explicit `null`, a fraction, a string or an out-of-range value returns **400** rather than the default. `require_approval` defaults to `true`. `false` is honored only when the instance
 allows it (`jobs.allow_unapproved` in `PUT /api/config`, off by default) **and**
 the caller holds both `jobs.manage` and `settings.manage`; otherwise the request
 remains approval-gated. AI proposal tools never use this bypass.
@@ -194,11 +194,11 @@ remains approval-gated. AI proposal tools never use this bypass.
 
 ```json
 { "agent_ids": ["..."], "site_id": "...", "group_id": "...",
-  "shell": "bash", "script": "...", "description": "..." }
+  "shell": "bash", "script": "...", "description": "...", "timeout_sec": 600 }
 ```
 or, to deploy a saved library script:
 ```json
-{ "agent_ids": ["..."], "script_id": "...", "params": { "site": "hq" }, "description": "..." }
+{ "agent_ids": ["..."], "script_id": "...", "params": { "site": "hq" }, "description": "...", "timeout_sec": 600 }
 ```
 A library script runs **by id** on every device, as **Run script ▸ From
 library** does on one: `params` take values only from the script's declared
@@ -492,7 +492,7 @@ Two profiles; details in [20-email-notifications](20-email-notifications.md).
 | POST | `/api/script-categories` | `scripts.manage` | Register a category (`{name}`) so it exists before any script is filed under it. 409 when the name is taken, compared without case. Audited as `script.category.create` |
 | PUT | `/api/script-categories/{name}` | `scripts.manage` | Rename the category and every script filed under it (`{name:"new"}`). Onto a name in use this **merges** the two. 404 when no such category. Audited as `script.category.rename` |
 | DELETE | `/api/script-categories/{name}` | `scripts.manage` | Remove the category and return its scripts to uncategorized. The scripts are kept. Audited as `script.category.delete` |
-| POST | `/api/devices/{id}/run-script` | `jobs.create` | `{script_id, require_approval, params}` → approval-gated job. `require_approval:false` is honored only when the instance allows it (`jobs.allow_unapproved`) and the caller also has `jobs.manage` and `settings.manage`. A script with parameters needs `params` (checked against its declaration). A run with parameters or script variables follows the same approval rule as any run. |
+| POST | `/api/devices/{id}/run-script` | `jobs.create` | `{script_id, require_approval, params, timeout_sec?}` → approval-gated job. `timeout_sec` is optional (5–86400, default 600). `require_approval:false` is honored only when the instance allows it (`jobs.allow_unapproved`) and the caller also has `jobs.manage` and `settings.manage`. A script with parameters needs `params` (checked against its declaration). A run with parameters or script variables follows the same approval rule as any run. |
 
 ## Checks & results
 
@@ -518,9 +518,9 @@ Two profiles; details in [20-email-notifications](20-email-notifications.md).
 |--------|------|------------|-------------|
 | GET | `/api/tasks?agent_id=&policy_id=` | `tasks.view` | List tasks, with `attachments` as for checks |
 | GET | `/api/tasks/{id}/targets` | `tasks.view` | Count of agents a run would hit (in caller scope) |
-| POST | `/api/tasks` | `tasks.manage` | Create (`name, script_id` or `shell+script`, `schedule_kind` + `interval_sec` / `run_at_minute` / `days_of_week`+`run_at_minutes`, `timezone`, and `attachments` or the `agent_id` / `policy_id` shorthand, as for checks). `timezone` is the IANA zone the times of day are in (default `UTC`); anything else, `Local` included, is a **400** |
-| PUT | `/api/tasks/{id}` | `tasks.manage` | Update. Without `timezone`, the task keeps its zone |
-| POST | `/api/tasks/{id}/run` | `tasks.manage` | Run now on every device it reaches through any attachment, once each, in the caller's scope (returns `{queued}`) |
+| POST | `/api/tasks` | `tasks.manage` | Create (`name, script_id` or `shell+script`, `schedule_kind` + `interval_sec` / `run_at_minute` / `days_of_week`+`run_at_minutes`, `timezone`, optional `timeout_sec` 5–86400 default 600, and `attachments` or the `agent_id` / `policy_id` shorthand, as for checks). `timezone` is the IANA zone the times of day are in (default `UTC`); anything else, `Local` included, is a **400** |
+| PUT | `/api/tasks/{id}` | `tasks.manage` | Update. Without `timezone`, the task keeps its zone; without `timeout_sec`, the task keeps its timeout |
+| POST | `/api/tasks/{id}/run` | `tasks.manage` | Run now on every device it reaches through any attachment, once each, in the caller's scope (returns `{queued}`). Audited as `task.start` |
 | GET | `/api/edit-proposals?kind=&status=` | the object's view permission | Edits the AI proposed (`kind`: script, check, task, policy, patch_policy; `status`: pending, applied, rejected, stale, superseded, failed), only for objects the caller may see |
 | GET | `/api/edit-proposals/{id}` | the object's view permission | `{proposal, current, proposed, stale, names}`: the object now and as the proposal would leave it |
 | POST | `/api/edit-proposals/{id}/apply` | the permission an edit by hand takes | Apply it as the caller through the console's own handlers. **409** when it is stale (the object changed), no longer pending, or a step is refused (status `failed`, the outcome names the step) |

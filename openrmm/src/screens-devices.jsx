@@ -413,6 +413,7 @@ function BulkDeployModal({ open, onClose, devices, sites, clients, navigate }) {
   const [shell, setShell] = useState('bash');
   const [script, setScript] = useState('');
   const [desc, setDesc] = useState('');
+  const [timeoutSec, setTimeoutSec] = useState(600);
   const [busy, setBusy] = useState(false);
   // The script is typed here ('text') or is a saved one run by id ('library'),
   // which takes its parameters and script variables to every device.
@@ -431,12 +432,12 @@ function BulkDeployModal({ open, onClose, devices, sites, clients, navigate }) {
     setLibId(id);
     setValues(Object.fromEntries(((s && s.params) || []).map((p) => [p.name, p.kind === 'enum' ? (p.values || [])[0] || '' : ''])));
   };
-  useEffect(() => { if (open) { setSel({}); setQ(''); setCompanyF(''); setSiteF(''); setDeptF(''); setScript(''); setDesc(''); setShell('bash'); setSource('text'); setLibId(''); setValues({}); } }, [open]);
+  useEffect(() => { if (open) { setSel({}); setQ(''); setCompanyF(''); setSiteF(''); setDeptF(''); setScript(''); setDesc(''); setTimeoutSec(600); setShell('bash'); setSource('text'); setLibId(''); setValues({}); } }, [open]);
 
   const clientOfSite = (sid) => (sites.find((s) => s.id === sid) || {}).client_id;
   const companyOf = (d) => clientOfSite(d.site_id);
   const ids = Object.keys(sel).filter((k) => sel[k]);
-  const ready = ids.length > 0 && (source === 'library' ? !!lib && !missing : !!script.trim());
+  const ready = ids.length > 0 && (source === 'library' ? !!lib && !missing : !!script.trim()) && jobTimeoutValid(timeoutSec);
   const toggle = (id) => setSel((s) => ({ ...s, [id]: !s[id] }));
   const filtered = devices.filter((d) =>
     (!q || window.deviceNames(d).some((name) => name.toLowerCase().includes(q.toLowerCase())) || (d.description || '').toLowerCase().includes(q.toLowerCase())) &&
@@ -450,11 +451,13 @@ function BulkDeployModal({ open, onClose, devices, sites, clients, navigate }) {
     if (!ready) return;
     setBusy(true);
     try {
+      // The default limit is left out, as before limits could be set.
+      const timeout = Number(timeoutSec) !== 600 ? { timeout_sec: Number(timeoutSec) } : {};
       // A saved script is described as "library: <name>" by the server unless
       // the operator wrote something, as a run from one device is.
       const body = lib
-        ? { agent_ids: ids, script_id: lib.id, ...(declared.length ? { params: values } : {}), ...(desc ? { description: desc } : {}) }
-        : { agent_ids: ids, shell, script, description: desc || t('deploy.defaultDesc', { devices: tn('bulk.devices', ids.length) }) };
+        ? { agent_ids: ids, script_id: lib.id, ...(declared.length ? { params: values } : {}), ...(desc ? { description: desc } : {}), ...timeout }
+        : { agent_ids: ids, shell, script, description: desc || t('deploy.defaultDesc', { devices: tn('bulk.devices', ids.length) }), ...timeout };
       const r = await api.createBulkJob(body);
       toast.success(t('deploy.created'), r.companies > 1 ? t('deploy.createdSplit', { jobs: tn('bulk.jobs', r.count), companies: r.companies }) : t('deploy.createdOne', { jobs: tn('bulk.jobs', r.count) }));
       onClose();
@@ -530,6 +533,7 @@ function BulkDeployModal({ open, onClose, devices, sites, clients, navigate }) {
                   script that uses them is deployed from the library. */}
               <Field label={t('deploy.script')} hint={t(canLibrary ? 'deploy.noVariablesHint' : 'deploy.noVariablesHintNoLibrary')}><CodeEditor value={script} onChange={setScript} shell={shell} minHeight={150} placeholder={t('deploy.scriptPlaceholder')} /></Field>
             </>}
+            <JobTimeoutField value={timeoutSec} onChange={setTimeoutSec} />
           </div>
         </div>
         <div className="flex items-center justify-between gap-3 pt-3 border-t border-line/60">
@@ -2410,7 +2414,7 @@ function DeviceJobs({ id, navigate, onClose }) {
               <Icon name={open ? 'chevdown' : 'chevright'} size={14} className="text-faint shrink-0" />
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2"><span className="text-[13px] text-ink font-medium truncate">{j.description}</span>{j.created_by.startsWith('ai:') && <Icon name="sparkle" size={12} className="text-brandhi" />}</div>
-                <div className="text-[11.5px] text-faint mt-0.5"><span title={j.created_by}>{window.jobCreator ? window.jobCreator(j) : j.created_by}</span> · {timeAgo(j.created_at)}{j.exit_code != null && <span className="mono"> · {t('djobs.exit', { code: j.exit_code })}</span>}</div>
+                <div className="text-[11.5px] text-faint mt-0.5"><span title={j.created_by}>{window.jobCreator ? window.jobCreator(j) : j.created_by}</span> · {timeAgo(j.created_at)}{j.timeout_sec && j.timeout_sec !== 600 && <> · {t('jobs.timeoutValue', { duration: fmtDuration(j.timeout_sec) })}</>}{j.exit_code != null && <span className="mono"> · {t('djobs.exit', { code: j.exit_code })}</span>}</div>
               </div>
               <StatusPill status={j.status} size="sm" pulse />
             </button>
@@ -2512,7 +2516,7 @@ function DeviceTasks({ id, navigate, onClose }) {
           <div className="min-w-0 flex-1">
             <div className="text-[13px] text-ink font-medium truncate">{task.name}</div>
             <div className="text-[11.5px] text-faint mt-0.5 flex flex-wrap items-center gap-x-1.5">
-              <span className="inline-flex items-center gap-1"><Icon name="clock" size={12} />{window.taskSchedule(task)}</span><span>·</span><MonitoringSource row={task} />
+              <span className="inline-flex items-center gap-1"><Icon name="clock" size={12} />{window.taskSchedule(task)}</span>{task.timeout_sec && task.timeout_sec !== 600 && <><span>·</span><span>{t('jobs.timeoutValue', { duration: fmtDuration(task.timeout_sec) })}</span></>}<span>·</span><MonitoringSource row={task} />
             </div>
             <div className="text-[11px] text-faint mt-0.5">{task.last_run_at ? t('dtasks.lastRun', { when: timeAgo(task.last_run_at) }) : t('dtasks.neverRun')}</div>
           </div>
@@ -2540,6 +2544,7 @@ function RunScriptForm({ device, onCreated }) {
   const defShell = device.os.toLowerCase().includes('win') ? 'powershell' : 'bash';
   const [shell, setShell] = useState(defShell);
   const [desc, setDesc] = useState('');
+  const [timeoutSec, setTimeoutSec] = useState(600);
   // The editor starts empty with the sample as its placeholder. Starting it
   // with the sample as text made every new script begin with deleting it.
   const [script, setScript] = useState('');
@@ -2565,7 +2570,7 @@ function RunScriptForm({ device, onCreated }) {
   const [vars, setVars] = useState([]);
   const adHocVars = canBind && !byId && shell !== 'cmd' ? vars : [];
   const pickable = (varsQ.data?.variables || []).filter((v) => !v.pending && !vars.includes(v.name)).map((v) => ({ value: v.name, label: v.name }));
-  const clear = () => { setScript(''); setDesc(''); setShell(defShell); setLib(null); setValues({}); setVars([]); };
+  const clear = () => { setScript(''); setDesc(''); setTimeoutSec(600); setShell(defShell); setLib(null); setValues({}); setVars([]); };
   const [busy, setBusy] = useState(false);
   const [runNow, setRunNow] = useState(false);
   const scriptsQ = useQuery(['scripts-pick'], () => can('scripts.view') ? api.listScripts() : Promise.resolve({ scripts: [] }), { invalidateOn: ['scripts'] });
@@ -2582,8 +2587,10 @@ function RunScriptForm({ device, onCreated }) {
   const submit = async () => {
     setBusy(true);
     try {
-      if (byId) await api.runLibraryScript(device.id, lib.id, values, { direct });
-      else await api.createJob({ agent_id: device.id, shell, script, description: desc || t('run.defaultDesc'), require_approval: !direct, ...(adHocVars.length ? { variables: adHocVars } : {}) });
+      // The default limit is left out, as before limits could be set.
+      const timeout = Number(timeoutSec) !== 600 ? { timeout_sec: Number(timeoutSec) } : {};
+      if (byId) await api.runLibraryScript(device.id, lib.id, values, { direct, ...timeout });
+      else await api.createJob({ agent_id: device.id, shell, script, description: desc || t('run.defaultDesc'), require_approval: !direct, ...(adHocVars.length ? { variables: adHocVars } : {}), ...timeout });
       if (direct) toast.success(t('run.dispatched'), t('run.runningOn', { host: device.hostname }));
       else toast.success(t('run.created'), t('run.queued'));
       onCreated();
@@ -2631,6 +2638,7 @@ function RunScriptForm({ device, onCreated }) {
         </Field>
       </div>
       <Field label={t('common.description')}><Input value={desc} onChange={(e) => setDesc(e.target.value)} placeholder={t('run.whatDoes')} /></Field>
+      <JobTimeoutField value={timeoutSec} onChange={setTimeoutSec} />
       <Field label={t('deploy.script')}><CodeEditor value={script} onChange={setScript} shell={shell} minHeight={220} placeholder={sample} /></Field>
       {byId && (
         <div className="rounded-xl border border-line bg-elevated/50 px-3.5 py-3 space-y-3" data-run="library">
@@ -2667,7 +2675,7 @@ function RunScriptForm({ device, onCreated }) {
       )}
       <div className="flex justify-end gap-2">
         {(script || desc) && <Button variant="ghost" icon="close" onClick={clear} disabled={busy}>{t('run.clear')}</Button>}
-        <Button variant="primary" icon="plus" loading={busy} onClick={submit} disabled={!script.trim() || missing}>{direct ? t('run.runNowOn', { host: device.hostname }) : t('run.createGated')}</Button>
+        <Button variant="primary" icon="plus" loading={busy} onClick={submit} disabled={!script.trim() || missing || !jobTimeoutValid(timeoutSec)}>{direct ? t('run.runNowOn', { host: device.hostname }) : t('run.createGated')}</Button>
       </div>
     </div>
   );

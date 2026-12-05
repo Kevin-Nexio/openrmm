@@ -491,7 +491,7 @@ const api = {
   // with the script id and are checked against the declaration. direct asks to
   // skip approval, which the server grants only when the instance allows it and
   // the caller holds jobs.manage and settings.manage.
-  runLibraryScript(agentId, scriptId, params, { direct } = {}) { return POST('/api/devices/' + agentId + '/run-script', { script_id: scriptId, params, ...(direct ? { require_approval: false } : {}) }); },
+  runLibraryScript(agentId, scriptId, params, { direct, timeout_sec } = {}) { return POST('/api/devices/' + agentId + '/run-script', { script_id: scriptId, params, ...(direct ? { require_approval: false } : {}), ...(timeout_sec != null ? { timeout_sec } : {}) }); },
   deleteScript(id) { return DELETE('/api/scripts/' + id); },
   // Categories are not rows: they exist while scripts name them. Listing them is
   // what lets the editor offer what already exists instead of asking for free
@@ -514,6 +514,7 @@ const api = {
     return POST('/api/jobs', {
       agent_id: agentId, shell: body.shell, script: body.script,
       description: body.description || ('Run script: ' + (body.name || 'manual')),
+      ...(body.timeout_sec != null ? { timeout_sec: body.timeout_sec } : {}),
     });
   },
 

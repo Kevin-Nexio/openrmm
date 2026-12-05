@@ -401,6 +401,7 @@ function ScriptEditor({ script, onClose, categories = [] }) {
 function RunOnDevice({ script, devMap, onClose, onDone }) {
   const toast = useToast();
   const [dev, setDev] = useState('');
+  const [timeoutSec, setTimeoutSec] = useState(600);
   const [busy, setBusy] = useState(false);
   const declared = script.params || [];
   const [values, setValues] = useState(() => Object.fromEntries(declared.map((p) => [p.name, p.kind === 'enum' ? (p.values || [])[0] || '' : ''])));
@@ -409,10 +410,12 @@ function RunOnDevice({ script, devMap, onClose, onDone }) {
   const run = async () => {
     setBusy(true);
     try {
+      // The default limit is left out, as before limits could be set.
+      const timeout = Number(timeoutSec) !== 600 ? { timeout_sec: Number(timeoutSec) } : {};
       // With declared parameters the stored script runs, by id, with the values
       // as data; the server checks them against the declaration.
-      if (declared.length > 0 || (script.variables || []).length > 0) await api.runLibraryScript(dev, script.id, values);
-      else await api.runScript(dev, { shell: script.shell, script: script.body, description: t('script.runDesc', { name: script.name }), name: script.name });
+      if (declared.length > 0 || (script.variables || []).length > 0) await (timeout.timeout_sec ? api.runLibraryScript(dev, script.id, values, timeout) : api.runLibraryScript(dev, script.id, values));
+      else await api.runScript(dev, { shell: script.shell, script: script.body, description: t('script.runDesc', { name: script.name }), name: script.name, ...timeout });
       toast.success(t('run.created'), t('script.queuedOn', { host: devMap[dev].hostname })); onClose(); onDone();
     }
     catch (e) { toast.error(t('common.failed'), e.message); } finally { setBusy(false); }
@@ -430,7 +433,8 @@ function RunOnDevice({ script, devMap, onClose, onDone }) {
               : <Input className="mono" value={values[p.name]} onChange={(e) => setValues((v) => ({ ...v, [p.name]: e.target.value }))} placeholder={p.pattern} />}
           </Field>
         ))}
-        <div className="flex justify-end gap-2 mt-5"><Button variant="ghost" onClick={onClose}>{t('action.cancel')}</Button><Button variant="primary" icon="plus" loading={busy} disabled={!dev || missing} onClick={run}>{t('script.createJob')}</Button></div>
+        <JobTimeoutField value={timeoutSec} onChange={setTimeoutSec} className="mt-3" />
+        <div className="flex justify-end gap-2 mt-5"><Button variant="ghost" onClick={onClose}>{t('action.cancel')}</Button><Button variant="primary" icon="plus" loading={busy} disabled={!dev || missing || !jobTimeoutValid(timeoutSec)} onClick={run}>{t('script.createJob')}</Button></div>
       </div>
     </Modal>
   );
@@ -812,7 +816,7 @@ function PolicyDetail({ policy, onClose, onSaved }) {
             {tasks.length ? <div className="space-y-2">{tasks.map((task) => (
               <div key={task.id} className="flex items-center gap-3 rounded-xl border border-line bg-card px-3.5 py-3">
                 <Icon name="tasks" size={15} className="text-muted" />
-                <div className="flex-1 min-w-0"><div className="flex items-center gap-2"><span className="text-[13px] text-ink font-medium truncate">{task.name}</span>{sharedBadge(task)}</div><div className="text-[11px] text-faint">{window.taskSchedule(task)}</div></div>
+                <div className="flex-1 min-w-0"><div className="flex items-center gap-2"><span className="text-[13px] text-ink font-medium truncate">{task.name}</span>{sharedBadge(task)}</div><div className="text-[11px] text-faint">{window.taskSchedule(task)}{task.timeout_sec && task.timeout_sec !== 600 ? ' · ' + t('jobs.timeoutValue', { duration: fmtDuration(task.timeout_sec) }) : ''}</div></div>
                 <Toggle checked={task.enabled} onChange={() => (!task.enabled && awaitingReview(task) ? setReviewTask(task) : setConfirmToggleTask(task))} disabled={!canTasks} />
                 {canTasks && <Button size="sm" variant="ghost" icon="edit" onClick={() => setEditTask(task)}>{t('action.edit')}</Button>}
               </div>))}</div>

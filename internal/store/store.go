@@ -555,7 +555,7 @@ func (s *Store) APITokenExists(ctx context.Context, hash string) (bool, error) {
 // approved_by (a user id, or the user who released the script in an
 // autonomous run's "pre-approved by <id> (hash …)"). Ids stay the stored,
 // audited value; the console shows the name and falls back to the id.
-const jobCols = `id, agent_id, type, description, shell, script, status, requires_approval,
+const jobCols = `id, agent_id, type, description, shell, script, timeout_sec, status, requires_approval,
 	created_by, approved_by, task_id, batch_id, exit_code, stdout, stderr, created_at, updated_at,
 	autonomy, script_id, params, variables,
 	COALESCE((SELECT u.username FROM users u WHERE u.id::text =
@@ -566,7 +566,7 @@ const jobCols = `id, agent_id, type, description, shell, script, status, require
 func scanJob(row pgx.Row) (*models.Job, error) {
 	var j models.Job
 	var params, variables []byte
-	err := row.Scan(&j.ID, &j.AgentID, &j.Type, &j.Description, &j.Shell, &j.Script, &j.Status,
+	err := row.Scan(&j.ID, &j.AgentID, &j.Type, &j.Description, &j.Shell, &j.Script, &j.TimeoutSec, &j.Status,
 		&j.RequiresApproval, &j.CreatedBy, &j.ApprovedBy, &j.TaskID, &j.BatchID, &j.ExitCode, &j.Stdout, &j.Stderr,
 		&j.CreatedAt, &j.UpdatedAt, &j.Autonomy, &j.ScriptID, &params, &variables, &j.CreatedByName, &j.ApprovedByName)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -602,11 +602,15 @@ func jobParamsJSON(params map[string]string) []byte {
 // CreateJob inserts a new job.
 func (s *Store) CreateJob(ctx context.Context, j *models.Job) (*models.Job, error) {
 	j.ID = newID()
+	timeoutSec := j.TimeoutSec
+	if timeoutSec == 0 {
+		timeoutSec = models.DefaultJobTimeoutSec
+	}
 	_, err := s.pool.Exec(ctx,
-		`INSERT INTO jobs (id, agent_id, type, description, shell, script, status, requires_approval, created_by, task_id, batch_id,
+		`INSERT INTO jobs (id, agent_id, type, description, shell, script, timeout_sec, status, requires_approval, created_by, task_id, batch_id,
 		   approved_by, autonomy, script_id, params, variables)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
-		j.ID, j.AgentID, j.Type, j.Description, j.Shell, j.Script, j.Status, j.RequiresApproval, j.CreatedBy, j.TaskID, j.BatchID,
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+		j.ID, j.AgentID, j.Type, j.Description, j.Shell, j.Script, timeoutSec, j.Status, j.RequiresApproval, j.CreatedBy, j.TaskID, j.BatchID,
 		j.ApprovedBy, j.Autonomy, j.ScriptID, jobParamsJSON(j.Params), jobVariablesJSON(j.Variables))
 	if err != nil {
 		return nil, err
@@ -659,11 +663,15 @@ func (s *Store) CreateAutonomousJob(ctx context.Context, j *models.Job, limits A
 		return nil, ErrRateLimited
 	}
 	j.ID = newID()
+	timeoutSec := j.TimeoutSec
+	if timeoutSec == 0 {
+		timeoutSec = models.DefaultJobTimeoutSec
+	}
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO jobs (id, agent_id, type, description, shell, script, status, requires_approval, created_by,
+		`INSERT INTO jobs (id, agent_id, type, description, shell, script, timeout_sec, status, requires_approval, created_by,
 		   approved_by, autonomy, script_id, params, variables)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,false,$8,$9,$10,$11,$12,$13)`,
-		j.ID, j.AgentID, j.Type, j.Description, j.Shell, j.Script, models.JobPending, j.CreatedBy,
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,false,$9,$10,$11,$12,$13,$14)`,
+		j.ID, j.AgentID, j.Type, j.Description, j.Shell, j.Script, timeoutSec, models.JobPending, j.CreatedBy,
 		j.ApprovedBy, j.Autonomy, j.ScriptID, jobParamsJSON(j.Params), jobVariablesJSON(j.Variables)); err != nil {
 		return nil, err
 	}

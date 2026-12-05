@@ -412,7 +412,10 @@ type Task struct {
 	// are in, daylight saving included. A task created without one is UTC;
 	// an edit that sends none keeps the zone it had.
 	Timezone string `json:"timezone"`
-	Enabled  bool   `json:"enabled"`
+	// TimeoutSec is the maximum execution time in seconds for each job this
+	// task creates (5..86400, default 600).
+	TimeoutSec int  `json:"timeout_sec"`
+	Enabled    bool `json:"enabled"`
 	// ProposedBy names the AI actor that authored this task, empty when a person
 	// did. It is permanent provenance and survives review. ApprovedBy names the
 	// person who released it. An unreviewed proposal cannot be enabled — the

@@ -1672,7 +1672,7 @@ func (s *Store) ListCheckResultsForUser(ctx context.Context, checkID, agentID, u
 
 // taskCols are a task's columns, in scan order, for queries that alias tasks
 // as t. Attachments are loaded apart (withTaskAttachments).
-const taskCols = `t.id, t.name, t.script_id, t.shell, t.script, t.schedule_kind, t.interval_sec, t.run_at_minute, t.days_of_week, t.run_at_minutes, t.timezone, t.enabled, t.proposed_by, t.approved_by, t.created_at`
+const taskCols = `t.id, t.name, t.script_id, t.shell, t.script, t.schedule_kind, t.interval_sec, t.run_at_minute, t.days_of_week, t.run_at_minutes, t.timezone, t.timeout_sec, t.enabled, t.proposed_by, t.approved_by, t.created_at`
 
 // int32s / ints bridge the INTEGER[] column (pgx wants []int32) and the model's
 // []int field, so callers never deal with the width mismatch.
@@ -1696,7 +1696,7 @@ func scanTask(row pgx.Row) (*models.Task, error) {
 	var t models.Task
 	var mins []int32
 	err := row.Scan(&t.ID, &t.Name, &t.ScriptID, &t.Shell, &t.Script,
-		&t.ScheduleKind, &t.IntervalSec, &t.RunAtMinute, &t.DaysOfWeek, &mins, &t.Timezone, &t.Enabled, &t.ProposedBy, &t.ApprovedBy, &t.CreatedAt)
+		&t.ScheduleKind, &t.IntervalSec, &t.RunAtMinute, &t.DaysOfWeek, &mins, &t.Timezone, &t.TimeoutSec, &t.Enabled, &t.ProposedBy, &t.ApprovedBy, &t.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -1730,10 +1730,14 @@ func insertTask(ctx context.Context, q dbQuerier, t *models.Task) error {
 		return ErrPendingSingleAttachment
 	}
 	t.ID = newID()
+	timeoutSec := t.TimeoutSec
+	if timeoutSec == 0 {
+		timeoutSec = models.DefaultJobTimeoutSec
+	}
 	_, err := q.Exec(ctx,
-		`INSERT INTO tasks (id, name, script_id, shell, script, schedule_kind, interval_sec, run_at_minute, days_of_week, run_at_minutes, enabled, proposed_by, approved_by, timezone)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,COALESCE(NULLIF($14,''),'UTC'))`,
-		t.ID, t.Name, t.ScriptID, t.Shell, t.Script, t.ScheduleKind, t.IntervalSec, t.RunAtMinute, t.DaysOfWeek, int32s(t.RunAtMinutes), t.Enabled, t.ProposedBy, t.ApprovedBy, t.Timezone)
+		`INSERT INTO tasks (id, name, script_id, shell, script, schedule_kind, interval_sec, run_at_minute, days_of_week, run_at_minutes, enabled, proposed_by, approved_by, timezone, timeout_sec)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,COALESCE(NULLIF($14,''),'UTC'),$15)`,
+		t.ID, t.Name, t.ScriptID, t.Shell, t.Script, t.ScheduleKind, t.IntervalSec, t.RunAtMinute, t.DaysOfWeek, int32s(t.RunAtMinutes), t.Enabled, t.ProposedBy, t.ApprovedBy, t.Timezone, timeoutSec)
 	if err != nil {
 		return err
 	}
@@ -1808,8 +1812,9 @@ func (s *Store) TasksForAgent(ctx context.Context, agentID string, _, _ *string)
 func (s *Store) UpdateTask(ctx context.Context, t *models.Task) error {
 	_, err := s.pool.Exec(ctx,
 		`UPDATE tasks SET name=$2, script_id=$3, shell=$4, script=$5, schedule_kind=$6, interval_sec=$7, run_at_minute=$8, days_of_week=$9, run_at_minutes=$10, enabled=$11, approved_by=$12,
-		        timezone=COALESCE(NULLIF($13,''), timezone) WHERE id=$1`,
-		t.ID, t.Name, t.ScriptID, t.Shell, t.Script, t.ScheduleKind, t.IntervalSec, t.RunAtMinute, t.DaysOfWeek, int32s(t.RunAtMinutes), t.Enabled, t.ApprovedBy, t.Timezone)
+		        timezone=COALESCE(NULLIF($13,''), timezone),
+		        timeout_sec=COALESCE(NULLIF($14, 0), timeout_sec) WHERE id=$1`,
+		t.ID, t.Name, t.ScriptID, t.Shell, t.Script, t.ScheduleKind, t.IntervalSec, t.RunAtMinute, t.DaysOfWeek, int32s(t.RunAtMinutes), t.Enabled, t.ApprovedBy, t.Timezone, t.TimeoutSec)
 	return err
 }
 
@@ -1856,6 +1861,30 @@ func (s *Store) LastTaskRunTime(ctx context.Context, taskID, agentID string) (ti
 	}
 	return *t, nil
 }
+
+// HasActiveTaskJob reports whether a task's previous run on an agent may still
+// be going, so the scheduler does not start the next one over it when the
+// task's timeout is longer than its interval. An unfinished run counts only
+// while it could still be running: its timeout (or the ten minutes an older
+// agent keeps) from when it was last queued or sent, plus a margin for the
+// result to arrive. Past that it stops holding the task, instead of holding it
+// forever: a result that never came back, or a pending run the agent's full
+// queue refused, which is re-sent only when the agent reconnects. The scheduler
+// only runs tasks on connected agents, so a run waiting for an offline one
+// does not stack up behind it either way.
+func (s *Store) HasActiveTaskJob(ctx context.Context, taskID, agentID string) (bool, error) {
+	var active bool
+	err := s.pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM jobs WHERE task_id=$1 AND agent_id=$2
+		     AND status IN ('pending','sent','running')
+		     AND updated_at > now() - make_interval(secs => GREATEST(timeout_sec, $3) + $4))`,
+		taskID, agentID, models.DefaultJobTimeoutSec, int(taskRunResultMargin/time.Second)).Scan(&active)
+	return active, err
+}
+
+// taskRunResultMargin is how long after a sent run's timeout the scheduler
+// still waits for its result before it may start the task again.
+const taskRunResultMargin = 5 * time.Minute
 
 // ===================== Alerts =====================
 

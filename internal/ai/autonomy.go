@@ -227,6 +227,24 @@ func redactModelText(s string, nesting int, omitted *bool) string {
 
 var escapedModelObject = regexp.MustCompile(`\{\s*\\+"`)
 
+func looksLikeJSONLiteral(tail string) bool {
+	for _, kw := range []string{"true", "false", "null"} {
+		if strings.HasPrefix(tail, kw) {
+			if len(tail) == len(kw) {
+				return true
+			}
+			switch tail[len(kw)] {
+			case ',', ']', ' ', '\t', '\r', '\n':
+				return true
+			}
+		} else if strings.HasPrefix(kw, tail) {
+			// Truncated JSON literal right at the end of the buffer (e.g. "[tr").
+			return true
+		}
+	}
+	return false
+}
+
 func looksLikeModelJSON(s string) bool {
 	if len(s) == 0 {
 		return false
@@ -236,7 +254,13 @@ func looksLikeModelJSON(s string) bool {
 		return tail == "" || tail[0] == '"' || tail[0] == '}'
 	}
 	if s[0] == '[' {
-		return tail == "" || strings.ContainsRune(`{"[-0123456789tfn]`, rune(tail[0]))
+		if tail == "" {
+			return true
+		}
+		if strings.ContainsRune(`{"[-0123456789]`, rune(tail[0])) {
+			return true
+		}
+		return looksLikeJSONLiteral(tail)
 	}
 	return false
 }
@@ -446,12 +470,13 @@ var autonomyToolDefs = []Tool{
 	{Type: "function", Function: FunctionDef{
 		Name: "run_preapproved_action",
 		Description: "Run a pre-approved action (a released library script, from list_preapproved_actions) on ONE device, with values for its " +
-			"declared parameters only. If the user's role allows it, it runs at once and returns the output (marked ran_automatically). " +
-			"Otherwise it creates a request a person approves. A script that is not released cannot be run here: use propose_script.",
+			"declared parameters only. If the user's role allows it and timeout_sec is at most 600s (the default), it runs at once and returns the output (marked ran_automatically). " +
+			"Otherwise (including any timeout_sec above 600s) it creates a request a person approves. A script that is not released cannot be run here: use propose_script.",
 		Parameters: json.RawMessage(`{"type":"object","properties":{
 			"agent_id":{"type":"string","description":"target device id (one device only)"},
 			"script_id":{"type":"string","description":"id from list_preapproved_actions"},
-			"params":{"type":"object","description":"a value for every declared parameter, from its accepted values","additionalProperties":{"type":["string","integer","boolean"]}}
+			"params":{"type":"object","description":"a value for every declared parameter, from its accepted values","additionalProperties":{"type":["string","integer","boolean"]}},
+			"timeout_sec":{"type":"integer","minimum":5,"maximum":86400,"description":"optional execution timeout in seconds (5-86400, default 600; values above 600 require human approval)"}
 		},"required":["agent_id","script_id"],"additionalProperties":false}`),
 	}},
 }
@@ -534,11 +559,15 @@ func queryDevice(ctx context.Context, tc ToolContext, args json.RawMessage) Tool
 	return awaitingApproval(j.ID, why)
 }
 
-func awaitingApproval(jobID, why string) ToolResult {
-	raw, _ := json.Marshal(map[string]any{
+func awaitingApproval(jobID, why string, timeoutSec ...int) ToolResult {
+	body := map[string]any{
 		"job_id": jobID, "status": models.JobAwaitingApproval, "ran_automatically": false,
 		"message": "Not run automatically: " + why + ". A request was created and is AWAITING HUMAN APPROVAL; it will not run until a person approves it in the console.",
-	})
+	}
+	if len(timeoutSec) > 0 && timeoutSec[0] > 0 {
+		body["timeout_sec"] = timeoutSec[0]
+	}
+	raw, _ := json.Marshal(body)
 	return ToolResult{Output: string(raw), CreatedJobIDs: []string{jobID}}
 }
 
@@ -588,13 +617,15 @@ func listPreapprovedActions(ctx context.Context, tc ToolContext) (any, error) {
 
 func runPreapprovedAction(ctx context.Context, tc ToolContext, args json.RawMessage) ToolResult {
 	var in struct {
-		AgentID  string         `json:"agent_id"`
-		ScriptID string         `json:"script_id"`
-		Params   map[string]any `json:"params"`
+		AgentID    string                    `json:"agent_id"`
+		ScriptID   string                    `json:"script_id"`
+		Params     map[string]any            `json:"params"`
+		TimeoutSec models.OptionalTimeoutSec `json:"timeout_sec"`
 	}
 	if err := json.Unmarshal(args, &in); err != nil {
 		return errResult(err.Error())
 	}
+	timeoutSec := in.TimeoutSec.Resolve(models.DefaultJobTimeoutSec)
 	sc, err := tc.Store.GetScript(ctx, in.ScriptID)
 	if err != nil {
 		return errResult("script not found")
@@ -619,6 +650,10 @@ func runPreapprovedAction(ctx context.Context, tc ToolContext, args json.RawMess
 	}
 	label := "Pre-approved action: " + sc.Name
 	allowed, why := tc.autonomyDecision(ctx, ClassPreapproved)
+	if allowed && timeoutSec > models.MaxAutonomousJobTimeoutSec {
+		allowed = false
+		why = fmt.Sprintf("timeout %ds exceeds the %ds autonomous limit", timeoutSec, models.MaxAutonomousJobTimeoutSec)
+	}
 	if allowed {
 		agent, err := tc.Store.GetAgent(ctx, in.AgentID)
 		if err != nil {
@@ -631,8 +666,8 @@ func runPreapprovedAction(ctx context.Context, tc ToolContext, args json.RawMess
 		basis := "pre-approved by " + deref(sc.AIReleasedBy) + " (hash " + sc.AIReleasedHash[:12] + ")"
 		j, err := tc.Jobs.StartAutonomous(ctx, &models.Job{
 			AgentID: in.AgentID, Type: models.JobRunScript, Description: label, Shell: sc.Shell, Script: sc.Body,
-			CreatedBy: tc.principal(), Autonomy: models.AutonomyPreapproved, ScriptID: &scriptID, Params: params,
-			Variables: sc.Variables,
+			TimeoutSec: timeoutSec, CreatedBy: tc.principal(), Autonomy: models.AutonomyPreapproved,
+			ScriptID: &scriptID, Params: params, Variables: sc.Variables,
 		}, basis, sc.AIReleasedHash, runLimits)
 		switch {
 		case errors.Is(err, store.ErrRateLimited):
@@ -643,9 +678,9 @@ func runPreapprovedAction(ctx context.Context, tc ToolContext, args json.RawMess
 			return autonomousResult(ctx, tc, j, label)
 		}
 	}
-	j, err := tc.Jobs.ProposeScriptWithParams(ctx, in.AgentID, sc, params, label, tc.principal())
+	j, err := tc.Jobs.ProposeScriptWithParams(ctx, in.AgentID, sc, params, label, tc.principal(), timeoutSec)
 	if err != nil {
 		return errResult(err.Error())
 	}
-	return awaitingApproval(j.ID, why)
+	return awaitingApproval(j.ID, why, j.TimeoutSec)
 }

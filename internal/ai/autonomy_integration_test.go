@@ -482,3 +482,42 @@ func TestJobStatusDoesNotLeakWhatAutonomousToolsRedact(t *testing.T) {
 		t.Fatalf("status = %s", raw)
 	}
 }
+
+// Pre-approved actions may run autonomously up to 10 minutes (600s); any
+// longer timeout falls back to human approval with the requested limit intact.
+func TestPreapprovedActionTimeoutAbove10MinutesRequiresApproval(t *testing.T) {
+	f := newAutonomyFixture(t)
+	sc := f.releasedScript(t, "Get-Date", nil)
+	tc := f.tc(ChannelChat, models.PermAIAutonomyRun)
+
+	// Shorter and exact 10-minute timeouts run automatically with their limit.
+	for _, sec := range []int{120, models.MaxAutonomousJobTimeoutSec} {
+		out := callTool(t, tc, "run_preapproved_action", map[string]any{"agent_id": f.device, "script_id": sc.ID, "timeout_sec": sec})
+		if out["ran_automatically"] != true {
+			t.Fatalf("timeout %d: expected autonomous run, got %v", sec, out)
+		}
+		if j := f.job(t, out); j.TimeoutSec != sec || j.Autonomy != models.AutonomyPreapproved {
+			t.Fatalf("timeout %d: job = %+v", sec, j)
+		}
+	}
+
+	// Above 10 minutes requires human approval even when autonomy is enabled.
+	for _, target := range []struct {
+		agentID string
+		sec     int
+	}{
+		{f.device, models.MaxAutonomousJobTimeoutSec + 1},
+		{f.offline, 7200},
+	} {
+		out := callTool(t, tc, "run_preapproved_action", map[string]any{"agent_id": target.agentID, "script_id": sc.ID, "timeout_sec": target.sec})
+		if out["ran_automatically"] != false || out["status"] != models.JobAwaitingApproval {
+			t.Fatalf("timeout %d on %s: expected awaiting_approval, got %v", target.sec, target.agentID, out)
+		}
+		if msg, _ := out["message"].(string); !strings.Contains(msg, "autonomous limit") {
+			t.Fatalf("timeout %d: message missing autonomous limit explanation: %q", target.sec, msg)
+		}
+		if j := f.job(t, out); j.TimeoutSec != target.sec || !j.RequiresApproval || j.Autonomy != models.AutonomyNone || j.ScriptID == nil {
+			t.Fatalf("timeout %d: job = %+v", target.sec, j)
+		}
+	}
+}

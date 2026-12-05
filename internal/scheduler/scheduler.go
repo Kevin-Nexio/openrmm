@@ -482,6 +482,14 @@ func (s *Scheduler) dispatchTasks(ctx context.Context, agentID string, siteID, c
 	}
 	for i := range tasks {
 		t := &tasks[i]
+		active, err := s.store.HasActiveTaskJob(ctx, t.ID, agentID)
+		if err != nil {
+			log.Printf("scheduler: check active task %s on %s: %v", t.ID, agentID, err)
+			continue
+		}
+		if active {
+			continue
+		}
 		last, _ := s.store.LastTaskRunTime(ctx, t.ID, agentID)
 		if !s.taskDue(t, last, now) {
 			continue
@@ -495,7 +503,7 @@ func (s *Scheduler) dispatchTasks(ctx context.Context, agentID string, siteID, c
 			}
 		}
 		tid := t.ID
-		if _, err := s.jobs.RunAutomated(ctx, agentID, shell, script, "task: "+t.Name, &tid, library); err != nil {
+		if _, err := s.jobs.RunAutomatedWithTimeout(ctx, agentID, shell, script, "task: "+t.Name, &tid, t.TimeoutSec, library); err != nil {
 			log.Printf("scheduler: run task %s: %v", t.ID, err)
 		}
 	}

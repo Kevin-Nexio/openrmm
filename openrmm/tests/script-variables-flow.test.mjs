@@ -12,7 +12,8 @@ function harness(component, props, fail = false, source = code) {
     useState(initial) { const i = cursor++; if (!(i in states)) states[i] = typeof initial === 'function' ? initial() : initial; return [states[i], (v) => { states[i] = typeof v === 'function' ? v(states[i]) : v; }]; },
     useEffect() {}, useToast: () => ({ success() {}, error(...args) { errors.push(args); } }), t: (key) => key, statusLabel: (v) => v,
     api: Object.fromEntries(['createScriptVariable', 'updateScriptVariable', 'setScriptVariableValue', 'runLibraryScript', 'runScript'].map((name) => [name, async (...args) => { calls.push({ name, args: JSON.parse(JSON.stringify(args)) }); if (fail) throw new Error('test failure'); }])),
-    ...Object.fromEntries(['Modal', 'Field', 'Input', 'Button', 'Select', 'Combobox'].map((name) => [name, name])),
+    jobTimeoutValid: () => true,
+    ...Object.fromEntries(['Modal', 'Field', 'Input', 'Button', 'Select', 'Combobox', 'JobTimeoutField'].map((name) => [name, name])),
   };
   vm.createContext(sandbox); vm.runInContext(transformSync(source, { loader: 'jsx' }).code, sandbox);
   let tree;

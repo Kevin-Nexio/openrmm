@@ -6,6 +6,55 @@ tag.
 
 ## [Unreleased]
 
+### Added
+
+- **Configurable execution timeout for scheduled tasks and jobs.** Scheduled
+  tasks, ad-hoc script runs, library script runs, and bulk deployments now
+  accept an optional `timeout_sec` (`5`–`86400` seconds, default `600`s / 10m),
+  exposed in the console UI (including approval and policy activation reviews),
+  REST API, and AI/MCP tools (`propose_script`, `propose_bulk_deploy`,
+  `propose_task`, `propose_policy`, `propose_task_edit`, and
+  `run_preapproved_action`). In `run_preapproved_action`, timeouts up to 600s
+  (10m) may run automatically when AI autonomy allows; any timeout above 600s
+  requires human approval. Scheduled tasks copy
+  their timeout onto every scheduled and manual **Run now** job. Updated agents
+  enforce the per-job timeout and append `[timed out after <duration>]` to
+  `stderr` when exceeded, while older agents ignore the new `timeout_sec` wire
+  field and degrade gracefully to the historical 10-minute limit. Migration 047
+  adds `timeout_sec` to `tasks` and `jobs`.
+  - An explicit `null`, a fraction, a string or a value outside the range is
+    refused with **400** everywhere, never turned into the default. The console
+    marks such a value and keeps the form's submit button off.
+  - Time limits show exactly in the console (`1m 29s`, `23h 59m 59s`), not
+    rounded to whole minutes, including where a job or task is approved.
+  - **Run now** on a task is audited as `task.start`, with who ran it and the
+    timeout. `task.approve` and `job.autonomous` record the timeout too.
+
+### Changed
+
+- **A scheduled task no longer starts again over its previous run.** On a
+  device where the task's last run is unfinished and may still be running (it
+  was queued or sent less than its timeout, at least 10 minutes, plus 5 minutes
+  ago), the scheduler waits for that run to finish. A task whose timeout is
+  longer than its interval no longer stacks up runs.
+- **A running job holds back the agent's self-update,** for up to 24 hours, so
+  an update no longer cuts a long job short. Needs the agent update.
+- **The agent holds at most 4 MiB of a running script's output in memory** per
+  stream; it still reports up to 1 MiB of each. A job that may now run for hours
+  can no longer exhaust the agent's memory with output. Needs the agent update.
+
+### Fixed
+
+- **Editing a task that carries its own script no longer empties it.** Saving
+  such a task in the console (an AI proposal, or one created through the API)
+  sent no script and reset its shell to bash. The editor now keeps both and
+  shows the script. An AI-proposed task can no longer be switched on from the
+  editor; that goes through its review, which shows the script in full.
+- **AI Chat and MCP see the error output of a job the agent stopped.** Output
+  beginning with `[t`, `[f` or `[n`, such as `[timed out after 10m0s]` or
+  `[the agent stopped while this job was running…]`, was taken for cut-off JSON
+  and hidden from the assistant as "incomplete structured data".
+
 ## [0.13.2] - 2026-12-03
 
 ### Added

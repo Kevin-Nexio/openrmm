@@ -3,6 +3,7 @@ package models
 
 import (
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -218,6 +219,83 @@ const (
 	DeviceKeyDuplicate = "duplicate"
 )
 
+// Job execution timeout bounds, shared by scheduled tasks, ad-hoc jobs, bulk
+// deployments, API validation, AI/MCP tools, and the agent.
+const (
+	DefaultJobTimeoutSec       = 600   // 10 minutes (historical agent default)
+	MaxAutonomousJobTimeoutSec = 600   // 10 minutes: longer AI runs always require human approval
+	MinJobTimeoutSec           = 5     // 5 seconds
+	MaxJobTimeoutSec           = 86400 // 24 hours
+)
+
+// ValidateJobTimeout enforces the allowed bounds on an explicitly supplied
+// timeout_sec value (5s..24h). Zero is rejected so explicit 0 cannot silently
+// fall back to the default when a caller provides the field.
+func ValidateJobTimeout(sec int) error {
+	if sec < MinJobTimeoutSec || sec > MaxJobTimeoutSec {
+		return fmt.Errorf("timeout_sec must be between %d and %d", MinJobTimeoutSec, MaxJobTimeoutSec)
+	}
+	return nil
+}
+
+// NormalizeJobTimeout returns DefaultJobTimeoutSec when sec is 0 (omitted in
+// Go structs), or validates sec against MinJobTimeoutSec..MaxJobTimeoutSec.
+func NormalizeJobTimeout(sec int) (int, error) {
+	if sec == 0 {
+		return DefaultJobTimeoutSec, nil
+	}
+	if err := ValidateJobTimeout(sec); err != nil {
+		return 0, err
+	}
+	return sec, nil
+}
+
+// TimeoutSecError is an explicit timeout_sec a request body carried and that
+// was refused. Handlers that answer other decode failures with a generic
+// "invalid body" report this one as is, so the caller learns the bounds.
+type TimeoutSecError struct{ msg string }
+
+func (e *TimeoutSecError) Error() string { return e.msg }
+
+// OptionalTimeoutSec is an optional timeout_sec field in a request body. An
+// omitted field leaves Set false and the caller's fallback applies; anything
+// present must be a whole number of seconds within the bounds. An explicit
+// null, 0, a fraction or a string is refused instead of falling back to the
+// default, and so is a second timeout_sec key (Go matches keys without regard
+// to case, so "TIMEOUT_SEC" counts as the same field).
+type OptionalTimeoutSec struct {
+	Set   bool
+	Value int
+}
+
+func (o *OptionalTimeoutSec) UnmarshalJSON(data []byte) error {
+	if o.Set {
+		return &TimeoutSecError{msg: "timeout_sec given more than once"}
+	}
+	o.Set = true
+	bounds := &TimeoutSecError{msg: fmt.Sprintf("timeout_sec must be a whole number of seconds between %d and %d", MinJobTimeoutSec, MaxJobTimeoutSec)}
+	if strings.TrimSpace(string(data)) == "null" {
+		return bounds
+	}
+	var v int
+	if err := json.Unmarshal(data, &v); err != nil {
+		return bounds
+	}
+	if ValidateJobTimeout(v) != nil {
+		return bounds
+	}
+	o.Value = v
+	return nil
+}
+
+// Resolve returns the explicit timeout, or fallback when the field was omitted.
+func (o OptionalTimeoutSec) Resolve(fallback int) int {
+	if o.Set {
+		return o.Value
+	}
+	return fallback
+}
+
 // Job is a unit of work targeted at an agent (currently: run a script).
 type Job struct {
 	ID               string  `json:"id"`
@@ -226,6 +304,7 @@ type Job struct {
 	Description      string  `json:"description"`
 	Shell            string  `json:"shell"`
 	Script           string  `json:"script"`
+	TimeoutSec       int     `json:"timeout_sec"`
 	Status           string  `json:"status"`
 	RequiresApproval bool    `json:"requires_approval"`
 	CreatedBy        string  `json:"created_by"`

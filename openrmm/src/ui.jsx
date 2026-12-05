@@ -224,6 +224,20 @@ function Field({ label, hint, children, className = '' }) {
 }
 const inputCls = 'w-full h-9 rounded-lg bg-app border border-line2 px-3 text-[13px] text-ink placeholder:text-faint focus:outline-hidden focus:border-brand focus:ring-2 focus:ring-brand/25 transition';
 function Input(props) { return <input {...props} className={cx(inputCls, props.className)} />; }
+// JobTimeoutField is the time limit a job or task gets on the device, in
+// seconds, with the limit spelled out beside it. An invalid value is marked and
+// its form keeps the submit button off (jobTimeoutValid) instead of sending it.
+function JobTimeoutField({ value, onChange, className }) {
+  const ok = jobTimeoutValid(value);
+  return (
+    <Field label={t('jobs.timeoutLabel')} hint={t('jobs.timeoutHint')} className={className}>
+      <div className="flex items-center gap-2">
+        <Input type="number" min="5" max="86400" step="1" aria-label={t('jobs.timeoutLabel')} aria-invalid={!ok} value={value} onChange={(e) => onChange(e.target.value)} className={cx('w-32', !ok && 'border-bad')} />
+        {ok && <span className="text-[12px] text-faint tabular">{fmtDuration(Number(value))}</span>}
+      </div>
+    </Field>
+  );
+}
 function Textarea(props) { return <textarea {...props} className={cx('w-full rounded-lg bg-app border border-line2 px-3 py-2 text-[13px] text-ink placeholder:text-faint focus:outline-hidden focus:border-brand focus:ring-2 focus:ring-brand/25 transition resize-none', props.className)} />; }
 function Select({ children, ...props }) {
   return (
@@ -707,7 +721,7 @@ function ConfirmDialog({ open, onClose, onConfirm, title, body, confirmLabel = t
 
 Object.assign(window, {
   cx, timeAgo, fmtTime, fmtClock, minuteToHHMM, browserTimezone, scheduleZone, TimezoneSelect, useQuery, useMutation, useToast, ToastProvider,
-  Button, Spinner, StatusPill, STATUS_META, statusLabel, Card, Drawer, Modal, Tabs, Field, Input, Textarea, Select, Combobox, Toggle, inputCls,
+  Button, Spinner, StatusPill, STATUS_META, statusLabel, Card, Drawer, Modal, Tabs, Field, Input, JobTimeoutField, Textarea, Select, Combobox, Toggle, inputCls,
   Avatar, RoleBadge, Kbd, Skeleton, EmptyState, ErrorBoundary, Tip, CopyButton, CodeBlock, CodeEditor, OutputBlock, Sparkline, ConfirmDialog, FormDialog,
   csvEscape, toCSV, downloadText,
 });

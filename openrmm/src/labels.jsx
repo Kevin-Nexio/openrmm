@@ -46,6 +46,30 @@ function fmtInterval(sec) {
   return t('unit.hour', { n: s / 3600 });
 }
 
+// A job or task time limit, exact to the second: 89 as "1m 29s", 86399 as
+// "23h 59m 59s". fmtInterval rounds to whole minutes, which suits a schedule
+// but would show a limit of 89 s or 629 s as 1m or 10m where it is approved.
+function fmtDuration(sec) {
+  let s = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+  s %= 60;
+  const parts = [];
+  if (h) parts.push(t('unit.hour', { n: h }));
+  if (m) parts.push(t('unit.min', { n: m }));
+  if (s || parts.length === 0) parts.push(t('unit.sec', { n: s }));
+  return parts.join(' ');
+}
+
+// jobTimeoutValid accepts what the server accepts as timeout_sec: whole seconds
+// from 5 to 86400 (24 hours). A form keeps its submit off until the field is
+// valid, rather than sending an empty or mistyped limit that becomes the
+// default.
+function jobTimeoutValid(value) {
+  const raw = String(value ?? '').trim();
+  const n = Number(raw);
+  return raw !== '' && Number.isInteger(n) && n >= 5 && n <= 86400;
+}
+
 // deviceNames are every name a device is found by: the hostname shown, the
 // hostname its OS reports and a Mac's Computer Name, so a search finds a Mac
 // by either name whichever one the console shows (devices.macos_name).
@@ -57,4 +81,6 @@ window.auditActionLabel = auditActionLabel;
 window.auditDetailText = auditDetailText;
 window.weekdayShort = weekdayShort;
 window.fmtInterval = fmtInterval;
+window.fmtDuration = fmtDuration;
+window.jobTimeoutValid = jobTimeoutValid;
 window.deviceNames = deviceNames;

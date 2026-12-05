@@ -160,6 +160,10 @@ diagnostic report.
     day.
 
   Past a limit, the call becomes a request for approval.
+- **10-minute autonomous timeout cap.** Autonomous runs are capped at 600
+  seconds (10 minutes). `run_preapproved_action` accepts an optional
+  `timeout_sec` (`5`–`86400`); values up to `600` may run automatically, while
+  anything above `600` becomes a request awaiting human approval.
 - **Immediate delivery only.** Autonomous jobs are never re-sent on reconnect.
   Their dispatch carries an absolute 30-second start deadline, checked by agent
   0.10.0 against its own clock, so keep endpoint clocks synchronised: on a
