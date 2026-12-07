@@ -1,5 +1,6 @@
 /* Shared Client/Site recipient editor. Only managers with complete target access
-   can read it; endpoint errors never leave previous account labels on screen. */
+   and alert management rights can read or edit it; endpoint errors never leave
+   previous account labels on screen. */
 function NotificationRoutingPanel({ scopeType, scopeId }) {
   const { can } = useAuth();
   const [snapshot, setSnapshot] = useState(null);
@@ -16,10 +17,13 @@ function NotificationRoutingPanel({ scopeType, scopeId }) {
   const [reload, setReload] = useState(0);
   const saving = useRef(false);
   const alive = useRef(true);
-  const permitted = can('clients.manage');
+  const targetRef = useRef('');
+  const targetKey = scopeType + ':' + scopeId;
+  targetRef.current = targetKey;
+  const permitted = can('clients.manage') && can('alerts.manage');
   const inaccessible = (e) => e?.status === 401 || e?.status === 403 || e?.status === 404;
   const reject = (e) => {
-    if (inaccessible(e)) { setForbidden(true); setSnapshot(null); setOptions([]); setKnown([]); setPicked([]); }
+    if (inaccessible(e)) { setForbidden(true); setSnapshot(null); setOptions([]); setKnown([]); setPicked([]); setMore(false); }
     setError(e?.status === 409 ? t('routing.conflict') : t('routing.failed'));
   };
   const accept = (data) => { setSnapshot(data); setMode(data.local.mode); setPicked(data.local.user_ids || []); setConflict(false); setError(''); };
@@ -27,27 +31,40 @@ function NotificationRoutingPanel({ scopeType, scopeId }) {
   useEffect(() => {
     if (!permitted) return;
     let active = true;
-    setSnapshot(null); setOptions([]); setKnown([]); setPicked([]); setError(''); setForbidden(false);
+    setSnapshot(null); setOptions([]); setKnown([]); setPicked([]); setSearch(''); setMore(false); setConflict(false); setError(''); setForbidden(false);
     api.getNotificationRouting(scopeType, scopeId).then((data) => { if (active) accept(data); }).catch((e) => { if (active) reject(e); });
     return () => { active = false; };
   }, [scopeType, scopeId, reload, permitted]);
+  const loaded = !!snapshot;
   useEffect(() => {
-    if (!permitted || forbidden) return;
+    if (!permitted || forbidden || !loaded || mode !== 'selected') return;
     let active = true;
-    api.notificationRouteRecipients(scopeType, scopeId, search).then((data) => {
-      if (active) { setOptions(data.recipients || []); setKnown((old) => [...new Map([...old, ...(data.recipients || [])].map((u) => [u.id, u])).values()]); setMore(!!data.has_more); }
-    }).catch((e) => { if (active) reject(e); });
-    return () => { active = false; };
-  }, [scopeType, scopeId, search, reload, permitted, forbidden]);
+    const loadOptions = () => {
+      api.notificationRouteRecipients(scopeType, scopeId, search).then((data) => {
+        if (!active) return;
+        setOptions(data.recipients || []);
+        setKnown((old) => [...new Map([...old, ...(data.recipients || [])].map((u) => [u.id, u])).values()]);
+        setMore(!!data.has_more);
+        setError((prev) => (prev === t('routing.conflict') ? prev : ''));
+      }).catch((e) => { if (active) reject(e); });
+    };
+    if (!search) {
+      loadOptions();
+      return () => { active = false; };
+    }
+    const timer = setTimeout(loadOptions, 200);
+    return () => { active = false; clearTimeout(timer); };
+  }, [scopeType, scopeId, search, reload, permitted, forbidden, loaded, mode]);
   const changed = snapshot && ((mode === 'selected' && snapshot.local.unavailable_count > 0) || mode !== snapshot.local.mode || [...picked].sort().join(',') !== [...(snapshot.local.user_ids || [])].sort().join(','));
   const valid = mode === 'inherit' || (picked.length > 0 && picked.length <= 200);
   const save = async () => {
     if (!snapshot || forbidden || !permitted || !changed || !valid || saving.current) return;
+    const savedTarget = targetKey;
     saving.current = true; setBusy(true); setError('');
     try {
       const data = await api.updateNotificationRouting(scopeType, scopeId, { expected_version: snapshot.local.version, mode, user_ids: mode === 'selected' ? picked : [] });
-      if (alive.current) { accept(data); window.dataBus.emit('notification-routing'); }
-    } catch (e) { if (alive.current) { setConflict(e?.status === 409); reject(e); } }
+      if (alive.current && targetRef.current === savedTarget) { accept(data); window.dataBus.emit('notification-routing'); }
+    } catch (e) { if (alive.current && targetRef.current === savedTarget) { setConflict(e?.status === 409); reject(e); } }
     finally { saving.current = false; if (alive.current) setBusy(false); }
   };
   if (!permitted || forbidden) return <p role="alert" className="text-sm text-muted">{t('routing.denied')}</p>;

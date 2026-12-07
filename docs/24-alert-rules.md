@@ -194,24 +194,27 @@ only incidents it is authorized to read. Structural scopes work before devices
 are enrolled, including empty Sites and departments. External email addresses
 without an OpenRMM account are not accepted.
 
-The editor requires `clients.manage` and control of the complete target Client or
-Site. Its recipient search is scoped and limited to 200 results per query. An
-inherited selection can contain accounts from sibling Sites: their names, email
-addresses and IDs are not returned to a Site-limited editor. Only an unavailable
-count is shown. Unavailable selections are explicitly removed when an editor
-saves the remaining valid accounts. At most 200 unique accounts can be selected;
-a selected mode cannot be saved empty. Removing the last account later leaves an
-empty explicit selection; it does **not** restore automatic delivery. Choose
-inheritance or select another account to resume notifications deliberately.
+The editor requires `clients.manage` and `alerts.manage`, plus control of the
+complete target Client or Site. Its recipient search is scoped and limited to
+200 results per query. Restricted callers can view and select only accounts
+whose scopes are contained within their own access scope (or themselves):
+unrestricted accounts, parent-Client accounts, multi-tenant accounts and
+sibling-Site accounts are never returned to a Site-limited editor. Only an
+unavailable count is shown. Unavailable selections are explicitly removed when
+an editor saves the remaining valid accounts. At most 200 unique accounts can be
+selected; a selected mode cannot be saved empty. Removing the last account later
+leaves an empty explicit selection; it does **not** restore automatic delivery.
+Choose inheritance or select another account to resume notifications deliberately.
 
 Changes apply to **new incidents**. Opening an incident captures the effective
 route, origin, version and recipient IDs. Recovery messages keep that original
 route, intersected with current recipient eligibility. Reopening creates a new
 incident with the current route. Moving a device preserves the existing historical
 scope rules and retires old incidents without a recovery email solely for the
-move. Nonincident job/AI notifications capture the effective route when queued.
-Device key warnings keep automatic routing and are subject to their own event
-subscriptions and access checks.
+move. Nonincident failed-job notifications capture the effective route when
+queued. Global security and autonomy warnings (`device_key_issue` and
+`ai_release_revoked`) keep automatic routing and remain subject to their own
+event subscriptions and access checks.
 
 Writes use `expected_version`, keep a versioned row even when returning to
 inheritance, and commit the route and audit event together. A concurrent change
@@ -220,16 +223,18 @@ another Client/Site creates a separate editor. Access errors clear recipient dat
 
 | Method | Path | Permission |
 |---|---|---|
-| GET/PUT | `/api/clients/{id}/notification-routing` | `clients.manage`, complete Client scope |
-| GET/PUT | `/api/sites/{id}/notification-routing` | `clients.manage`, complete Site scope |
-| GET | Either path plus `/recipients?q=...` | Same target access, scoped account options |
+| GET/PUT | `/api/clients/{id}/notification-routing` | `clients.manage` + `alerts.manage`, complete Client scope |
+| GET/PUT | `/api/sites/{id}/notification-routing` | `clients.manage` + `alerts.manage`, complete Site scope |
+| GET | Either path plus `/recipients?q=...` | Same target access, caller-contained scoped account options |
 
 PUT accepts only `expected_version`, `mode` (`inherit` or `selected`) and `user_ids`.
 GET returns local configuration, effective origin and authorized recipient labels.
-Recipient searches accept up to 200 Unicode characters. No route changes are
-available to AI tools in this feature.
+Recipient searches accept up to 200 Unicode characters (no NUL bytes). No route
+changes are available to AI tools in this feature.
 
-Migration 048 adds routing configuration and private incident route snapshots.
+Migration 048 adds routing configuration, indexes, private incident route
+snapshots, and backfills pending pre-048 `notifications.delivery_context` rows
+with an explicit automatic route so in-flight notifications survive upgrades.
 Existing incidents are explicitly marked automatic, so upgrading does not rewrite
 their recipient policy. Audit ordering uses the existing upstream migration 039;
 this feature does not replace its function or rewrite old audit history.

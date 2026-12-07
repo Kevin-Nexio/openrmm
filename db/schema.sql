@@ -1511,5 +1511,7 @@ CREATE TABLE IF NOT EXISTS notification_route_users (
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     PRIMARY KEY (route_id,user_id)
 );
+CREATE INDEX IF NOT EXISTS idx_notification_route_users_user ON notification_route_users (user_id);
+CREATE INDEX IF NOT EXISTS idx_user_scopes_type_id ON user_scopes (scope_type, scope_id);
 ALTER TABLE alerts ADD COLUMN IF NOT EXISTS notification_route_snapshot JSONB NOT NULL DEFAULT '{"mode":"automatic"}'
     CHECK (jsonb_typeof(notification_route_snapshot) = 'object');

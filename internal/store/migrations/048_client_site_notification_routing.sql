@@ -13,5 +13,15 @@ CREATE TABLE notification_route_users (
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     PRIMARY KEY (route_id,user_id)
 );
+CREATE INDEX idx_notification_route_users_user ON notification_route_users (user_id);
+CREATE INDEX IF NOT EXISTS idx_user_scopes_type_id ON user_scopes (scope_type, scope_id);
 ALTER TABLE alerts ADD COLUMN notification_route_snapshot JSONB NOT NULL DEFAULT '{"mode":"automatic"}'
     CHECK (jsonb_typeof(notification_route_snapshot) = 'object');
+-- Preserve in-flight Migration 044 delivery_context rows (which predate route
+-- snapshots) as explicit automatic routes so upgrading never drops queued mail.
+UPDATE notifications
+SET delivery_context = delivery_context || '{"route":{"mode":"automatic"}}'::jsonb
+WHERE status IN ('pending', 'processing')
+  AND delivery_context IS NOT NULL
+  AND delivery_context->>'version' = '1'
+  AND NOT (delivery_context ? 'route');

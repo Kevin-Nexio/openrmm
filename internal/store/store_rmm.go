@@ -421,7 +421,21 @@ func (s *Store) ReplaceUserScopes(ctx context.Context, userID string, scopes []m
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx)
+	defer func() {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = tx.Rollback(rctx)
+	}()
+	// Lock the user row with FOR NO KEY UPDATE to serialize scope updates with
+	// notification route validation (which takes FOR SHARE) and match DeleteUser's
+	// users -> child-table lock order without blocking unrelated FK checks.
+	var locked string
+	if err := tx.QueryRow(ctx, `SELECT id FROM users WHERE id=$1 FOR NO KEY UPDATE`, userID).Scan(&locked); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
 	if _, err := tx.Exec(ctx, `DELETE FROM user_scopes WHERE user_id=$1`, userID); err != nil {
 		return err
 	}

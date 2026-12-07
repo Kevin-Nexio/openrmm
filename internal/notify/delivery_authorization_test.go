@@ -213,6 +213,7 @@ func TestDrainRechecksAuthorizationOnRetryIntegration(t *testing.T) {
 		t.Fatalf("retry state=%+v err=%v", stats, err)
 	}
 }
+
 func TestClientSiteRoutingActualSMTPAndNonincidentCompatibilityIntegration(t *testing.T) {
 	for _, operator := range []bool{false, true} {
 		t.Run(fmt.Sprintf("operator=%v", operator), func(t *testing.T) {
@@ -234,7 +235,7 @@ func TestClientSiteRoutingActualSMTPAndNonincidentCompatibilityIntegration(t *te
 			bob := newRecipient(t, ctx, st, "bob@example.test", true)
 			save := func(version int64, ids ...string) {
 				t.Helper()
-				if _, err := st.UpdateNotificationRouting(ctx, "client", client.ID, "operator", version, models.NotificationRouteUpdate{Mode: "selected", UserIDs: ids}); err != nil {
+				if _, err := st.UpdateNotificationRouting(ctx, "client", client.ID, "", "operator", version, models.NotificationRouteUpdate{Mode: "selected", UserIDs: ids}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -286,27 +287,28 @@ func TestClientSiteRoutingActualSMTPAndNonincidentCompatibilityIntegration(t *te
 			if err = st.SetNotificationSubscription(ctx, bob, store.NotifyJobFailed, true); err != nil {
 				t.Fatal(err)
 			}
-			for _, event := range []string{store.NotifyJobFailed, store.NotifyAIReleaseRevoked} {
-				if err = svc.Queue(ctx, Event{Type: event, AgentID: agent.ID, Subject: event, Body: "b"}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			svc.drain(ctx)
-			messages = relay.Messages()
-			if len(messages) != 5 || messages[3].To[0] != "bob@example.test" || messages[4].To[0] != "bob@example.test" {
-				t.Fatalf("nonincident route/filter regression: %+v", messages)
-			}
-			if err = svc.Queue(ctx, Event{Type: store.NotifyDeviceKeyIssue, AgentID: agent.ID, Subject: "Key changed", Body: "Review the device key"}); err != nil {
+			if err = svc.Queue(ctx, Event{Type: store.NotifyJobFailed, AgentID: agent.ID, Subject: store.NotifyJobFailed, Body: "b"}); err != nil {
 				t.Fatal(err)
 			}
 			svc.drain(ctx)
 			messages = relay.Messages()
-			warningRecipients := map[string]int{}
-			for _, message := range messages[5:] {
-				warningRecipients[message.To[0]]++
+			if len(messages) != 4 || messages[3].To[0] != "bob@example.test" {
+				t.Fatalf("job_failed route/filter regression: %+v", messages)
 			}
-			if len(messages) != 7 || warningRecipients["alice@example.test"] != 1 || warningRecipients["bob@example.test"] != 1 {
-				t.Fatalf("device key warnings did not retain automatic routing: %v", warningRecipients)
+			for _, globalEvent := range []string{store.NotifyAIReleaseRevoked, store.NotifyDeviceKeyIssue} {
+				before := len(relay.Messages())
+				if err = svc.Queue(ctx, Event{Type: globalEvent, AgentID: agent.ID, Subject: globalEvent, Body: "Review security/autonomy event"}); err != nil {
+					t.Fatal(err)
+				}
+				svc.drain(ctx)
+				messages = relay.Messages()
+				warningRecipients := map[string]int{}
+				for _, message := range messages[before:] {
+					warningRecipients[message.To[0]]++
+				}
+				if len(messages) != before+2 || warningRecipients["alice@example.test"] != 1 || warningRecipients["bob@example.test"] != 1 {
+					t.Fatalf("%s did not retain automatic routing: %v", globalEvent, warningRecipients)
+				}
 			}
 			if err = st.DeleteUser(ctx, bob); err != nil {
 				t.Fatal(err)
@@ -322,7 +324,7 @@ func TestClientSiteRoutingActualSMTPAndNonincidentCompatibilityIntegration(t *te
 			}
 			queue(empty, false)
 			svc.drain(ctx)
-			if len(relay.Messages()) != 7 {
+			if len(relay.Messages()) != 8 {
 				t.Fatal("deleted final recipient silently broadened delivery to Alice")
 			}
 

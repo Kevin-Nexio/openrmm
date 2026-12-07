@@ -15,7 +15,7 @@ import (
 
 func routeSave(t *testing.T, f alertReliabilityFixture, scope, id string, version int64, mode string, users ...string) *models.NotificationRoutingView {
 	t.Helper()
-	v, err := f.store.UpdateNotificationRouting(context.Background(), scope, id, "operator", version, models.NotificationRouteUpdate{Mode: mode, UserIDs: users})
+	v, err := f.store.UpdateNotificationRouting(context.Background(), scope, id, "", "operator", version, models.NotificationRouteUpdate{Mode: mode, UserIDs: users})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,21 +37,49 @@ func TestNotificationRoutingInheritanceAndEligibilityIntegration(t *testing.T) {
 	}
 	groupUser := deliveryUser(t, f, "empty-group", []models.UserScope{{ScopeType: models.ScopeGroup, ScopeID: group.ID}})
 	agentUser := deliveryUser(t, f, "agent-only", []models.UserScope{{ScopeType: models.ScopeAgent, ScopeID: f.agent.ID}})
-	options, _, err := f.store.NotificationRouteRecipientOptions(ctx, "client", f.client.ID, "")
+	options, _, err := f.store.NotificationRouteRecipientOptions(ctx, "client", f.client.ID, "", "")
 	if err != nil || len(options) != 5 {
 		t.Fatalf("structural options=%+v err=%v", options, err)
 	}
-	initial, err := f.store.GetNotificationRouting(ctx, "site", f.site.ID)
+	if _, _, err = f.store.NotificationRouteRecipientOptions(ctx, "client", f.client.ID, "", "nul\x00byte"); err == nil {
+		t.Fatal("NUL byte search accepted")
+	}
+	// A site-scoped caller sees only accounts wholly contained in its scope,
+	// never unrestricted/global or sibling accounts.
+	scopedOpts, _, err := f.store.NotificationRouteRecipientOptions(ctx, "site", f.site.ID, local.ID, "")
+	if err != nil || len(scopedOpts) != 2 {
+		t.Fatalf("scoped options=%+v err=%v", scopedOpts, err)
+	}
+	for _, o := range scopedOpts {
+		if o.ID == global.ID || o.ID == empty.ID || o.ID == groupUser.ID {
+			t.Fatalf("scoped caller enumerated hidden account: %+v", o)
+		}
+	}
+	initial, err := f.store.GetNotificationRouting(ctx, "site", f.site.ID, "")
 	if err != nil || initial.Local.Version != 0 || initial.Effective.Mode != "automatic" {
 		t.Fatalf("default=%+v err=%v", initial, err)
 	}
 	routeSave(t, f, "client", f.client.ID, 0, "selected", local.ID, global.ID, empty.ID, groupUser.ID, agentUser.ID, local.ID)
-	inherited, err := f.store.GetNotificationRouting(ctx, "site", f.site.ID)
+	inherited, err := f.store.GetNotificationRouting(ctx, "site", f.site.ID, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if inherited.Effective.ScopeType != "client" || len(inherited.Effective.Recipients) != 3 || inherited.Effective.UnavailableCount != 2 {
 		t.Fatalf("inherited privacy=%+v", inherited)
+	}
+	scopedInherited, err := f.store.GetNotificationRouting(ctx, "site", f.site.ID, local.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scopedInherited.Effective.Recipients) != 2 || scopedInherited.Effective.UnavailableCount != 3 {
+		t.Fatalf("scoped inherited privacy=%+v", scopedInherited)
+	}
+	scopedRaw, _ := json.Marshal(scopedInherited)
+	if strings.Contains(string(scopedRaw), global.ID) || strings.Contains(string(scopedRaw), empty.ID) {
+		t.Fatalf("global or sibling leaked to scoped caller: %s", scopedRaw)
+	}
+	if _, err = f.store.UpdateNotificationRouting(ctx, "site", f.site.ID, local.ID, "operator", 0, models.NotificationRouteUpdate{Mode: "selected", UserIDs: []string{global.ID}}); !errors.Is(err, ErrNotificationRecipients) {
+		t.Fatalf("scoped caller selected global account: %v", err)
 	}
 	raw, _ := json.Marshal(inherited)
 	if strings.Contains(string(raw), empty.ID) || strings.Contains(string(raw), "empty-site") || strings.Contains(string(raw), groupUser.ID) {
@@ -65,16 +93,16 @@ func TestNotificationRoutingInheritanceAndEligibilityIntegration(t *testing.T) {
 	if inherited.Local.Version != 2 || inherited.Effective.ScopeType != "client" {
 		t.Fatalf("return inherit=%+v", inherited)
 	}
-	if _, err = f.store.UpdateNotificationRouting(ctx, "site", f.site.ID, "operator", 0, models.NotificationRouteUpdate{Mode: "selected", UserIDs: []string{local.ID}}); !errors.Is(err, ErrConflict) {
+	if _, err = f.store.UpdateNotificationRouting(ctx, "site", f.site.ID, "", "operator", 0, models.NotificationRouteUpdate{Mode: "selected", UserIDs: []string{local.ID}}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("ABA accepted: %v", err)
 	}
-	if _, err = f.store.UpdateNotificationRouting(ctx, "site", f.site.ID, "operator", 2, models.NotificationRouteUpdate{Mode: "selected", UserIDs: []string{empty.ID}}); !errors.Is(err, ErrNotificationRecipients) {
+	if _, err = f.store.UpdateNotificationRouting(ctx, "site", f.site.ID, "", "operator", 2, models.NotificationRouteUpdate{Mode: "selected", UserIDs: []string{empty.ID}}); !errors.Is(err, ErrNotificationRecipients) {
 		t.Fatalf("outscope accepted: %v", err)
 	}
 	if _, err = f.store.SetUserDisabled(ctx, local.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.store.UpdateNotificationRouting(ctx, "site", f.site.ID, "operator", 2, models.NotificationRouteUpdate{Mode: "selected", UserIDs: []string{local.ID}}); !errors.Is(err, ErrNotificationRecipients) {
+	if _, err = f.store.UpdateNotificationRouting(ctx, "site", f.site.ID, "", "operator", 2, models.NotificationRouteUpdate{Mode: "selected", UserIDs: []string{local.ID}}); !errors.Is(err, ErrNotificationRecipients) {
 		t.Fatalf("disabled accepted: %v", err)
 	}
 	// An account limited to a single device remains only a candidate for that device.
@@ -212,7 +240,7 @@ func TestNotificationRoutingConcurrentSaveAuditAndRollbackIntegration(t *testing
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, err := f.store.UpdateNotificationRouting(ctx, "client", f.client.ID, "operator", 0, models.NotificationRouteUpdate{Mode: "selected", UserIDs: []string{u.ID}})
+		_, err := f.store.UpdateNotificationRouting(ctx, "client", f.client.ID, "", "operator", 0, models.NotificationRouteUpdate{Mode: "selected", UserIDs: []string{u.ID}})
 		done <- err
 	}()
 	deadline := time.Now().Add(5 * time.Second)
@@ -245,7 +273,7 @@ func TestNotificationRoutingConcurrentSaveAuditAndRollbackIntegration(t *testing
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := f.store.UpdateNotificationRouting(ctx, "client", f.client.ID, "operator", 1, models.NotificationRouteUpdate{Mode: "inherit"})
+			_, err := f.store.UpdateNotificationRouting(ctx, "client", f.client.ID, "", "operator", 1, models.NotificationRouteUpdate{Mode: "inherit"})
 			results <- err
 		}()
 	}
@@ -271,12 +299,12 @@ func TestNotificationRoutingConcurrentSaveAuditAndRollbackIntegration(t *testing
 					t.Error(err)
 				}
 			} else {
-				v, err := f.store.GetNotificationRouting(ctx, "client", f.client.ID)
+				v, err := f.store.GetNotificationRouting(ctx, "client", f.client.ID, "")
 				if err != nil {
 					t.Error(err)
 					return
 				}
-				_, err = f.store.UpdateNotificationRouting(ctx, "client", f.client.ID, "operator", v.Local.Version, models.NotificationRouteUpdate{Mode: "inherit"})
+				_, err = f.store.UpdateNotificationRouting(ctx, "client", f.client.ID, "", "operator", v.Local.Version, models.NotificationRouteUpdate{Mode: "inherit"})
 				if err != nil && !errors.Is(err, ErrConflict) {
 					t.Error(err)
 				}
@@ -288,7 +316,7 @@ func TestNotificationRoutingConcurrentSaveAuditAndRollbackIntegration(t *testing
 	if err != nil || broken != nil {
 		t.Fatalf("audit chain=%v err=%v", broken, err)
 	}
-	before, err := f.store.GetNotificationRouting(ctx, "client", f.client.ID)
+	before, err := f.store.GetNotificationRouting(ctx, "client", f.client.ID, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,10 +325,10 @@ func TestNotificationRoutingConcurrentSaveAuditAndRollbackIntegration(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.store.UpdateNotificationRouting(ctx, "client", f.client.ID, "operator", before.Local.Version, models.NotificationRouteUpdate{Mode: "selected", UserIDs: []string{u.ID}}); err == nil {
+	if _, err = f.store.UpdateNotificationRouting(ctx, "client", f.client.ID, "", "operator", before.Local.Version, models.NotificationRouteUpdate{Mode: "selected", UserIDs: []string{u.ID}}); err == nil {
 		t.Fatal("audit failure did not roll back route")
 	}
-	after, err := f.store.GetNotificationRouting(ctx, "client", f.client.ID)
+	after, err := f.store.GetNotificationRouting(ctx, "client", f.client.ID, "")
 	if err != nil || after.Local.Version != before.Local.Version || after.Local.Mode != before.Local.Mode {
 		t.Fatalf("rollback failed %+v %v", after, err)
 	}

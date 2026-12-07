@@ -81,6 +81,10 @@ type NotificationRecipient struct {
 
 // RecipientsForAgentEvent returns the users who may be told about agentID.
 //
+// Legacy helper retained for existing store tests; production notification
+// fanout uses QueueAgentNotifications (which applies Client/Site routing and
+// records immutable delivery_context provenance).
+//
 // The scope predicate is deliberately the same one that authorizes reading a
 // device (AgentAllowedForUser): no scope rows means full access, otherwise the
 // agent must match one of the user's agent/group/site/client scopes. Deriving
@@ -139,6 +143,10 @@ func (s *Store) RecipientsForAgentEvent(ctx context.Context, agentID, eventType 
 // the incident opened. Looking at the agent's current site/group here could
 // disclose an older tenant's incident after the device was moved, and would
 // make delivery impossible after the live device row was deleted.
+//
+// Legacy helper retained for existing store tests; production incident fanout
+// uses QueueAlertNotifications (which applies alerts.notification_route_snapshot
+// and records immutable delivery_context provenance).
 func (s *Store) RecipientsForAlertEvent(ctx context.Context, alertID, eventType string, defaultEnabled bool) ([]NotificationRecipient, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT u.id, u.email, u.email_verified_at IS NOT NULL

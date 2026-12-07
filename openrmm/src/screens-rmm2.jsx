@@ -1016,7 +1016,7 @@ function ClientNode({ client, sites, groups, devices, sel, setSel, selDept, setS
         {!renaming && <span className="text-[11px] text-faint">{t('clients.devices', { n: clientCount(client.id) })}</span>}
         {can('clients.manage') && !renaming && (
           <Dropdown align="right" width="w-48" trigger={<button data-routing-actions={'client:' + client.id} className="text-faint hover:text-ink p-1 rounded-lg hover:bg-elevated"><Icon name="dots" size={16} fill /></button>}>
-            <MenuItem icon="mail" onClick={() => setRouting(true)}>{t('routing.title')}</MenuItem>
+            {can('alerts.manage') && <MenuItem icon="mail" onClick={() => setRouting(true)}>{t('routing.title')}</MenuItem>}
             <MenuItem icon="edit" onClick={() => { setRename(client.name); setRenaming(true); }}>{t('clients.rename')}</MenuItem>
             <div className="my-1 border-t border-line" />
             <MenuItem icon="trash" onClick={() => setConfirmDel(true)}>{t('clients.delete')}</MenuItem>
@@ -1303,7 +1303,7 @@ function SiteDetail({ site, client, devices, siteDeviceTotal, clients, sites, qu
         </div>
         {can('clients.manage') && !renaming && (
           <Dropdown align="right" width="w-52" trigger={<button data-routing-actions={'site:' + site.id} className="text-faint hover:text-ink p-1.5 -mr-1 rounded-lg hover:bg-elevated"><Icon name="dots" size={18} fill /></button>}>
-            <MenuItem icon="mail" onClick={() => setRouting(true)}>{t('routing.title')}</MenuItem>
+            {can('alerts.manage') && <MenuItem icon="mail" onClick={() => setRouting(true)}>{t('routing.title')}</MenuItem>}
             <MenuItem icon="edit" onClick={() => { setRename(site.name); setRenaming(true); }}>{t('site.rename')}</MenuItem>
             <MenuItem icon="building" onClick={() => setCreatingDept(true)}>{t('site.createDept')}</MenuItem>
             <div className="my-1 border-t border-line" />

@@ -15,49 +15,64 @@ import (
 	"github.com/p1ngu/rmm/internal/store"
 )
 
-func routingScope(r *http.Request) (string, string) {
-	scope := models.ScopeSite
-	if strings.HasPrefix(r.URL.Path, "/api/clients/") {
-		scope = models.ScopeClient
+func parseCanonicalRoutingUUID(raw string) (string, bool) {
+	parsed, err := uuid.Parse(raw)
+	if err != nil || parsed.String() != strings.ToLower(raw) {
+		return "", false
 	}
-	return scope, chi.URLParam(r, "id")
+	return parsed.String(), true
 }
-func (s *Server) requireRoutingScope(w http.ResponseWriter, r *http.Request) (string, string, bool) {
-	scope, id := routingScope(r)
-	if _, err := uuid.Parse(id); err != nil {
-		writeErr(w, 400, "invalid scope ID")
-		return scope, id, false
-	}
-	return scope, id, s.requireScope(w, r, scope, id)
-}
-func (s *Server) getNotificationRouting(w http.ResponseWriter, r *http.Request) {
-	scope, id, ok := s.requireRoutingScope(w, r)
+
+func (s *Server) requireRoutingScope(w http.ResponseWriter, r *http.Request, scope string) (string, bool) {
+	id, ok := parseCanonicalRoutingUUID(chi.URLParam(r, "id"))
 	if !ok {
-		return
+		writeErr(w, http.StatusBadRequest, "invalid scope ID")
+		return "", false
 	}
-	result, err := s.store.GetNotificationRouting(r.Context(), scope, id)
-	if err != nil {
-		writeErr(w, httpStatusFor(err), "unable to read notification routing")
-		return
-	}
-	writeJSON(w, 200, result)
+	return id, s.requireScope(w, r, scope, id)
 }
-func (s *Server) notificationRouteRecipientOptions(w http.ResponseWriter, r *http.Request) {
-	scope, id, ok := s.requireRoutingScope(w, r)
-	if !ok {
-		return
+
+func (s *Server) getNotificationRouting(scope string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, ok := s.requireRoutingScope(w, r, scope)
+		if !ok {
+			return
+		}
+		result, err := s.store.GetNotificationRouting(r.Context(), scope, id, s.scopeUserID(r))
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeErr(w, http.StatusNotFound, "scope not found")
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
 	}
-	query := r.URL.Query().Get("q")
-	if !utf8.ValidString(query) || utf8.RuneCountInString(query) > 200 {
-		writeErr(w, 400, "recipient search too long")
-		return
+}
+
+func (s *Server) notificationRouteRecipientOptions(scope string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, ok := s.requireRoutingScope(w, r, scope)
+		if !ok {
+			return
+		}
+		query := r.URL.Query().Get("q")
+		if !utf8.ValidString(query) || strings.ContainsRune(query, 0) || utf8.RuneCountInString(query) > 200 {
+			writeErr(w, http.StatusBadRequest, "invalid recipient search")
+			return
+		}
+		users, more, err := s.store.NotificationRouteRecipientOptions(r.Context(), scope, id, s.scopeUserID(r), query)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeErr(w, http.StatusNotFound, "scope not found")
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"recipients": users, "has_more": more})
 	}
-	users, more, err := s.store.NotificationRouteRecipientOptions(r.Context(), scope, id, query)
-	if err != nil {
-		writeErr(w, httpStatusFor(err), "unable to read recipient options")
-		return
-	}
-	writeJSON(w, 200, map[string]any{"recipients": users, "has_more": more})
 }
 
 func decodeNotificationRouting(r io.Reader) (models.NotificationRouteUpdate, int64, error) {
@@ -68,7 +83,7 @@ func decodeNotificationRouting(r io.Reader) (models.NotificationRouteUpdate, int
 	bad := errors.New("invalid notification routing request")
 	raw, err := io.ReadAll(io.LimitReader(r, 20001))
 	if err != nil {
-		return in.NotificationRouteUpdate, 0, err
+		return in.NotificationRouteUpdate, 0, bad
 	}
 	if len(raw) > 20000 || !utf8.Valid(raw) {
 		return in.NotificationRouteUpdate, 0, bad
@@ -110,28 +125,35 @@ func decodeNotificationRouting(r io.Reader) (models.NotificationRouteUpdate, int
 	}
 	return in.NotificationRouteUpdate, *in.ExpectedVersion, nil
 }
-func (s *Server) putNotificationRouting(w http.ResponseWriter, r *http.Request) {
-	scope, id, ok := s.requireRoutingScope(w, r)
-	if !ok {
-		return
+
+func (s *Server) putNotificationRouting(scope string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, ok := s.requireRoutingScope(w, r, scope)
+		if !ok {
+			return
+		}
+		update, version, err := decodeNotificationRouting(r.Body)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		result, err := s.store.UpdateNotificationRouting(r.Context(), scope, id, s.scopeUserID(r), actorOf(r), version, update)
+		if errors.Is(err, store.ErrConflict) {
+			writeErr(w, http.StatusConflict, "notification routing changed; reload before saving")
+			return
+		}
+		if errors.Is(err, store.ErrNotificationRecipients) {
+			writeErr(w, http.StatusBadRequest, "some recipients are unavailable for this scope")
+			return
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "scope not found")
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
 	}
-	update, version, err := decodeNotificationRouting(r.Body)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	result, err := s.store.UpdateNotificationRouting(r.Context(), scope, id, actorOf(r), version, update)
-	if errors.Is(err, store.ErrConflict) {
-		writeErr(w, 409, "notification routing changed; reload before saving")
-		return
-	}
-	if errors.Is(err, store.ErrNotificationRecipients) {
-		writeErr(w, 400, "some recipients are unavailable for this scope")
-		return
-	}
-	if err != nil {
-		writeErr(w, httpStatusFor(err), "unable to save notification routing")
-		return
-	}
-	writeJSON(w, 200, result)
 }

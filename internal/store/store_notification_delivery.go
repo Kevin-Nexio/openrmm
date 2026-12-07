@@ -9,11 +9,18 @@ import (
 	"io"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/p1ngu/rmm/internal/models"
 )
+
+func rollbackTx(ctx context.Context, tx pgx.Tx) {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_ = tx.Rollback(rctx)
+}
 
 func nullableDeliveryContext(raw json.RawMessage) any {
 	if len(raw) == 0 {
@@ -86,7 +93,7 @@ func (s *Store) QueueAlertNotifications(ctx context.Context, expected *models.Al
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx)
+	defer rollbackTx(ctx, tx)
 	current, err := scanAlert(tx.QueryRow(ctx, `SELECT `+alertCols+` FROM alerts al WHERE al.id=$1 FOR UPDATE`, expected.ID))
 	if err != nil {
 		return err
@@ -123,7 +130,7 @@ func (s *Store) QueueAgentNotifications(ctx context.Context, agentID, eventType,
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx)
+	defer rollbackTx(ctx, tx)
 	var siteID, clientID, groupID *string
 	if err := tx.QueryRow(ctx, `SELECT a.site_id,s.client_id,a.group_id FROM agents a LEFT JOIN sites s ON s.id=a.site_id
 		WHERE a.id=$1 FOR SHARE OF a`, agentID).Scan(&siteID, &clientID, &groupID); err != nil {
@@ -135,8 +142,10 @@ func (s *Store) QueueAgentNotifications(ctx context.Context, agentID, eventType,
 	context := models.NotificationDeliveryContext{Version: 1, EventType: eventType, AgentID: agentID,
 		ClientID: notificationString(clientID), SiteID: notificationString(siteID), GroupID: notificationString(groupID),
 		Route: models.NotificationRouteSnapshot{Mode: "automatic"}}
-	// Device identity warnings retain their own recipient and subscription policy.
-	if eventType != NotifyDeviceKeyIssue {
+	// Only device-scoped job failure notices follow Client/Site routing. Global
+	// security and autonomy warnings (device_key_issue, ai_release_revoked) retain
+	// automatic routing so restricted site routes cannot blind administrators.
+	if eventType == NotifyJobFailed {
 		route, _, err := effectiveNotificationRoute(ctx, tx, context.ClientID, context.SiteID)
 		if err != nil {
 			return err
@@ -178,6 +187,10 @@ func fanoutNotification(ctx context.Context, tx pgx.Tx, delivery models.Notifica
 func recipientsForDelivery(ctx context.Context, q dbQuerier, d models.NotificationDeliveryContext, scopeKnown, ruleKnown bool, userID, address string, operator bool) ([]NotificationRecipient, error) {
 	incidentEvent := isIncidentNotificationEvent(d.EventType) || d.AlertID != ""
 	effectiveRuleKnown := ruleKnown && d.AlertID != ""
+	routeUserIDs := d.Route.UserIDs
+	if routeUserIDs == nil {
+		routeUserIDs = []string{}
+	}
 	rows, err := q.Query(ctx, `SELECT u.id,u.email,u.email_verified_at IS NOT NULL
 		FROM users u LEFT JOIN notification_subscriptions ns ON ns.user_id=u.id AND ns.event_type=$1
 		WHERE u.disabled_at IS NULL AND u.email IS NOT NULL AND u.email<>''
@@ -195,7 +208,7 @@ func recipientsForDelivery(ctx context.Context, q dbQuerier, d models.Notificati
 		AND ($15='automatic' OR ($15='selected' AND u.id=ANY($16::uuid[])))
 		ORDER BY u.id`, d.EventType, DefaultSubscribed(d.EventType), notificationUUID(d.AgentID), notificationUUID(d.ClientID),
 		notificationUUID(d.SiteID), notificationUUID(d.GroupID), scopeKnown, effectiveRuleKnown, notificationUUID(userID), address,
-		operator, incidentEvent, notificationUUID(d.RuleID), d.SourceType, d.Route.Mode, d.Route.UserIDs)
+		operator, incidentEvent, notificationUUID(d.RuleID), d.SourceType, d.Route.Mode, routeUserIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -216,23 +229,51 @@ func decodeDeliveryContext(raw json.RawMessage) (models.NotificationDeliveryCont
 	if len(raw) > 16384 {
 		return d, fmt.Errorf("delivery context too large")
 	}
+	type wireDeliveryContext struct {
+		Version         int             `json:"version"`
+		EventType       string          `json:"event_type"`
+		AgentID         string          `json:"agent_id"`
+		ClientID        string          `json:"client_id,omitempty"`
+		SiteID          string          `json:"site_id,omitempty"`
+		GroupID         string          `json:"group_id,omitempty"`
+		AlertID         string          `json:"alert_id,omitempty"`
+		NotificationSeq int64           `json:"notification_seq,omitempty"`
+		SourceType      string          `json:"source_type,omitempty"`
+		RuleID          string          `json:"rule_id,omitempty"`
+		Route           json.RawMessage `json:"route"`
+	}
+	var w wireDeliveryContext
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&d); err != nil {
+	if err := decoder.Decode(&w); err != nil {
 		return d, err
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return d, fmt.Errorf("invalid trailing delivery context")
 	}
+	d = models.NotificationDeliveryContext{
+		Version: w.Version, EventType: w.EventType, AgentID: w.AgentID,
+		ClientID: w.ClientID, SiteID: w.SiteID, GroupID: w.GroupID,
+		AlertID: w.AlertID, NotificationSeq: w.NotificationSeq,
+		SourceType: w.SourceType, RuleID: w.RuleID,
+	}
 	if d.Version != 1 || !ValidNotificationEvent(d.EventType) || d.AgentID == "" {
 		return d, fmt.Errorf("unsupported delivery context")
 	}
-	if err := validateNotificationRouteSnapshot(d.Route); err != nil {
-		return d, err
+	if len(w.Route) == 0 {
+		// Pre-048 Migration 044 v1 delivery contexts omitted "route" and used
+		// automatic routing; explicit null or invalid objects still fail closed.
+		d.Route = models.NotificationRouteSnapshot{Mode: "automatic"}
+	} else {
+		var err error
+		d.Route, err = decodeNotificationRouteSnapshot(w.Route)
+		if err != nil {
+			return d, err
+		}
 	}
 	for _, id := range []string{d.AgentID, d.ClientID, d.SiteID, d.GroupID, d.AlertID, d.RuleID} {
 		if id != "" {
-			if _, err := uuid.Parse(id); err != nil {
+			if u, err := uuid.Parse(id); err != nil || u.String() != id {
 				return d, fmt.Errorf("invalid delivery identifier")
 			}
 		}
