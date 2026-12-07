@@ -141,5 +141,37 @@ func truncateRunes(s string, n int) string {
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}
-	return s[:cut] + "…(truncated)"
+	return s[:cut] + truncatedMark
+}
+
+// truncatedMark ends output that was cut short.
+const truncatedMark = "…(truncated)"
+
+// dropTail removes the last n bytes of s, backing off to a rune boundary.
+func dropTail(s string, n int) string {
+	if n <= 0 {
+		return s
+	}
+	if n >= len(s) {
+		return ""
+	}
+	cut := len(s) - n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// dropPartialRune removes an incomplete UTF-8 sequence from the end of b, as a
+// cut at a byte limit leaves one. Bytes that are not UTF-8 at all are kept.
+func dropPartialRune(b []byte) []byte {
+	for i := len(b) - 1; i >= 0 && i >= len(b)-utf8.UTFMax; i-- {
+		if utf8.RuneStart(b[i]) {
+			if !utf8.FullRune(b[i:]) {
+				return b[:i]
+			}
+			break
+		}
+	}
+	return b
 }

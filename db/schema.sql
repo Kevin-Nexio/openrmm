@@ -1460,7 +1460,43 @@ ALTER TABLE agents
     ADD COLUMN IF NOT EXISTS device_key_changed_at TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS device_key_changed_by TEXT NOT NULL DEFAULT '';
 
-CREATE TABLE notification_routes (
+-- Migration 045: the last run of a task on a device comes from one index entry.
+CREATE INDEX IF NOT EXISTS idx_jobs_task_agent_created
+    ON jobs (task_id, agent_id, created_at DESC)
+    WHERE task_id IS NOT NULL;
+DROP INDEX IF EXISTS idx_jobs_task;
+
+-- Migration 046: the names a device reports, from which its hostname is chosen.
+ALTER TABLE agents
+    ADD COLUMN IF NOT EXISTS reported_hostname TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS computer_name TEXT NOT NULL DEFAULT '';
+
+-- Migration 047: configurable execution timeout for scheduled tasks and jobs.
+ALTER TABLE tasks
+    ADD COLUMN IF NOT EXISTS timeout_sec INTEGER NOT NULL DEFAULT 600;
+ALTER TABLE tasks
+    DROP CONSTRAINT IF EXISTS tasks_timeout_valid;
+ALTER TABLE tasks
+    ADD CONSTRAINT tasks_timeout_valid
+    CHECK (timeout_sec BETWEEN 5 AND 86400);
+
+ALTER TABLE jobs
+    ADD COLUMN IF NOT EXISTS timeout_sec INTEGER NOT NULL DEFAULT 600;
+ALTER TABLE jobs
+    DROP CONSTRAINT IF EXISTS jobs_timeout_valid;
+ALTER TABLE jobs
+    ADD CONSTRAINT jobs_timeout_valid
+    CHECK (timeout_sec BETWEEN 5 AND 86400);
+
+-- The scheduler asks, every tick and for each task on each online device,
+-- whether the task's previous run there is unfinished. Jobs are kept, so the
+-- index of a task's runs on a device (045) holds every run ever made; this one
+-- holds only the unfinished few.
+CREATE INDEX IF NOT EXISTS idx_jobs_task_unfinished ON jobs (task_id, agent_id)
+    WHERE status IN ('pending', 'sent', 'running');
+
+-- Migration 048: Client and Site alert email recipient routing.
+CREATE TABLE IF NOT EXISTS notification_routes (
     id UUID PRIMARY KEY,
     client_id UUID UNIQUE REFERENCES clients(id) ON DELETE CASCADE,
     site_id UUID UNIQUE REFERENCES sites(id) ON DELETE CASCADE,
@@ -1470,10 +1506,10 @@ CREATE TABLE notification_routes (
     updated_by TEXT NOT NULL,
     CHECK ((client_id IS NOT NULL)::int + (site_id IS NOT NULL)::int = 1)
 );
-CREATE TABLE notification_route_users (
+CREATE TABLE IF NOT EXISTS notification_route_users (
     route_id UUID NOT NULL REFERENCES notification_routes(id) ON DELETE CASCADE,
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     PRIMARY KEY (route_id,user_id)
 );
-ALTER TABLE alerts ADD COLUMN notification_route_snapshot JSONB NOT NULL DEFAULT '{"mode":"automatic"}'
+ALTER TABLE alerts ADD COLUMN IF NOT EXISTS notification_route_snapshot JSONB NOT NULL DEFAULT '{"mode":"automatic"}'
     CHECK (jsonb_typeof(notification_route_snapshot) = 'object');

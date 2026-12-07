@@ -350,12 +350,17 @@ func assertCurrentMigrationState(t *testing.T, st *Store) {
 	}
 	assertColumnExists(t, st, "jobs", "task_id")
 	assertColumnExists(t, st, "users", "totp_pending_secret")
-	var taskIndex *string
-	if err := st.pool.QueryRow(ctx, `SELECT to_regclass('idx_jobs_task')::text`).Scan(&taskIndex); err != nil {
-		t.Fatalf("check idx_jobs_task: %v", err)
+	// Migration 045 replaced idx_jobs_task with idx_jobs_task_agent_created,
+	// whose leading column serves the same lookups.
+	var taskIndex, oldTaskIndex *string
+	if err := st.pool.QueryRow(ctx, `SELECT to_regclass('idx_jobs_task_agent_created')::text, to_regclass('idx_jobs_task')::text`).Scan(&taskIndex, &oldTaskIndex); err != nil {
+		t.Fatalf("check the task indexes on jobs: %v", err)
 	}
 	if taskIndex == nil {
-		t.Fatal("idx_jobs_task was not created")
+		t.Fatal("idx_jobs_task_agent_created was not created")
+	}
+	if oldTaskIndex != nil {
+		t.Fatal("idx_jobs_task is still there after migration 045")
 	}
 }
 

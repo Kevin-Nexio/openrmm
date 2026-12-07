@@ -44,13 +44,14 @@ function exportReport(rows) {
   return downloads;
 }
 
-// Software names and hostnames come from the endpoint's own inventory: they
-// must not reach a spreadsheet as a formula, while ordinary text, commas and
-// quotes survive the round trip.
+// Software names and hostnames come from the endpoint's own inventory, and a
+// device's description is free text an operator typed: none of them may reach
+// a spreadsheet as a formula, while ordinary text, commas and quotes survive
+// the round trip.
 test('Reports CSV export guards endpoint-controlled inventory text', () => {
   const rows = [
-    { name: '=HYPERLINK("https://example.invalid","x")', manufacturer: '@SUM(A1)', version: '1.0', hostname: '=1+1', client: 'São Paulo, Ltd', site: '', department: '' },
-    { name: '7-Zip', manufacturer: 'Igor "7z" Pavlov', version: '24.08', hostname: 'WINDOWS-TEST', client: 'Acme', site: 'HQ', department: 'IT' },
+    { name: '=HYPERLINK("https://example.invalid","x")', manufacturer: '@SUM(A1)', version: '1.0', hostname: '=1+1', description: '-2+3', client: 'São Paulo, Ltd', site: '', department: '' },
+    { name: '7-Zip', manufacturer: 'Igor "7z" Pavlov', version: '24.08', hostname: 'WINDOWS-TEST', description: 'Front desk, "Reception"', client: 'Acme', site: 'HQ', department: 'IT' },
     // A ';' list separator (pt-BR, de-DE, es-ES Excel) would split these into cells starting with a formula.
     { name: 'x;=1+1;y', manufacturer: 'Acme', version: '2.0', hostname: 'WIN;=2+2', client: 'Acme', site: '', department: '' },
   ];
@@ -60,9 +61,9 @@ test('Reports CSV export guards endpoint-controlled inventory text', () => {
   const [name, csv] = downloads[0];
   assert.match(name, /^report-software-\d{4}-\d{2}-\d{2}\.csv$/);
   const lines = csv.split('\r\n');
-  assert.equal(lines[0], 'rep.col.name,rep.col.manufacturer,rep.col.version,rep.col.hostname,rep.col.client,rep.col.site,rep.col.department');
-  assert.equal(lines[1], '"\'=HYPERLINK(""https://example.invalid"",""x"")","\'@SUM(A1)",1.0,"\'=1+1","São Paulo, Ltd",,');
-  assert.equal(lines[2], '7-Zip,"Igor ""7z"" Pavlov",24.08,WINDOWS-TEST,Acme,HQ,IT');
-  assert.equal(lines[3], '"x;\'=1+1;y",Acme,2.0,"WIN;\'=2+2",Acme,,');
+  assert.equal(lines[0], 'rep.col.name,rep.col.manufacturer,rep.col.version,rep.col.hostname,rep.col.description,rep.col.client,rep.col.site,rep.col.department');
+  assert.equal(lines[1], '"\'=HYPERLINK(""https://example.invalid"",""x"")","\'@SUM(A1)",1.0,"\'=1+1","\'-2+3","São Paulo, Ltd",,');
+  assert.equal(lines[2], '7-Zip,"Igor ""7z"" Pavlov",24.08,WINDOWS-TEST,"Front desk, ""Reception""",Acme,HQ,IT');
+  assert.equal(lines[3], '"x;\'=1+1;y",Acme,2.0,"WIN;\'=2+2",,Acme,,');
   assert.equal(JSON.stringify(rows), before, 'only the exported representation changes');
 });

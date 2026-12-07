@@ -213,7 +213,6 @@ func TestDrainRechecksAuthorizationOnRetryIntegration(t *testing.T) {
 		t.Fatalf("retry state=%+v err=%v", stats, err)
 	}
 }
-
 func TestClientSiteRoutingActualSMTPAndNonincidentCompatibilityIntegration(t *testing.T) {
 	for _, operator := range []bool{false, true} {
 		t.Run(fmt.Sprintf("operator=%v", operator), func(t *testing.T) {

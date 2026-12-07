@@ -177,9 +177,26 @@ Weekly is due-computed in `scheduler.taskDue` by finding the most recent
 comparing it to the last run — so every day/time slot fires once and a missed
 slot still runs on the next tick.
 
+**Execution timeout.** `timeout_sec` sets how long each job created by the task
+may run on an agent (`5`–`86400` seconds, default `600` / 10 minutes), covering
+both scheduled runs and manual **Run now** runs. Older agents ignore the new
+wire field and keep their 10-minute default; updated agents enforce the task's
+timeout and report `[timed out after <duration>]` on `stderr` if exceeded.
+
+**One run at a time per device.** The scheduler does not start a task on a
+device while its previous run there may still be going: an unfinished run
+queued or sent less than its timeout (at least the 10 minutes an older agent
+keeps) plus 5 minutes ago. A task whose timeout is longer than its interval
+therefore does not stack up runs; it runs again once the previous run
+finishes. A run whose result never arrives, or one the agent's full queue
+refused (re-sent only when it reconnects), stops holding the task after that
+time. Tasks run only on connected devices, so nothing stacks up for an offline
+one. **Run now** is not held back.
+
 **Run on demand.** `POST /api/tasks/{id}/run` (`tasks.manage`) enqueues the task
 immediately on all its current target agents, outside the schedule (offline
-agents get it on reconnect); `GET /api/tasks/{id}/targets` returns the agent
+agents get it on reconnect), audited as `task.start` with the caller and the
+task's timeout; `GET /api/tasks/{id}/targets` returns the agent
 count so the UI can confirm before firing. Both resolve a policy task's agents
 via `AgentIDsForPolicy` and are narrowed to the caller's access scope.
 

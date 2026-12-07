@@ -118,7 +118,7 @@ type EditChanges struct {
 var EditableFields = map[string][]string{
 	EditScript: {"name", "description", "category", "shell", "body", "params", "variables"},
 	EditCheck:  {"name", "config", "warn_threshold", "err_threshold", "interval_sec", "failure_count", "recovery_count", "hysteresis", "cooldown_sec", "timeout_sec", "timeout_policy", "enabled"},
-	EditTask:   {"name", "script_id", "shell", "script", "schedule_kind", "interval_sec", "run_at_minute", "days_of_week", "run_at_minutes", "timezone", "enabled"},
+	EditTask:   {"name", "script_id", "shell", "script", "schedule_kind", "interval_sec", "run_at_minute", "days_of_week", "run_at_minutes", "timezone", "timeout_sec", "enabled"},
 	EditPolicy: {"name", "description", "enabled"},
 	EditPatchPolicy: {"name", "enabled", "auto_approve", "auto_approve_age_days", "exclusions", "window_days",
 		"window_start_min", "window_end_min", "timezone", "reboot"},

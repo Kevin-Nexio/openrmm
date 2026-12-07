@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/p1ngu/rmm/internal/config"
+	"github.com/p1ngu/rmm/internal/models"
 	"github.com/p1ngu/rmm/internal/secretcrypto"
 	"github.com/p1ngu/rmm/internal/store"
 )
@@ -47,6 +48,10 @@ const (
 	// sets the value an instance starts with. Bulk deployments and everything
 	// the AI proposes always wait for approval.
 	KeyJobsAllowUnapproved = "jobs.allow_unapproved"
+	// KeyDevicesMacOSName chooses how the console names a Mac: by the hostname
+	// the OS reports (models.MacOSNameHostname, the default) or by the Computer
+	// Name set on the Mac (models.MacOSNameComputerName).
+	KeyDevicesMacOSName = "devices.macos_name"
 )
 
 var publicKeys = map[string]bool{
@@ -64,6 +69,7 @@ var publicKeys = map[string]bool{
 	KeyRemoteE2EPolicy:          true,
 	KeyAIAutonomyPaused:         true,
 	KeyJobsAllowUnapproved:      true,
+	KeyDevicesMacOSName:         true,
 }
 
 // Editable is the effective runtime subset that can be edited from the UI.
@@ -84,6 +90,7 @@ type Editable struct {
 	RemoteE2EPolicy          string
 	AIAutonomyPaused         bool
 	JobsAllowUnapproved      bool
+	MacOSNameSource          string
 }
 
 // FromConfig builds the env-only baseline.
@@ -109,6 +116,7 @@ func FromConfig(cfg *config.Config) Editable {
 		// The environment is only the starting value: once an administrator
 		// saves the setting, the stored value wins.
 		JobsAllowUnapproved: cfg.AllowUnapprovedJobs,
+		MacOSNameSource:     models.MacOSNameHostname,
 	}
 }
 
@@ -155,7 +163,7 @@ func Effective(ctx context.Context, st *store.Store, cfg *config.Config) (Editab
 		}
 		return row.Value, true, nil
 	}
-	for _, key := range []string{KeyAIProvider, KeyAIBaseURL, KeyAIModel, KeyAIAPIKey, KeyRemoteDefaultProvider, KeyMeshCentralURL, KeyMeshCentralUser, KeyMeshCentralTokenKey, KeyMeshCentralEnabled, KeyMeshCentralMatchHostname, KeyMeshCentralSharedAccount, KeyRustDeskEnabled, KeyRemoteGuestAccess, KeyRemoteE2EPolicy, KeyAIAutonomyPaused, KeyJobsAllowUnapproved} {
+	for _, key := range []string{KeyAIProvider, KeyAIBaseURL, KeyAIModel, KeyAIAPIKey, KeyRemoteDefaultProvider, KeyMeshCentralURL, KeyMeshCentralUser, KeyMeshCentralTokenKey, KeyMeshCentralEnabled, KeyMeshCentralMatchHostname, KeyMeshCentralSharedAccount, KeyRustDeskEnabled, KeyRemoteGuestAccess, KeyRemoteE2EPolicy, KeyAIAutonomyPaused, KeyJobsAllowUnapproved, KeyDevicesMacOSName} {
 		v, ok, err := get(key)
 		if err != nil {
 			return out, fmt.Errorf("load %s: %w", key, err)
@@ -198,6 +206,10 @@ func Effective(ctx context.Context, st *store.Store, cfg *config.Config) (Editab
 			out.AIAutonomyPaused = v == "true"
 		case KeyJobsAllowUnapproved:
 			out.JobsAllowUnapproved = v == "true"
+		case KeyDevicesMacOSName:
+			if models.ValidMacOSNameSource(v) {
+				out.MacOSNameSource = v
+			}
 		}
 	}
 	return out, nil
@@ -228,12 +240,18 @@ type SaveRequest struct {
 	Jobs struct {
 		AllowUnapproved *bool `json:"allow_unapproved"` // nil = preserve current
 	} `json:"jobs"`
+	Devices struct {
+		MacOSName string `json:"macos_name"` // "" = preserve current
+	} `json:"devices"`
 }
 
 // ErrRustDeskDefaultDisabled refuses a save that would leave RustDesk as the
 // default remote provider while RustDesk is off: every session started without
 // an explicit provider would then fail.
 var ErrRustDeskDefaultDisabled = errors.New("RustDesk must be enabled to be the default remote provider")
+
+// ErrInvalidMacOSName refuses an unknown devices.macos_name value.
+var ErrInvalidMacOSName = errors.New("invalid devices.macos_name: must be hostname or computer_name")
 
 // ErrInvalidRemoteE2EPolicy refuses an unknown native E2E policy.
 var ErrInvalidRemoteE2EPolicy = errors.New("invalid remote E2E policy: must be preferred or required")
@@ -242,6 +260,9 @@ var ErrInvalidRemoteE2EPolicy = errors.New("invalid remote E2E policy: must be p
 func Save(ctx context.Context, st *store.Store, cfg *config.Config, in SaveRequest) (Editable, error) {
 	if p := in.Remote.E2EPolicy; p != "" && p != "preferred" && p != "required" {
 		return Editable{}, ErrInvalidRemoteE2EPolicy
+	}
+	if n := strings.TrimSpace(in.Devices.MacOSName); n != "" && !models.ValidMacOSNameSource(n) {
+		return Editable{}, ErrInvalidMacOSName
 	}
 	current, err := Effective(ctx, st, cfg)
 	if err != nil {
@@ -320,6 +341,10 @@ func Save(ctx context.Context, st *store.Store, cfg *config.Config, in SaveReque
 	if in.Jobs.AllowUnapproved != nil {
 		allowUnapproved = *in.Jobs.AllowUnapproved
 	}
+	macOSName := current.MacOSNameSource
+	if n := strings.TrimSpace(in.Devices.MacOSName); n != "" {
+		macOSName = n
+	}
 	for _, op := range []struct{ key, value string }{
 		{KeyAIProvider, in.AI.Provider},
 		{KeyAIBaseURL, in.AI.BaseURL},
@@ -335,6 +360,7 @@ func Save(ctx context.Context, st *store.Store, cfg *config.Config, in SaveReque
 		{KeyRemoteE2EPolicy, e2ePolicy},
 		{KeyAIAutonomyPaused, strconv.FormatBool(autonomyPaused)},
 		{KeyJobsAllowUnapproved, strconv.FormatBool(allowUnapproved)},
+		{KeyDevicesMacOSName, macOSName},
 	} {
 		if err := writePublic(op.key, op.value); err != nil {
 			return current, err

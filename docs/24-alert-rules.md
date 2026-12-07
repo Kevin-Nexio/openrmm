@@ -229,7 +229,7 @@ GET returns local configuration, effective origin and authorized recipient label
 Recipient searches accept up to 200 Unicode characters. No route changes are
 available to AI tools in this feature.
 
-Migration 045 adds routing configuration and private incident route snapshots.
+Migration 048 adds routing configuration and private incident route snapshots.
 Existing incidents are explicitly marked automatic, so upgrading does not rewrite
 their recipient policy. Audit ordering uses the existing upstream migration 039;
 this feature does not replace its function or rewrite old audit history.

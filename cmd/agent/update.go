@@ -68,8 +68,12 @@ func (a *agent) updateLoop(done <-chan struct{}) {
 }
 
 // maybeSelfUpdate upgrades the agent binary if the server publishes a different
-// one. It is conservative: any error leaves the running agent untouched.
+// one. It is conservative: any error leaves the running agent untouched, and a
+// running job defers the reload to a later check (see updateHeldByJobs).
 func (a *agent) maybeSelfUpdate() {
+	if a.updateHeldByJobs(time.Now()) {
+		return
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return
@@ -122,6 +126,11 @@ func (a *agent) maybeSelfUpdate() {
 		}
 		_ = os.Remove(tmp)
 		log.Printf("update: published build matches the running agent; recorded etag, no restart")
+		return
+	}
+	// A job may have started during the download.
+	if a.updateHeldByJobs(time.Now()) {
+		_ = os.Remove(tmp)
 		return
 	}
 	if err := writePendingUpdate(exe, tmp, remoteTag, agentVersion, candidateVersion, signature); err != nil {

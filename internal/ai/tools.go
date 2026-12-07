@@ -87,7 +87,8 @@ func Tools() []Tool {
 				"agent_id":{"type":"string","description":"target device id"},
 				"shell":{"type":"string","enum":["bash","sh","powershell","cmd","python"],"description":"interpreter for the script"},
 				"script":{"type":"string","description":"the full script source to run"},
-				"description":{"type":"string","description":"one-line human summary of what this does"}
+				"description":{"type":"string","description":"one-line human summary of what this does"},
+				"timeout_sec":{"type":"integer","minimum":5,"maximum":86400,"description":"optional execution timeout in seconds (5-86400, default 600)"}
 			},"required":["agent_id","shell","script","description"],"additionalProperties":false}`),
 		}},
 		{Type: "function", Function: FunctionDef{
@@ -144,7 +145,8 @@ func Tools() []Tool {
 				"group_id":{"type":"string","description":"optional: also target every device of this department (group)"},
 				"shell":{"type":"string","enum":["bash","sh","powershell","cmd","python"],"description":"interpreter for the script"},
 				"script":{"type":"string","description":"the full script source to run on every target"},
-				"description":{"type":"string","description":"one-line human summary of the deployment"}
+				"description":{"type":"string","description":"one-line human summary of the deployment"},
+				"timeout_sec":{"type":"integer","minimum":5,"maximum":86400,"description":"optional execution timeout in seconds per device (5-86400, default 600)"}
 			},"required":["shell","script","description"],"additionalProperties":false}`),
 		}},
 		{Type: "function", Function: FunctionDef{
@@ -161,7 +163,8 @@ func Tools() []Tool {
 				"run_at_minute":{"type":"integer","description":"daily schedules: minutes since midnight in timezone (0-1439)"},
 				"days_of_week":{"type":"integer","description":"weekly schedules: bitmask, bit 0 = Sunday, in timezone"},
 				"run_at_minutes":{"type":"array","items":{"type":"integer"},"description":"weekly schedules: times of day, minutes since midnight in timezone"},
-				"timezone":{"type":"string","description":"IANA time zone the times of day are in, daylight saving included, such as America/New_York. Default UTC. When the user gives a local time without a zone, ask for it rather than guess"}
+				"timezone":{"type":"string","description":"IANA time zone the times of day are in, daylight saving included, such as America/New_York. Default UTC. When the user gives a local time without a zone, ask for it rather than guess"},
+				"timeout_sec":{"type":"integer","minimum":5,"maximum":86400,"description":"optional execution timeout in seconds per run (5-86400, default 600)"}
 			},"required":["name","shell","script","schedule_kind"],"additionalProperties":false}`),
 		}},
 		{Type: "function", Function: FunctionDef{
@@ -201,7 +204,8 @@ func Tools() []Tool {
 						"run_at_minute":{"type":"integer","description":"daily: minutes since midnight in timezone (0-1439)"},
 						"days_of_week":{"type":"integer","description":"weekly: bitmask, bit 0 = Sunday"},
 						"run_at_minutes":{"type":"array","items":{"type":"integer"}},
-						"timezone":{"type":"string","description":"IANA zone, default UTC; ask the user rather than guess"}
+						"timezone":{"type":"string","description":"IANA zone, default UTC; ask the user rather than guess"},
+						"timeout_sec":{"type":"integer","minimum":5,"maximum":86400,"description":"optional execution timeout in seconds per run (5-86400, default 600)"}
 					},"required":["name","shell","script","schedule_kind"],"additionalProperties":false}},
 				"checks":{"type":"array","maxItems":25,"items":{"type":"object","properties":{
 						"type":{"type":"string","enum":["diskspace","memory","cpuload","ping","winservice","linuxservice","macservice","script","connectivity","job_failure","patch_failure","reboot_pending","agent_outdated"]},
@@ -560,35 +564,41 @@ func listPatches(ctx context.Context, tc ToolContext, args json.RawMessage) (any
 
 func proposeScript(ctx context.Context, tc ToolContext, args json.RawMessage) ToolResult {
 	var in struct {
-		AgentID     string `json:"agent_id"`
-		Shell       string `json:"shell"`
-		Script      string `json:"script"`
-		Description string `json:"description"`
+		AgentID     string                    `json:"agent_id"`
+		Shell       string                    `json:"shell"`
+		Script      string                    `json:"script"`
+		Description string                    `json:"description"`
+		TimeoutSec  models.OptionalTimeoutSec `json:"timeout_sec"`
 	}
 	if err := json.Unmarshal(args, &in); err != nil {
 		return ToolResult{Output: fmt.Sprintf(`{"error":%q}`, err.Error())}
 	}
-	return proposeJob(ctx, tc, in.AgentID, in.Shell, in.Script, in.Description)
+	return proposeJobWithTimeout(ctx, tc, in.AgentID, in.Shell, in.Script, in.Description, in.TimeoutSec.Resolve(models.DefaultJobTimeoutSec))
 }
 
 // proposeJob creates an approval-gated job from a tool and returns the standard
 // "awaiting approval" tool result. Shared by propose_script and every
 // high-level tool so the guardrail is identical across all of them.
 func proposeJob(ctx context.Context, tc ToolContext, agentID, shell, script, desc string) ToolResult {
+	return proposeJobWithTimeout(ctx, tc, agentID, shell, script, desc, models.DefaultJobTimeoutSec)
+}
+
+func proposeJobWithTimeout(ctx context.Context, tc ToolContext, agentID, shell, script, desc string, timeoutSec int) ToolResult {
 	if !tc.hasPermission(models.PermJobsCreate) {
 		return errResult("missing permission: " + models.PermJobsCreate)
 	}
 	if !tc.allows(ctx, agentID) {
 		return errResult("device is outside your access scope")
 	}
-	job, err := tc.Jobs.Propose(ctx, agentID, shell, script, desc, "ai:"+tc.Actor, true)
+	job, err := tc.Jobs.Propose(ctx, agentID, shell, script, desc, "ai:"+tc.Actor, true, timeoutSec)
 	if err != nil {
 		return errResult(err.Error())
 	}
 	out, _ := json.Marshal(map[string]any{
-		"job_id":  job.ID,
-		"status":  job.Status,
-		"message": "Job created and is AWAITING HUMAN APPROVAL. It will not run until a person approves it in the UI.",
+		"job_id":      job.ID,
+		"status":      job.Status,
+		"timeout_sec": job.TimeoutSec,
+		"message":     "Job created and is AWAITING HUMAN APPROVAL. It will not run until a person approves it in the UI.",
 	})
 	return ToolResult{Output: string(out), CreatedJobIDs: []string{job.ID}}
 }
@@ -599,16 +609,18 @@ func proposeJob(ctx context.Context, tc ToolContext, agentID, shell, script, des
 // one approval-gated batch per company. Nothing runs until a human approves.
 func proposeBulkDeploy(ctx context.Context, tc ToolContext, args json.RawMessage) ToolResult {
 	var in struct {
-		AgentIDs    []string `json:"agent_ids"`
-		SiteID      string   `json:"site_id"`
-		GroupID     string   `json:"group_id"`
-		Shell       string   `json:"shell"`
-		Script      string   `json:"script"`
-		Description string   `json:"description"`
+		AgentIDs    []string                  `json:"agent_ids"`
+		SiteID      string                    `json:"site_id"`
+		GroupID     string                    `json:"group_id"`
+		Shell       string                    `json:"shell"`
+		Script      string                    `json:"script"`
+		Description string                    `json:"description"`
+		TimeoutSec  models.OptionalTimeoutSec `json:"timeout_sec"`
 	}
 	if err := json.Unmarshal(args, &in); err != nil {
 		return errResult(err.Error())
 	}
+	timeoutSec := in.TimeoutSec.Resolve(models.DefaultJobTimeoutSec)
 	if in.Script == "" {
 		return errResult("script is required")
 	}
@@ -662,7 +674,7 @@ func proposeBulkDeploy(ctx context.Context, tc ToolContext, args json.RawMessage
 	for id := range targets {
 		ids = append(ids, id)
 	}
-	batches, err := tc.Jobs.ProposeBulk(ctx, ids, in.Shell, in.Script, in.Description, "ai:"+tc.Actor)
+	batches, err := tc.Jobs.ProposeBulk(ctx, ids, in.Shell, in.Script, in.Description, "ai:"+tc.Actor, timeoutSec)
 	if err != nil {
 		return errResult(err.Error())
 	}
@@ -671,9 +683,10 @@ func proposeBulkDeploy(ctx context.Context, tc ToolContext, args json.RawMessage
 		jobIDs = append(jobIDs, b.JobIDs...)
 	}
 	out, _ := json.Marshal(map[string]any{
-		"batches": len(batches),
-		"jobs":    len(jobIDs),
-		"message": fmt.Sprintf("Prepared a bulk deployment: %d job(s) split into %d company batch(es). ALL are AWAITING HUMAN APPROVAL — nothing runs until a person approves each batch in the UI.", len(jobIDs), len(batches)),
+		"batches":     len(batches),
+		"jobs":        len(jobIDs),
+		"timeout_sec": timeoutSec,
+		"message":     fmt.Sprintf("Prepared a bulk deployment: %d job(s) split into %d company batch(es). ALL are AWAITING HUMAN APPROVAL — nothing runs until a person approves each batch in the UI.", len(jobIDs), len(batches)),
 	})
 	return ToolResult{Output: string(out), CreatedJobIDs: jobIDs}
 }
@@ -810,7 +823,7 @@ func jobForModel(j *models.Job) map[string]any {
 	stderr, cutErr := redactForModel(j.Stderr)
 	out := map[string]any{
 		"id": j.ID, "agent_id": j.AgentID, "type": j.Type, "description": j.Description, "shell": j.Shell,
-		"script": j.Script, "status": j.Status, "requires_approval": j.RequiresApproval, "created_by": j.CreatedBy,
+		"script": j.Script, "timeout_sec": j.TimeoutSec, "status": j.Status, "requires_approval": j.RequiresApproval, "created_by": j.CreatedBy,
 		"created_at": j.CreatedAt, "updated_at": j.UpdatedAt,
 	}
 	if j.ApprovedBy != nil {

@@ -96,6 +96,26 @@ func enabledDefaultTrue(body []byte) bool {
 	return probe.Enabled == nil || *probe.Enabled
 }
 
+// decodeTaskPayload decodes a task body. timeout_sec is read by the outer
+// field, which shadows the task's own, so an omitted one takes fallbackTimeout
+// (the default on create, the task's current limit on update) and an explicit
+// one is validated however its key is spelled.
+func decodeTaskPayload(body []byte, fallbackTimeout int) (models.Task, error) {
+	var req struct {
+		models.Task
+		TimeoutSec models.OptionalTimeoutSec `json:"timeout_sec"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		if timeoutErr := (*models.TimeoutSecError)(nil); errors.As(err, &timeoutErr) {
+			return models.Task{}, timeoutErr
+		}
+		return models.Task{}, errors.New("invalid body")
+	}
+	t := req.Task
+	t.TimeoutSec = req.TimeoutSec.Resolve(fallbackTimeout)
+	return t, nil
+}
+
 // ---------- checks ----------
 
 // requireCheck loads a check the caller may see (manage false) or change
@@ -406,10 +426,14 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
-	body, _ := io.ReadAll(r.Body)
-	var t models.Task
-	if err := json.Unmarshal(body, &t); err != nil {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	t, err := decodeTaskPayload(body, models.DefaultJobTimeoutSec)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	atts, ok := s.requestedAttachments(w, r, t.Attachments, t.SingleAgentID, t.SinglePolicyID)
@@ -459,9 +483,15 @@ func (s *Server) updateTask(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var t models.Task
-	if err := decode(r, &t); err != nil {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	// Older API clients that omit timeout_sec preserve the task's current limit.
+	t, err := decodeTaskPayload(body, existing.TimeoutSec)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if !unchangedTargets(t.Attachments, t.SingleAgentID, t.SinglePolicyID, existing.Attachments) {
@@ -482,7 +512,7 @@ func (s *Server) updateTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if existing.ProposedBy != "" && existing.ApprovedBy == "" && t.ApprovedBy != "" {
-		_ = s.store.AddAudit(r.Context(), actorOf(r), "task.approve", id, auditLabel("name", t.Name))
+		_ = s.store.AddAudit(r.Context(), actorOf(r), "task.approve", id, alertAuditDetail(map[string]any{"name": t.Name, "timeout_sec": t.TimeoutSec}))
 	}
 	s.writeTask(w, r, t.ID, http.StatusOK)
 }
@@ -565,11 +595,14 @@ func (s *Server) runTask(w http.ResponseWriter, r *http.Request) {
 	tid := t.ID
 	queued := 0
 	for _, id := range ids {
-		if _, err := s.jobs.RunAutomated(r.Context(), id, shell, script, "task: "+t.Name+" (manual run)", &tid, library); err != nil {
+		if _, err := s.jobs.RunAutomatedWithTimeout(r.Context(), id, shell, script, "task: "+t.Name+" (manual run)", &tid, t.TimeoutSec, library); err != nil {
 			log.Printf("run task %s on %s: %v", t.ID, id, err)
 			continue
 		}
 		queued++
+	}
+	if queued > 0 {
+		_ = s.store.AddAudit(r.Context(), actorOf(r), "task.start", t.ID, alertAuditDetail(map[string]any{"name": t.Name, "queued": queued, "timeout_sec": t.TimeoutSec}))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"queued": queued})
 }
