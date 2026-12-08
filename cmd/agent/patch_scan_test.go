@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -30,8 +31,12 @@ func TestIsolatedAptScan(t *testing.T) {
 			dir = filepath.Dir(args[1])
 			for _, p := range []string{dir, filepath.Join(dir, "lists")} {
 				info, err := os.Stat(p)
-				if err != nil || info.Mode().Perm() != 0755 {
-					t.Fatalf("_apt permissions %s: %v", p, err)
+				if err != nil || !info.IsDir() {
+					t.Fatalf("catalog directory %s: %v", p, err)
+				}
+				// APT runs only on Linux; Windows reports no Unix mode bits.
+				if runtime.GOOS != "windows" && info.Mode().Perm() != 0755 {
+					t.Fatalf("_apt permissions %s: %v", p, info.Mode().Perm())
 				}
 			}
 			conf, err := os.ReadFile(args[1])
