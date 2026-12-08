@@ -13,6 +13,14 @@
    env of a whole job or workflow. Comparing such a secret with '' to learn
    whether it exists is allowed anywhere.
 5. A Docker layer cache is read and written only off release tags.
+6. A job that holds signing key material runs only GitHub's own actions
+   (actions/*). Any other tool, above all a program an action downloads when
+   the job runs (Syft), runs in a job without the keys and without the job's
+   OIDC token.
+7. A job that holds signing key material or may request an OIDC token takes
+   artifacts by ID (`artifact-ids:`), never by name or pattern. Every job of a
+   run can delete an artifact of that run and upload another under its name;
+   the replacement has another ID.
 
 The parsing is line-based on purpose. The runner's Python has no YAML parser,
 and these workflows keep one layout: jobs at two spaces, steps at six.
@@ -41,6 +49,12 @@ EXISTENCE = r"secrets\.{}\s*(?:!=|==)\s*''"
 NPM = re.compile(r'(?:^|[\s;&|(])(?:npm|npx|pnpm|yarn)(?:\s|$)')
 NPM_OK = re.compile(r'\bnpm\b.*\bci\b.*--ignore-scripts')
 GHA_CACHE = re.compile(r'^\s*(cache-from|cache-to):\s*(.*)$')
+KEY_JOB_ACTION = re.compile(r'^actions/[A-Za-z0-9_.-]+@')
+ID_TOKEN = re.compile(r'(?:^\s+|[{,]\s*)id-token:\s*write\b')
+WRITE_ALL = re.compile(r'^\s*permissions:\s*write-all\b')
+PERMISSIONS_KEY = re.compile(r'^    permissions:')
+WITH_BLOCK = re.compile(r'^(\s*)(?:-\s+)?with:\s*(.*)$')
+WITH_KV = re.compile(r'^([A-Za-z0-9_-]+):\s*(.*)$')
 TAG_GUARD = "startsWith(github.ref, 'refs/tags/')"
 
 
@@ -106,6 +120,53 @@ def commands(step):
                 yield n, rest
 
 
+def clean_yaml_scalar(raw):
+    val = raw.strip()
+    if val.startswith('#'):
+        return ''
+    val = re.sub(r'\s+#.*$', '', val).strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        val = val[1:-1].strip()
+    return val
+
+
+def with_inputs(step):
+    """The key/value pairs inside a step's `with:` block (empty if none or flow)."""
+    inputs = {}
+    with_indent = None
+    key_indent = None
+    for _, line in step:
+        if with_indent is not None:
+            stripped = line.strip()
+            if not stripped or stripped.startswith('#'):
+                continue
+            indent = len(line) - len(line.lstrip())
+            if indent <= with_indent:
+                with_indent = None
+                key_indent = None
+            else:
+                if key_indent is None:
+                    key_indent = indent
+                if indent == key_indent:
+                    match = WITH_KV.match(stripped)
+                    if match:
+                        inputs[match.group(1)] = clean_yaml_scalar(match.group(2))
+                continue
+        match = WITH_BLOCK.match(line)
+        if match and not clean_yaml_scalar(match.group(2)):
+            with_indent = len(match.group(1))
+            key_indent = None
+    return inputs
+
+
+def grants_oidc(lines):
+    for _, line in lines:
+        code = line.split('#', 1)[0]
+        if ID_TOKEN.search(code) or WRITE_ALL.match(code):
+            return True
+    return False
+
+
 def check(path):
     problems = []
     name = path.name
@@ -141,6 +202,25 @@ def check(path):
     for job_name, job in jobs.items():
         for n, secret in key_refs(job['head']):
             report(n, f'secrets.{secret} is set for all of job {job_name}; set it in the env of the step that uses it')
+
+    preamble_oidc = grants_oidc(preamble)
+
+    for job_name, job in jobs.items():
+        lines = job['head'] + [line for step in job['steps'] for line in step]
+        holds_keys = any(True for _ in key_refs(lines))
+        has_job_perms = any(PERMISSIONS_KEY.match(line) for _, line in job['head'])
+        oidc = grants_oidc(job['head']) if has_job_perms else preamble_oidc
+        for step in job['steps']:
+            ref = uses_of(step)
+            first = step[0][0]
+            # 6. Only GitHub's own actions beside the keys.
+            if holds_keys and ref and not ref.startswith('./') and not KEY_JOB_ACTION.match(ref):
+                report(first, f'{job_name} holds signing key material and runs {ref.split("@")[0]}; run it in a job without the keys')
+            # 7. Artifacts by ID where keys or an OIDC token are.
+            if (holds_keys or oidc) and ref.startswith('actions/download-artifact@'):
+                inputs = with_inputs(step)
+                if not inputs.get('artifact-ids') or inputs.keys() & {'name', 'pattern'}:
+                    report(first, f'{job_name} takes an artifact by name or pattern; take it by its ID (artifact-ids)')
 
     for job_name, job in jobs.items():
         saves_go_cache = False

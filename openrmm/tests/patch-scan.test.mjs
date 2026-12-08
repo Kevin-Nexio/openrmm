@@ -6,12 +6,13 @@ import { transformSync } from 'esbuild';
 
 const source = await readFile(new URL('../src/screens-patches.jsx', import.meta.url), 'utf8');
 const deviceSource = await readFile(new URL('../src/screens-devices.jsx', import.meta.url), 'utf8');
+const treeSource = await readFile(new URL('../src/fleet-tree.jsx', import.meta.url), 'utf8');
 function harness({ state, patches = [], rows = [], failure = false, outcomes = { dispatched: 1, busy: 0, offline: 0, failed: 0 } } = {}) {
   const states = [], calls = [], notices = []; let cursor = 0;
   const sandbox = {
     React: { createElement(type, props, ...children) { return typeof type === 'function' ? type({ ...props, children }) : { type, props: props || {}, children }; } },
-    useState(initial) { const i = cursor++; if (!(i in states)) states[i] = initial; return [states[i], (v) => { states[i] = v; }]; },
-    useAuth: () => ({ can: () => true }),
+    useState(initial) { const i = cursor++; if (!(i in states)) states[i] = typeof initial === 'function' ? initial() : initial; return [states[i], (v) => { states[i] = typeof v === 'function' ? v(states[i]) : v; }]; },
+    useAuth: () => ({ can: () => true, user: { id: 'user-1' } }),
     useToast: () => Object.fromEntries(['error', 'info'].map((kind) => [kind, (...args) => notices.push({ kind, args })])),
     useQuery: (key) => ({ data: key[0] === 'compliance' ? { rows } : { patches, scan_state: state }, loading: false }),
     api: Object.fromEntries(['scanDevicePatches', 'scanFleetPatches'].map((name) => [name, async (...args) => { calls.push({ name, args: JSON.parse(JSON.stringify(args)) }); if (failure) throw new Error('conflict'); return outcomes; }])),
@@ -21,6 +22,7 @@ function harness({ state, patches = [], rows = [], failure = false, outcomes = {
     ...Object.fromEntries(['Card', 'Button', 'Icon', 'Input', 'Skeleton', 'EmptyState', 'OsIcon', 'ConfirmDialog'].map((name) => [name, name])),
   };
   vm.createContext(sandbox);
+  vm.runInContext(transformSync(treeSource, { loader: 'jsx' }).code, sandbox);
   vm.runInContext(transformSync(source.slice(0, source.indexOf('function CatalogTab()')), { loader: 'jsx' }).code, sandbox);
   vm.runInContext(transformSync(deviceSource.slice(deviceSource.indexOf('function DevicePatches('), deviceSource.indexOf('window.DevicesScreen')), { loader: 'jsx' }).code, sandbox);
   let tree;
@@ -32,18 +34,21 @@ function harness({ state, patches = [], rows = [], failure = false, outcomes = {
 const now = new Date().toISOString();
 const verified = { status: 'succeeded', scan_mode: 'refreshed', last_success: now, last_metadata_refresh: now };
 
-test('only the current verified/native scan can support clean compliance', () => {
+test('freshness is informational: the server compliance status is shown unchanged beside it', () => {
   const { sandbox: ui } = harness();
-  assert.equal(ui.patchComplianceStatus({ status: 'compliant' }), 'unknown');
-  assert.equal(ui.patchComplianceStatus({ scan_state: verified }), 'compliant');
-  assert.equal(ui.patchComplianceStatus({ status: 'unknown', scan_state: verified }), 'unknown');
-  for (const scan_state of [
+  assert.equal(ui.patchScanVerified(verified), true);
+  assert.equal(ui.patchScanVerified({ ...verified, scan_mode: 'native' }), true);
+  const unverified = [
     { ...verified, scan_mode: 'cached' }, { ...verified, scan_mode: 'legacy' },
     { ...verified, status: 'failed' }, { ...verified, status: 'pending' },
     { ...verified, last_success: new Date(Date.now() - 25 * 3600000).toISOString() },
-  ]) {
-    assert.equal(ui.patchComplianceStatus({ scan_state }), 'unknown');
-    assert.equal(ui.patchComplianceStatus({ missing_security: 1, scan_state }), 'critical');
+  ];
+  for (const scan_state of unverified) assert.equal(ui.patchScanVerified(scan_state), false);
+  for (const [status, scan_state] of [['compliant', unverified[0]], ['compliant', undefined], ['critical', verified], ['unknown', undefined]]) {
+    const table = harness({ rows: [{ agent_id: 'dev-1', hostname: 'host', status, scan_state }] });
+    table.render();
+    assert.match(table.text(), new RegExp('comp\\.' + status), status);
+    assert.equal(table.find((n) => n.props?.['data-patch-freshness'])[0].props['data-patch-freshness'], scan_state === verified ? 'verified' : 'unverified');
   }
 });
 

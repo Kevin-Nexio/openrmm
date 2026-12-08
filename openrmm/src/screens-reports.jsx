@@ -9,6 +9,8 @@ function fmtBytes(b) {
   return (gb >= 100 ? Math.round(gb) : gb.toFixed(1)) + ' GB';
 }
 
+// Every report names a machine as the device list does: its hostname, then the
+// Description an operator gave it.
 // COLUMNS defines, per report type, each column's key (its header is
 // t('rep.col.<key>'), in the CSV too — this export is for people, not scripts),
 // the plain text used for CSV + search, and an optional rich cell renderer.
@@ -18,12 +20,14 @@ const REPORT_COLUMNS = {
     { key: 'manufacturer', text: (r) => r.manufacturer },
     { key: 'version', text: (r) => r.version, className: 'mono text-muted' },
     { key: 'hostname', text: (r) => r.hostname },
+    { key: 'description', text: (r) => r.description || '', cell: (r) => r.description || <span className="text-faint">—</span> },
     { key: 'client', text: (r) => r.client },
     { key: 'site', text: (r) => r.site },
     { key: 'department', text: (r) => r.department },
   ],
   hardware: [
     { key: 'hostname', text: (r) => r.hostname, className: 'text-ink font-medium' },
+    { key: 'description', text: (r) => r.description || '', cell: (r) => r.description || <span className="text-faint">—</span> },
     { key: 'os', text: (r) => r.os, cell: (r) => <span className="inline-flex items-center gap-1.5"><OsIcon os={r.os} />{r.os}</span> },
     { key: 'arch', text: (r) => r.arch, className: 'mono text-muted' },
     { key: 'manufacturer', text: (r) => r.manufacturer },
@@ -36,7 +40,7 @@ const REPORT_COLUMNS = {
     { key: 'storage', text: (r) => r.storage },
     { key: 'storage_size', text: (r) => fmtBytes(r.storage_bytes), className: 'tabular' },
     { key: 'bios', text: (r) => r.bios, className: 'mono text-muted' },
-    { key: 'platform', text: (r) => [r.platform, r.platform_version].filter(Boolean).join(' ') },
+    { key: 'platform', text: (r) => [window.osProductName(r.platform), r.platform_version].filter(Boolean).join(' ') },
     { key: 'kernel_version', text: (r) => r.kernel_version, className: 'mono text-muted' },
     { key: 'ip', text: (r) => r.ip, className: 'mono text-muted' },
     { key: 'mac', text: (r) => r.mac, className: 'mono text-muted' },
@@ -51,6 +55,7 @@ const REPORT_COLUMNS = {
   ],
   machines: [
     { key: 'hostname', text: (r) => r.hostname, className: 'text-ink font-medium' },
+    { key: 'description', text: (r) => r.description || '', cell: (r) => r.description || <span className="text-faint">—</span> },
     { key: 'status', text: (r) => r.status, cell: (r) => <StatusPill status={r.status} size="sm" /> },
     { key: 'agent_version', text: (r) => r.agent_version, className: 'mono text-muted' },
     { key: 'client', text: (r) => r.client },

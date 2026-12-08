@@ -412,7 +412,10 @@ type Task struct {
 	// are in, daylight saving included. A task created without one is UTC;
 	// an edit that sends none keeps the zone it had.
 	Timezone string `json:"timezone"`
-	Enabled  bool   `json:"enabled"`
+	// TimeoutSec is the maximum execution time in seconds for each job this
+	// task creates (5..86400, default 600).
+	TimeoutSec int  `json:"timeout_sec"`
+	Enabled    bool `json:"enabled"`
 	// ProposedBy names the AI actor that authored this task, empty when a person
 	// did. It is permanent provenance and survives review. ApprovedBy names the
 	// person who released it. An unreviewed proposal cannot be enabled — the
@@ -426,17 +429,18 @@ type Task struct {
 // in-process job so a server restart — which tends to happen exactly when
 // things are going wrong — does not drop the alert nobody has read yet.
 type Notification struct {
-	ID         string  `json:"id"`
-	EventType  string  `json:"event_type"`
-	AlertID    *string `json:"alert_id,omitempty"`
-	AgentID    *string `json:"agent_id,omitempty"`
-	UserID     *string `json:"user_id,omitempty"`
-	Recipient  string  `json:"recipient"`
-	Subject    string  `json:"subject"`
-	Body       string  `json:"body"`
-	Attempts   int     `json:"attempts"`
-	DedupeKey  string  `json:"dedupe_key,omitempty"`
-	LeaseToken *string `json:"lease_token,omitempty"`
+	DeliveryContext json.RawMessage `json:"-"`
+	ID              string          `json:"id"`
+	EventType       string          `json:"event_type"`
+	AlertID         *string         `json:"alert_id,omitempty"`
+	AgentID         *string         `json:"agent_id,omitempty"`
+	UserID          *string         `json:"user_id,omitempty"`
+	Recipient       string          `json:"recipient"`
+	Subject         string          `json:"subject"`
+	Body            string          `json:"body"`
+	Attempts        int             `json:"attempts"`
+	DedupeKey       string          `json:"dedupe_key,omitempty"`
+	LeaseToken      *string         `json:"lease_token,omitempty"`
 }
 
 // Alert is a notification raised by a failing check/task or an offline agent.
@@ -622,21 +626,32 @@ type PatchPolicyAssignment struct {
 
 // ComplianceRow is a per-device patch-compliance summary.
 type ComplianceRow struct {
-	ScanState     *PatchScanState `json:"scan_state,omitempty"`
-	AgentID       string          `json:"agent_id"`
-	Hostname      string          `json:"hostname"`
-	Description   string          `json:"description"`
-	OS            string          `json:"os"`
-	Client        string          `json:"client"`
-	Site          string          `json:"site"`
-	Department    string          `json:"department"`
-	MissingTotal  int             `json:"missing_total"`
-	MissingSec    int             `json:"missing_security"`
-	Approved      int             `json:"approved"`
-	Failed        int             `json:"failed"`
-	RebootPending bool            `json:"reboot_pending"`
-	LastScan      *time.Time      `json:"last_scan,omitempty"`
-	Status        string          `json:"status"` // compliant|at_risk|critical|unknown
+	AgentStatus            string          `json:"agent_status"`
+	AgentID                string          `json:"agent_id"`
+	Hostname               string          `json:"hostname"`
+	Description            string          `json:"description"`
+	OS                     string          `json:"os"`
+	ClientID               string          `json:"client_id"`
+	SiteID                 string          `json:"site_id"`
+	GroupID                string          `json:"group_id"`
+	Client                 string          `json:"client"`
+	Site                   string          `json:"site"`
+	Department             string          `json:"department"`
+	MissingTotal           int             `json:"missing_total"`
+	MissingSec             int             `json:"missing_security"`
+	Approved               int             `json:"approved"`
+	Failed                 int             `json:"failed"`
+	RebootPending          bool            `json:"reboot_pending"`
+	RebootStatus           string          `json:"reboot_status"`
+	RebootReason           string          `json:"reboot_reason"`
+	RebootCheckedAt        *time.Time      `json:"reboot_checked_at,omitempty"`
+	RebootObservationFresh *bool           `json:"reboot_observation_fresh,omitempty"`
+	RebootPendingSince     *time.Time      `json:"reboot_pending_since,omitempty"`
+	RebootRequestedAt      *time.Time      `json:"reboot_requested_at,omitempty"`
+	RebootObservedAt       *time.Time      `json:"reboot_observed_at,omitempty"`
+	LastScan               *time.Time      `json:"last_scan,omitempty"`
+	Status                 string          `json:"status"` // compliant|at_risk|critical|unknown
+	ScanState              *PatchScanState `json:"scan_state,omitempty"`
 }
 
 // PatchScanState retains attempt outcomes separately from the last successful inventory.

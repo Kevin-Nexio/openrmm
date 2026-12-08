@@ -225,7 +225,9 @@ applied (the same mechanism the remote sidecar uses). When a new binary is
 published it downloads it, verifies the detached Ed25519 signature when
 configured, validates it runs (`-print-version`), confirms it is not
 byte-identical to the running one, atomically swaps it in, and reloads (re-exec
-on Unix; a detached service restart on Windows).
+on Unix; a detached service restart on Windows). While a job runs, the reload
+waits for a later check, so an update does not cut a long job short; after 24
+hours of running jobs (the longest one may run) the agent updates anyway.
 
 ### Serving `/dl` on Kubernetes
 
@@ -238,7 +240,7 @@ The `artifacts` build target packages a published `deploy/public` into an image
 that copies itself into a volume:
 
 ```bash
-docker build --target artifacts -t openrmm-artifacts:v0.13.0 .
+docker build --target artifacts -t openrmm-artifacts:v0.13.2 .
 ```
 
 Run it as an initContainer writing to a volume the web container mounts at

@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/p1ngu/rmm/internal/hub"
 	"github.com/p1ngu/rmm/internal/models"
 	"github.com/p1ngu/rmm/internal/patches"
 	"github.com/p1ngu/rmm/internal/store"
@@ -96,28 +97,50 @@ func (s *Server) rebootDevice(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Force bool `json:"force"`
 	}
-	_ = decode(r, &in)
-	if !in.Force {
-		live, err := s.store.HasLiveNativeRemoteSession(r.Context(), id)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		if live {
-			writeErr(w, http.StatusConflict, "an active remote session is using this device; end it first or retry with force=true")
-			return
-		}
+	if err := decode(r, &in); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	live, err := s.hasLiveNativeRemoteSession(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if live && !in.Force {
+		writeErr(w, http.StatusConflict, "an active remote session is using this device; end it first or retry with force=true")
+		return
 	}
 	if err := s.patches.DispatchReboot(r.Context(), id, 60); err != nil {
+		if errors.Is(err, patches.ErrRebootRequested) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
 		if errors.Is(err, patches.ErrOffline) {
-			writeErr(w, http.StatusServiceUnavailable, "device is offline")
+			writeCodedErr(w, http.StatusServiceUnavailable, "device_offline", "device is offline")
+			return
+		}
+		if errors.Is(err, hub.ErrQueueFull) {
+			writeCodedErr(w, http.StatusServiceUnavailable, "device_busy", "device command queue is full; try again shortly")
 			return
 		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	_ = s.store.AddAudit(r.Context(), actorOf(r), "reboot", id, s.deviceAuditLabel(r, id))
-	writeJSON(w, http.StatusAccepted, map[string]any{"status": "rebooting"})
+	detail := s.deviceAuditLabel(r, id)
+	if in.Force {
+		meta := map[string]any{"force": true, "interrupted_remote_session": live}
+		if len(detail) > 0 {
+			var existing map[string]any
+			if json.Unmarshal(detail, &existing) == nil {
+				for k, v := range existing {
+					meta[k] = v
+				}
+			}
+		}
+		detail, _ = json.Marshal(meta)
+	}
+	_ = s.store.AddAudit(r.Context(), actorOf(r), "reboot", id, detail)
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "requested"})
 }
 
 // ---- catalog + approval ----

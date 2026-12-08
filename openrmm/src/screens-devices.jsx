@@ -31,8 +31,8 @@ function presenceSummary(viewers) {
 // The Devices grid's optional columns (shown or hidden per viewer) and the
 // localStorage key that remembers the choice.
 const DEVICE_COLUMNS_KEY = 'rmm-devices-hidden-columns';
-const DEVICE_OPTIONAL_COLUMNS = ['description', 'os', 'user', 'client', 'site', 'department', 'tags', 'last_boot'];
-const DEVICE_COLUMN_LABELS = { description: 'common.description', os: 'devices.col.os', user: 'devices.col.user', client: 'devices.col.client', site: 'devices.col.site', department: 'devices.col.department', tags: 'devices.col.tags', last_boot: 'devices.col.lastBoot' };
+const DEVICE_OPTIONAL_COLUMNS = ['description', 'os', 'user', 'reboot', 'client', 'site', 'department', 'tags', 'last_boot'];
+const DEVICE_COLUMN_LABELS = { description: 'common.description', os: 'devices.col.os', user: 'devices.col.user', reboot: 'reboot.col', client: 'devices.col.client', site: 'devices.col.site', department: 'devices.col.department', tags: 'devices.col.tags', last_boot: 'devices.col.lastBoot' };
 // Columns that start hidden, so they do not appear unasked in a list someone
 // has already arranged. Showing one is remembered under its own key: the hidden
 // key only lists what a viewer turned off.
@@ -92,6 +92,52 @@ function LastBoot({ device }) {
   return <span className="text-muted tabular" title={fmtTime(device.last_boot_at)}>{timeAgo(device.last_boot_at)}</span>;
 }
 
+// A retained positive flag is not lost when the next observation is unknown.
+// Conversely, stale or legacy false flags must never look freshly healthy.
+// Prefer the server-computed freshness flag when present so browser clock skew
+// cannot misclassify a live observation.
+function rebootPresentation(device, now = Date.now()) {
+  const status = device.agent_status || device.status;
+  const offline = status !== 'online';
+  let stale;
+  if (typeof device.reboot_observation_fresh === 'boolean') {
+    stale = !device.reboot_observation_fresh || offline;
+  } else {
+    const checked = Date.parse(device.reboot_checked_at || '');
+    stale = !Number.isFinite(checked) || now - checked > 120000 || offline;
+  }
+  const unknown = !['required', 'not_required'].includes(device.reboot_status);
+  const state = device.reboot_pending ? 'required' : (unknown || stale ? 'unknown' : device.reboot_status);
+  const lastKnown = state === 'required' && (unknown || stale);
+  return { state, stale, unknown, lastKnown };
+}
+
+function matchesRebootFilter(device, filter, now = Date.now()) {
+  const view = rebootPresentation(device, now);
+  if (filter === 'required') return view.state === 'required';
+  if (filter === 'unknown') return view.unknown || view.stale;
+  if (filter === 'not_required') return view.state === 'not_required';
+  return true;
+}
+
+function RebootStatusBadge({ device }) {
+  const view = rebootPresentation(device);
+  const label = view.lastKnown ? 'reboot.lastKnownRequired' : 'reboot.state.' + view.state;
+  const tooltip = [device.reboot_reason, device.reboot_checked_at ? t('reboot.checked', { when: timeAgo(device.reboot_checked_at) }) : t('reboot.neverChecked')].filter(Boolean).join(' · ');
+  return <span title={tooltip} className={cx('inline-flex rounded-md border px-2 py-0.5 text-[11px]', view.state === 'required' ? 'text-warn border-warn/25 bg-warnsoft' : view.state === 'not_required' ? 'text-ok border-ok/25 bg-oksoft' : 'text-faint border-line bg-elevated')}>{t(label)}</span>;
+}
+
+function RebootDetails({ device }) {
+  return <div className="mt-3 rounded-lg border border-line bg-elevated/30 p-3 text-[12px] space-y-1">
+    <div className="flex items-center gap-2"><span className="font-medium">{t('reboot.col')}</span><RebootStatusBadge device={device} /></div>
+    {device.reboot_reason && <p className="text-muted break-words max-h-24 overflow-y-auto">{device.reboot_reason}</p>}
+    <p className="text-faint">{device.reboot_checked_at ? t('reboot.checked', { when: timeAgo(device.reboot_checked_at) }) : t('reboot.neverChecked')}</p>
+    {device.reboot_pending && device.reboot_pending_since && <p className="text-faint">{t('reboot.detectedSince', { when: timeAgo(device.reboot_pending_since) })}</p>}
+    {device.reboot_requested_at && <p className="text-faint">{t('reboot.lastRequest', { when: timeAgo(device.reboot_requested_at) })}</p>}
+    {device.reboot_observed_at && <p className="text-faint">{t('reboot.observed', { when: timeAgo(device.reboot_observed_at) })}</p>}
+  </div>;
+}
+
 function DevicesScreen({ navigate }) {
   const devicesQ = useQuery(['devices'], () => api.listDevices(), { invalidateOn: ['devices'], poll: 10000 });
   const { can } = useAuth();
@@ -103,6 +149,7 @@ function DevicesScreen({ navigate }) {
   const [statusF, setStatusF] = useState('all');
   const [roleF, setRoleF] = useState('all');
   const [userF, setUserF] = useState('all');
+  const [rebootF, setRebootF] = useState('all');
   const [clientF, setClientF] = useState('all');
   // Sorting by any column, and optional columns each viewer shows or hides
   // (kept in this browser only).
@@ -124,41 +171,75 @@ function DevicesScreen({ navigate }) {
   const groupsQ = useQuery(['groups'], () => can('clients.view') ? api.listGroups() : Promise.resolve({ groups: [] }), { invalidateOn: ['groups', 'org'] });
 
   const devices = devicesQ.data?.devices || [];
-  const groups = groupsQ.data?.groups || [];
-  const sites = sitesQ.data?.sites || [];
-  const clients = clientsQ.data?.clients || [];
-  const siteName = (id) => sites.find((s) => s.id === id)?.name || '—';
-  const clientOfSite = (id) => sites.find((s) => s.id === id)?.client_id || '';
+  const canSeeOrg = can('clients.view');
+  // Do not expose cached organization labels after a permission change.
+  const groups = canSeeOrg ? groupsQ.data?.groups || [] : [];
+  const sites = canSeeOrg ? sitesQ.data?.sites || [] : [];
+  const clients = canSeeOrg ? clientsQ.data?.clients || [] : [];
+  const siteById = new Map(sites.map((s) => [s.id, s]));
+  const clientById = new Map(clients.map((c) => [c.id, c]));
+  const groupById = new Map(groups.map((g) => [g.id, g]));
+  const siteName = (id) => siteById.get(id)?.name || '—';
+  const clientOfSite = (id) => siteById.get(id)?.client_id || '';
   // A device belongs to a client (company) through its site; unassigned devices
   // and sites whose client is gone both fall back to the em dash.
-  const clientName = (siteId) => clients.find((c) => c.id === clientOfSite(siteId))?.name || '—';
+  const clientName = (siteId) => clientById.get(clientOfSite(siteId))?.name || '—';
   // A department (device group) sits under a site; most devices have none.
-  const departmentName = (groupId) => (groupId && groups.find((g) => g.id === groupId)?.name) || '—';
+  const departmentName = (groupId) => (groupId && groupById.get(groupId)?.name) || '—';
 
-  const needle = q.toLowerCase();
+  const now = Date.now();
+  const needle = q.trim().toLowerCase();
   const filtered = devices.filter((d) => {
-    if (q && !(d.hostname.toLowerCase().includes(needle) || (d.description || '').toLowerCase().includes(needle) || (d.logged_in_user || '').toLowerCase().includes(needle) || d.tags.some((tag) => tag.includes(needle)))) return false;
+    if (needle && !(window.deviceNames(d).some((name) => name.toLowerCase().includes(needle)) || (d.description || '').toLowerCase().includes(needle) || (canSeeOrg && [clientName(d.site_id), siteName(d.site_id), departmentName(d.group_id)].some((name) => name !== '—' && name.toLowerCase().includes(needle))) || (d.logged_in_user || '').toLowerCase().includes(needle) || d.tags.some((tag) => tag.includes(needle)))) return false;
     if (userF === 'with' && !d.logged_in_user) return false;
     if (userF === 'none' && d.logged_in_user) return false;
+    if (!matchesRebootFilter(d, rebootF, now)) return false;
     if (osF !== 'all' && window.osFamily(d.os) !== osF) return false;
     if (statusF !== 'all' && d.status !== statusF) return false;
     // The role policy assignments filter on; "none" finds the devices that
     // still need one (Linux, until an administrator sets it).
     if (roleF !== 'all' && (d.role || 'none') !== roleF) return false;
-    if (clientF !== 'all' && clientOfSite(d.site_id) !== clientF) return false;
+    if (canSeeOrg && clientF !== 'all' && clientOfSite(d.site_id) !== clientF) return false;
     return true;
   });
   const sortValue = {
     hostname: (d) => d.hostname, description: (d) => d.description || '', os: (d) => window.osLabel(d.os),
     client: (d) => clientName(d.site_id).replace('—', ''), site: (d) => siteName(d.site_id).replace('—', ''),
     department: (d) => departmentName(d.group_id).replace('—', ''),
-    user: (d) => d.logged_in_user || '', status: (d) => d.status, last_seen: (d) => d.last_seen || '',
+    user: (d) => d.logged_in_user || '',
+    reboot: (d) => { const s = rebootPresentation(d, now).state; return s === 'required' ? '3' : s === 'unknown' ? '2' : '1'; },
+    status: (d) => d.status, last_seen: (d) => d.last_seen || '',
     last_boot: (d) => d.last_boot_at || '',
   };
   sortDevices(filtered, sortValue[sort.key] || sortValue.hostname, sort.dir);
   const sortBy = (key) => setSort((s) => ({ key, dir: s.key === key && s.dir === 'asc' ? 'desc' : 'asc' }));
   const optionalCols = DEVICE_OPTIONAL_COLUMNS.map((key) => ({ key }));
   const visibleCount = 3 + DEVICE_OPTIONAL_COLUMNS.filter(shows).length;
+  const filterKey = [
+    needle,
+    osF !== 'all' ? 'os:' + osF : '',
+    statusF !== 'all' ? 'status:' + statusF : '',
+    roleF !== 'all' ? 'role:' + roleF : '',
+    userF !== 'all' ? 'user:' + userF : '',
+    rebootF !== 'all' ? 'reboot:' + rebootF : '',
+    canSeeOrg && clientF !== 'all' ? 'client:' + clientF : '',
+  ].filter(Boolean).join('|');
+  const tree = window.FleetTree.use('devices', canSeeOrg && (sites.length > 0 || groups.length > 0), filterKey);
+  const entries = tree.mode === 'tree' ? window.FleetTree.project(filtered, (d) => {
+    const group = d.group_id ? groupById.get(d.group_id) : null;
+    const siteId = d.site_id || group?.site_id || '';
+    const site = siteId ? siteById.get(siteId) : null;
+    const client = site ? clientById.get(site.client_id) : null;
+    return {
+      site_id: siteId, site: site?.name,
+      client_id: site?.client_id || '', client: client?.name,
+      group_id: d.group_id || '', department: group?.name,
+    };
+  }, (d) => d.id, tree.closed, {
+    clientDir: sort.key === 'client' ? sort.dir : 'asc',
+    siteDir: sort.key === 'site' ? sort.dir : 'asc',
+    deptDir: sort.key === 'department' ? sort.dir : 'asc',
+  }) : filtered.map((row) => ({ kind: 'agent', key: 'agent:' + row.id, row }));
   // A sortable header cell (a render helper, not a component, so the header
   // keeps its focus across renders).
   const sortTh = (k, label, className = 'px-3') => (
@@ -197,10 +278,17 @@ function DevicesScreen({ navigate }) {
             <option value="with">{t('devices.filter.withUser')}</option>
             <option value="none">{t('devices.noUser')}</option>
           </Select>
+          <Select aria-label={t('reboot.col')} value={rebootF} onChange={(e) => setRebootF(e.target.value)} className="w-auto min-w-[150px]">
+            <option value="all">{t('reboot.filter.all')}</option>
+            <option value="required">{t('reboot.state.required')}</option>
+            <option value="not_required">{t('reboot.state.not_required')}</option>
+            <option value="unknown">{t('reboot.filter.unknown')}</option>
+          </Select>
           <Select value={clientF} onChange={(e) => setClientF(e.target.value)} className="w-auto min-w-[150px]">
             <option value="all">{t('devices.filter.allClients')}</option>
             {clients.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
           </Select>
+          <window.FleetTree.Choice tree={tree} />
           <window.ColumnPicker columns={optionalCols} hidden={hiddenCols} onToggle={toggleCol} labelOf={(c) => t(DEVICE_COLUMN_LABELS[c.key])} />
         </div>
       </Card>
@@ -215,6 +303,7 @@ function DevicesScreen({ navigate }) {
               {shows('description') && sortTh('description', t('common.description'))}
               {shows('os') && sortTh('os', t('devices.col.os'))}
               {shows('user') && sortTh('user', t('devices.col.user'), 'px-3 hidden sm:table-cell')}
+              {shows('reboot') && sortTh('reboot', t('reboot.col'))}
               {shows('client') && sortTh('client', t('devices.col.client'), 'px-3 hidden md:table-cell')}
               {shows('site') && sortTh('site', t('devices.col.site'), 'px-3 hidden md:table-cell')}
               {shows('department') && sortTh('department', t('devices.col.department'), 'px-3 hidden md:table-cell')}
@@ -228,9 +317,11 @@ function DevicesScreen({ navigate }) {
             {devicesQ.loading && Array.from({ length: 6 }).map((_, i) => (
               <tr key={i}><td className="px-4 py-3" colSpan={visibleCount}><Skeleton className="h-5 w-full" /></td></tr>
             ))}
-            {!devicesQ.loading && filtered.map((d) => (
-              <tr key={d.id} onClick={() => setSelected(d.id)} className="cursor-pointer hover:bg-elevated/50 transition group">
-                <td className="px-4 py-3">
+            {!devicesQ.loading && entries.map((entry) => {
+              if (entry.kind !== 'agent') return <window.FleetTree.GroupRow key={entry.key} node={entry} colSpan={visibleCount} onToggle={tree.toggle} />;
+              const d = entry.row;
+              return <tr key={entry.key} data-agent-id={d.id} onClick={() => setSelected(d.id)} className="cursor-pointer hover:bg-elevated/50 transition group">
+                <td className={tree.mode === 'tree' ? (entry.depth === 3 ? 'ps-16 pe-4 py-3' : 'ps-12 pe-4 py-3') : 'px-4 py-3'}>
                   <div className="flex items-center gap-2.5">
                     <span className={cx('h-2 w-2 rounded-full shrink-0', d.status === 'online' ? 'bg-ok' : 'bg-bad')} />
                     <div className="text-[13px] font-medium text-ink truncate group-hover:text-brandhi transition-colors">{d.hostname}</div>
@@ -239,6 +330,7 @@ function DevicesScreen({ navigate }) {
                 {shows('description') && <td className="px-3 py-3 text-[12.5px] truncate max-w-[220px]">{d.description ? <span className="text-ink">{d.description}</span> : <span className="text-faint">—</span>}</td>}
                 {shows('os') && <td className="px-3 py-3"><div className="flex items-center gap-2 text-[12.5px] text-muted"><OsIcon os={d.os} size={15} /><span className="truncate max-w-[170px]" title={d.os}>{window.osLabel(d.os)}</span><span className="text-faint text-[11px] mono">{d.arch}</span>{d.role && <span className="text-faint text-[11px]">{t('target.role.' + d.role)}</span>}{presence[d.id]?.length ? <Tip label={presenceSummary(presence[d.id])}><span className="inline-flex items-center gap-1 text-[11px] text-brandhi border border-brandhi/40 rounded-sm px-1.5 py-0.5"><Icon name="remote" size={11} />{presence[d.id].length > 1 ? presence[d.id].length : t('presence.inUse')}</span></Tip> : null}</div></td>}
                 {shows('user') && <td className="px-3 py-3 hidden sm:table-cell text-[12.5px] truncate max-w-[200px]"><LoggedInUser device={d} /></td>}
+                {shows('reboot') && <td className="px-3 py-3"><RebootStatusBadge device={d} /></td>}
                 {shows('client') && <td className="px-3 py-3 hidden md:table-cell text-[12.5px] text-muted truncate max-w-[180px]">{clientName(d.site_id)}</td>}
                 {shows('site') && <td className="px-3 py-3 hidden md:table-cell text-[12.5px] text-muted">{siteName(d.site_id)}</td>}
                 {shows('department') && <td className="px-3 py-3 hidden md:table-cell text-[12.5px] text-muted truncate max-w-[180px]">{departmentName(d.group_id)}</td>}
@@ -249,7 +341,7 @@ function DevicesScreen({ navigate }) {
                 <td className="px-3 py-3"><StatusPill status={d.status} size="sm" /></td>
                 <td className="px-4 py-3 text-right text-[12px] text-muted tabular">{timeAgo(d.last_seen)}</td>
               </tr>
-            ))}
+            })}
           </tbody>
         </table>
         {!devicesQ.loading && filtered.length === 0 && <EmptyState icon="devices" title={t('devices.empty.title')} msg={t('devices.empty.msg')} />}
@@ -381,6 +473,7 @@ function BulkDeployModal({ open, onClose, devices, sites, clients, navigate }) {
   const [shell, setShell] = useState('bash');
   const [script, setScript] = useState('');
   const [desc, setDesc] = useState('');
+  const [timeoutSec, setTimeoutSec] = useState(600);
   const [busy, setBusy] = useState(false);
   // The script is typed here ('text') or is a saved one run by id ('library'),
   // which takes its parameters and script variables to every device.
@@ -399,15 +492,15 @@ function BulkDeployModal({ open, onClose, devices, sites, clients, navigate }) {
     setLibId(id);
     setValues(Object.fromEntries(((s && s.params) || []).map((p) => [p.name, p.kind === 'enum' ? (p.values || [])[0] || '' : ''])));
   };
-  useEffect(() => { if (open) { setSel({}); setQ(''); setCompanyF(''); setSiteF(''); setDeptF(''); setScript(''); setDesc(''); setShell('bash'); setSource('text'); setLibId(''); setValues({}); } }, [open]);
+  useEffect(() => { if (open) { setSel({}); setQ(''); setCompanyF(''); setSiteF(''); setDeptF(''); setScript(''); setDesc(''); setTimeoutSec(600); setShell('bash'); setSource('text'); setLibId(''); setValues({}); } }, [open]);
 
   const clientOfSite = (sid) => (sites.find((s) => s.id === sid) || {}).client_id;
   const companyOf = (d) => clientOfSite(d.site_id);
   const ids = Object.keys(sel).filter((k) => sel[k]);
-  const ready = ids.length > 0 && (source === 'library' ? !!lib && !missing : !!script.trim());
+  const ready = ids.length > 0 && (source === 'library' ? !!lib && !missing : !!script.trim()) && jobTimeoutValid(timeoutSec);
   const toggle = (id) => setSel((s) => ({ ...s, [id]: !s[id] }));
   const filtered = devices.filter((d) =>
-    (!q || d.hostname.toLowerCase().includes(q.toLowerCase()) || (d.description || '').toLowerCase().includes(q.toLowerCase())) &&
+    (!q || window.deviceNames(d).some((name) => name.toLowerCase().includes(q.toLowerCase())) || (d.description || '').toLowerCase().includes(q.toLowerCase())) &&
     (!companyF || companyOf(d) === companyF) &&
     (!siteF || d.site_id === siteF) &&
     (!deptF || d.group_id === deptF));
@@ -418,11 +511,13 @@ function BulkDeployModal({ open, onClose, devices, sites, clients, navigate }) {
     if (!ready) return;
     setBusy(true);
     try {
+      // The default limit is left out, as before limits could be set.
+      const timeout = Number(timeoutSec) !== 600 ? { timeout_sec: Number(timeoutSec) } : {};
       // A saved script is described as "library: <name>" by the server unless
       // the operator wrote something, as a run from one device is.
       const body = lib
-        ? { agent_ids: ids, script_id: lib.id, ...(declared.length ? { params: values } : {}), ...(desc ? { description: desc } : {}) }
-        : { agent_ids: ids, shell, script, description: desc || t('deploy.defaultDesc', { devices: tn('bulk.devices', ids.length) }) };
+        ? { agent_ids: ids, script_id: lib.id, ...(declared.length ? { params: values } : {}), ...(desc ? { description: desc } : {}), ...timeout }
+        : { agent_ids: ids, shell, script, description: desc || t('deploy.defaultDesc', { devices: tn('bulk.devices', ids.length) }), ...timeout };
       const r = await api.createBulkJob(body);
       toast.success(t('deploy.created'), r.companies > 1 ? t('deploy.createdSplit', { jobs: tn('bulk.jobs', r.count), companies: r.companies }) : t('deploy.createdOne', { jobs: tn('bulk.jobs', r.count) }));
       onClose();
@@ -498,6 +593,7 @@ function BulkDeployModal({ open, onClose, devices, sites, clients, navigate }) {
                   script that uses them is deployed from the library. */}
               <Field label={t('deploy.script')} hint={t(canLibrary ? 'deploy.noVariablesHint' : 'deploy.noVariablesHintNoLibrary')}><CodeEditor value={script} onChange={setScript} shell={shell} minHeight={150} placeholder={t('deploy.scriptPlaceholder')} /></Field>
             </>}
+            <JobTimeoutField value={timeoutSec} onChange={setTimeoutSec} />
           </div>
         </div>
         <div className="flex items-center justify-between gap-3 pt-3 border-t border-line/60">
@@ -544,7 +640,7 @@ function DeviceDetail({ id, onClose, navigate, sites, clients }) {
   const toast = useToast();
   const [tab, setTab] = useState('inventory');
   useEffect(() => { setTab('inventory'); }, [id]);
-  const devQ = useQuery([id, 'dev'], () => id ? api.getDevice(id) : Promise.resolve(null), { invalidateOn: ['devices'] });
+  const devQ = useQuery([id, 'dev'], () => id ? api.getDevice(id) : Promise.resolve(null), { invalidateOn: ['devices'], poll: 15000 });
   const d = devQ.data;
   const cfgQ = useQuery(['config'], () => api.getConfig(), {});
   const rustdeskEnabled = !!cfgQ.data?.remote?.rustdesk_enabled;
@@ -680,6 +776,7 @@ function DeviceDetail({ id, onClose, navigate, sites, clients }) {
             </div>
           </div>
 
+          <div className="px-5 pb-3"><RebootDetails device={d} /></div>
           <Tabs className="px-5" value={tab} onChange={setTab} tabs={[{ value: 'inventory', label: t('device.tab.inventory') }, ...(can('jobs.view') ? [{ value: 'jobs', label: t('nav.jobs') }] : []), ...(can('checks.view') ? [{ value: 'checks', label: t('device.tab.checks') }] : []), ...(can('tasks.view') ? [{ value: 'tasks', label: t('device.tab.tasks') }] : []), ...(can('patches.view') ? [{ value: 'patches', label: t('nav.patches') }] : []), ...(can('jobs.create') ? [{ value: 'run', label: t('device.runScript') }] : []), ...(can('devices.manage') ? [{ value: 'notes', label: t('device.tab.notes') }] : [])]} />
 
           <div className="flex-1 overflow-y-auto scroll-area p-5">
@@ -2286,14 +2383,16 @@ function InventoryView({ id }) {
           <InventorySection title={t('inv.storage')} icon="disk">
             <div className="space-y-2.5">
               {disks.map((dk, i) => {
-                const usedPct = Math.round((1 - dk.free_gb / dk.total_gb) * 100);
+                const usedPct = dk.used_pct != null ? dk.used_pct : dk.total_gb > 0 && dk.free_gb != null ? Math.round((1 - dk.free_gb / dk.total_gb) * 100) : null;
                 return (
                   <div key={i}>
-                    <div className="flex items-center justify-between text-[12px] mb-1"><span className="mono text-ink">{dk.mount} <span className="text-faint">{dk.fs}</span></span><span className="text-muted">{t('inv.free', { free: dk.free_gb, total: dk.total_gb })}</span></div>
-                    <progress value={usedPct} max="100" className={cx('disk-usage', usedPct > 88 ? 'bad' : usedPct > 75 ? 'warn' : '')} />
+                    {/* A long mount path shortens with an ellipsis (whole on hover) instead of leaving the card. */}
+                    <div className="flex items-center justify-between gap-3 text-[12px] mb-1"><span className="mono text-ink min-w-0 truncate" title={[dk.mount, dk.fs].filter(Boolean).join(' ')}>{dk.mount} <span className="text-faint">{dk.fs}</span></span><span className="text-muted shrink-0 whitespace-nowrap">{dk.total_gb != null && dk.free_gb != null ? t('inv.free', { free: dk.free_gb, total: dk.total_gb }) : t('inv.notReported')}</span></div>
+                    {usedPct != null && <progress value={usedPct} max="100" className={cx('disk-usage', usedPct > 88 ? 'bad' : usedPct > 75 ? 'warn' : '')} />}
                   </div>
                 );
               })}
+              {disks.length === 0 && <div className="text-[12.5px] text-faint">{t('inv.notReported')}</div>}
             </div>
           </InventorySection>
           <InventorySection title={t('inv.network')} icon="network">
@@ -2376,7 +2475,7 @@ function DeviceJobs({ id, navigate, onClose }) {
               <Icon name={open ? 'chevdown' : 'chevright'} size={14} className="text-faint shrink-0" />
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2"><span className="text-[13px] text-ink font-medium truncate">{j.description}</span>{j.created_by.startsWith('ai:') && <Icon name="sparkle" size={12} className="text-brandhi" />}</div>
-                <div className="text-[11.5px] text-faint mt-0.5"><span title={j.created_by}>{window.jobCreator ? window.jobCreator(j) : j.created_by}</span> · {timeAgo(j.created_at)}{j.exit_code != null && <span className="mono"> · {t('djobs.exit', { code: j.exit_code })}</span>}</div>
+                <div className="text-[11.5px] text-faint mt-0.5"><span title={j.created_by}>{window.jobCreator ? window.jobCreator(j) : j.created_by}</span> · {timeAgo(j.created_at)}{j.timeout_sec && j.timeout_sec !== 600 && <> · {t('jobs.timeoutValue', { duration: fmtDuration(j.timeout_sec) })}</>}{j.exit_code != null && <span className="mono"> · {t('djobs.exit', { code: j.exit_code })}</span>}</div>
               </div>
               <StatusPill status={j.status} size="sm" pulse />
             </button>
@@ -2478,7 +2577,7 @@ function DeviceTasks({ id, navigate, onClose }) {
           <div className="min-w-0 flex-1">
             <div className="text-[13px] text-ink font-medium truncate">{task.name}</div>
             <div className="text-[11.5px] text-faint mt-0.5 flex flex-wrap items-center gap-x-1.5">
-              <span className="inline-flex items-center gap-1"><Icon name="clock" size={12} />{window.taskSchedule(task)}</span><span>·</span><MonitoringSource row={task} />
+              <span className="inline-flex items-center gap-1"><Icon name="clock" size={12} />{window.taskSchedule(task)}</span>{task.timeout_sec && task.timeout_sec !== 600 && <><span>·</span><span>{t('jobs.timeoutValue', { duration: fmtDuration(task.timeout_sec) })}</span></>}<span>·</span><MonitoringSource row={task} />
             </div>
             <div className="text-[11px] text-faint mt-0.5">{task.last_run_at ? t('dtasks.lastRun', { when: timeAgo(task.last_run_at) }) : t('dtasks.neverRun')}</div>
           </div>
@@ -2506,6 +2605,7 @@ function RunScriptForm({ device, onCreated }) {
   const defShell = device.os.toLowerCase().includes('win') ? 'powershell' : 'bash';
   const [shell, setShell] = useState(defShell);
   const [desc, setDesc] = useState('');
+  const [timeoutSec, setTimeoutSec] = useState(600);
   // The editor starts empty with the sample as its placeholder. Starting it
   // with the sample as text made every new script begin with deleting it.
   const [script, setScript] = useState('');
@@ -2531,7 +2631,7 @@ function RunScriptForm({ device, onCreated }) {
   const [vars, setVars] = useState([]);
   const adHocVars = canBind && !byId && shell !== 'cmd' ? vars : [];
   const pickable = (varsQ.data?.variables || []).filter((v) => !v.pending && !vars.includes(v.name)).map((v) => ({ value: v.name, label: v.name }));
-  const clear = () => { setScript(''); setDesc(''); setShell(defShell); setLib(null); setValues({}); setVars([]); };
+  const clear = () => { setScript(''); setDesc(''); setTimeoutSec(600); setShell(defShell); setLib(null); setValues({}); setVars([]); };
   const [busy, setBusy] = useState(false);
   const [runNow, setRunNow] = useState(false);
   const scriptsQ = useQuery(['scripts-pick'], () => can('scripts.view') ? api.listScripts() : Promise.resolve({ scripts: [] }), { invalidateOn: ['scripts'] });
@@ -2548,8 +2648,10 @@ function RunScriptForm({ device, onCreated }) {
   const submit = async () => {
     setBusy(true);
     try {
-      if (byId) await api.runLibraryScript(device.id, lib.id, values, { direct });
-      else await api.createJob({ agent_id: device.id, shell, script, description: desc || t('run.defaultDesc'), require_approval: !direct, ...(adHocVars.length ? { variables: adHocVars } : {}) });
+      // The default limit is left out, as before limits could be set.
+      const timeout = Number(timeoutSec) !== 600 ? { timeout_sec: Number(timeoutSec) } : {};
+      if (byId) await api.runLibraryScript(device.id, lib.id, values, { direct, ...timeout });
+      else await api.createJob({ agent_id: device.id, shell, script, description: desc || t('run.defaultDesc'), require_approval: !direct, ...(adHocVars.length ? { variables: adHocVars } : {}), ...timeout });
       if (direct) toast.success(t('run.dispatched'), t('run.runningOn', { host: device.hostname }));
       else toast.success(t('run.created'), t('run.queued'));
       onCreated();
@@ -2597,6 +2699,7 @@ function RunScriptForm({ device, onCreated }) {
         </Field>
       </div>
       <Field label={t('common.description')}><Input value={desc} onChange={(e) => setDesc(e.target.value)} placeholder={t('run.whatDoes')} /></Field>
+      <JobTimeoutField value={timeoutSec} onChange={setTimeoutSec} />
       <Field label={t('deploy.script')}><CodeEditor value={script} onChange={setScript} shell={shell} minHeight={220} placeholder={sample} /></Field>
       {byId && (
         <div className="rounded-xl border border-line bg-elevated/50 px-3.5 py-3 space-y-3" data-run="library">
@@ -2633,7 +2736,7 @@ function RunScriptForm({ device, onCreated }) {
       )}
       <div className="flex justify-end gap-2">
         {(script || desc) && <Button variant="ghost" icon="close" onClick={clear} disabled={busy}>{t('run.clear')}</Button>}
-        <Button variant="primary" icon="plus" loading={busy} onClick={submit} disabled={!script.trim() || missing}>{direct ? t('run.runNowOn', { host: device.hostname }) : t('run.createGated')}</Button>
+        <Button variant="primary" icon="plus" loading={busy} onClick={submit} disabled={!script.trim() || missing || !jobTimeoutValid(timeoutSec)}>{direct ? t('run.runNowOn', { host: device.hostname }) : t('run.createGated')}</Button>
       </div>
     </div>
   );
@@ -2685,3 +2788,6 @@ window.DevicesScreen = DevicesScreen;
 window.DeviceDetail = DeviceDetail;
 window.DevicePatches = DevicePatches;
 window.RemoteViewer = RemoteViewer;
+
+window.RebootStatusBadge = RebootStatusBadge;
+window.rebootPresentation = rebootPresentation;

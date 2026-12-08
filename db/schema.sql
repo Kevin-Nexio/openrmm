@@ -828,7 +828,9 @@ CREATE TABLE IF NOT EXISTS notifications (
     dedupe_key      TEXT        NOT NULL DEFAULT '',
     lease_token     UUID,
     lease_until     TIMESTAMPTZ,
-    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    delivery_context JSONB CONSTRAINT notifications_delivery_context_object
+        CHECK (delivery_context IS NULL OR jsonb_typeof(delivery_context) = 'object')
 );
 
 -- Drives the worker's claim query; partial so it stays small as sent rows pile up.
@@ -1458,6 +1460,77 @@ ALTER TABLE agents
     ADD COLUMN IF NOT EXISTS device_key_changed_at TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS device_key_changed_by TEXT NOT NULL DEFAULT '';
 
+-- Migration 045: the last run of a task on a device comes from one index entry.
+CREATE INDEX IF NOT EXISTS idx_jobs_task_agent_created
+    ON jobs (task_id, agent_id, created_at DESC)
+    WHERE task_id IS NOT NULL;
+DROP INDEX IF EXISTS idx_jobs_task;
+
+-- Migration 046: the names a device reports, from which its hostname is chosen.
+ALTER TABLE agents
+    ADD COLUMN IF NOT EXISTS reported_hostname TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS computer_name TEXT NOT NULL DEFAULT '';
+
+-- Migration 047: configurable execution timeout for scheduled tasks and jobs.
+ALTER TABLE tasks
+    ADD COLUMN IF NOT EXISTS timeout_sec INTEGER NOT NULL DEFAULT 600;
+ALTER TABLE tasks
+    DROP CONSTRAINT IF EXISTS tasks_timeout_valid;
+ALTER TABLE tasks
+    ADD CONSTRAINT tasks_timeout_valid
+    CHECK (timeout_sec BETWEEN 5 AND 86400);
+
+ALTER TABLE jobs
+    ADD COLUMN IF NOT EXISTS timeout_sec INTEGER NOT NULL DEFAULT 600;
+ALTER TABLE jobs
+    DROP CONSTRAINT IF EXISTS jobs_timeout_valid;
+ALTER TABLE jobs
+    ADD CONSTRAINT jobs_timeout_valid
+    CHECK (timeout_sec BETWEEN 5 AND 86400);
+
+-- The scheduler asks, every tick and for each task on each online device,
+-- whether the task's previous run there is unfinished. Jobs are kept, so the
+-- index of a task's runs on a device (045) holds every run ever made; this one
+-- holds only the unfinished few.
+CREATE INDEX IF NOT EXISTS idx_jobs_task_unfinished ON jobs (task_id, agent_id)
+    WHERE status IN ('pending', 'sent', 'running');
+
+-- Migration 048: OS reboot observations separated from reboot requests.
+-- Legacy agents retain an unknown observation status.
+ALTER TABLE agents ADD COLUMN reboot_status TEXT NOT NULL DEFAULT 'unknown'
+ CHECK (reboot_status IN ('unknown','required','not_required'));
+ALTER TABLE agents ADD COLUMN reboot_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE agents ADD COLUMN reboot_checked_at TIMESTAMPTZ;
+ALTER TABLE agents ADD COLUMN reboot_boot_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE agents ADD COLUMN reboot_requested_at TIMESTAMPTZ;
+ALTER TABLE agents ADD COLUMN reboot_observed_at TIMESTAMPTZ;
+ALTER TABLE agents ADD COLUMN reboot_request_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE agents ADD COLUMN reboot_request_previous_at TIMESTAMPTZ;
+
+-- Before OS observations, pending flags came from patch installation results.
+ALTER TABLE agents ADD COLUMN reboot_patch_required BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE agents ADD COLUMN reboot_patch_required_at TIMESTAMPTZ;
+UPDATE agents SET reboot_patch_required=TRUE,
+ reboot_patch_required_at=COALESCE(reboot_pending_since, now()) WHERE reboot_pending;
+
+-- Track server-dispatched install request IDs and consumed reboot results:
+-- unsolicited agent IDs cannot grow the table or forge reboot generations, and
+-- delayed A-B-A replays cannot resurrect a cleared flag. Empty IDs share one
+-- conservative lifetime slot per agent.
+CREATE TABLE agent_reboot_patch_results (
+ agent_id UUID NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+ request_id TEXT NOT NULL CHECK (octet_length(request_id)<=128),
+ dispatched_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+ recorded_at TIMESTAMPTZ,
+ PRIMARY KEY (agent_id, request_id)
+);
+CREATE INDEX idx_agent_reboot_patch_results_retention
+ ON agent_reboot_patch_results (COALESCE(recorded_at, dispatched_at))
+ WHERE request_id <> '';
+INSERT INTO agent_reboot_patch_results (agent_id,request_id,recorded_at)
+ SELECT id,'',now() FROM agents WHERE reboot_pending;
+
+-- Migration 049: patch scan attempts and catalog freshness.
 -- Each attempt is reserved before delivery. Server timestamps only.
 CREATE TABLE agent_patch_scan_state (
  agent_id UUID PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,

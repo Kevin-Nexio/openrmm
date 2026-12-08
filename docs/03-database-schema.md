@@ -151,6 +151,7 @@ Units of work targeted at an agent.
 | description | text | human summary |
 | shell | text | `bash`/`sh`/`powershell`/`cmd`/`python` |
 | script | text | source to run |
+| timeout_sec | int | maximum execution time in seconds (5–86400, default 600; migration 047) |
 | status | text | `awaiting_approval`→`pending`→`sent`→`running`→`completed`/`failed`, or `rejected` |
 | requires_approval | bool | true for AI proposals |
 | created_by | text | actor (`admin`, `api`, `ai:<actor>`, `mcp:<actor>`) |
@@ -377,6 +378,7 @@ Scheduled automation. Like checks, it applies through its rows in
 | days_of_week | smallint | for `weekly`: bitmask, bit N = `time.Weekday` N (0 = Sunday), in `timezone` |
 | run_at_minutes | int[] | for `weekly`: times of day, minutes since midnight in `timezone` |
 | timezone | text | IANA zone the times of day are in, daylight saving included; default `UTC` (migration 025) |
+| timeout_sec | int | maximum execution time in seconds for each job this task creates (5–86400, default 600; migration 047) |
 | enabled | bool | default true |
 | proposed_by | text | AI actor that authored it (`''` = a person). **Permanent** provenance: it survives review |
 | approved_by | text | who released it (`''` = nobody yet) |

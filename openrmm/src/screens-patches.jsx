@@ -72,12 +72,6 @@ function patchScanVerified(state) {
   if (!Number.isFinite(age) || age < 0 || age > 24 * 3600000) return false;
   return state.scan_mode === 'native' || (state.scan_mode === 'refreshed' && state.last_metadata_refresh === state.last_success);
 }
-function patchComplianceStatus(row) {
-  if (row.missing_security > 0 || row.failed > 0 || row.status === 'critical') return 'critical';
-  if (row.missing_total > 0 || row.reboot_pending || row.status === 'at_risk') return 'at_risk';
-  if (row.status === 'unknown') return 'unknown';
-  return patchScanVerified(row.scan_state) ? 'compliant' : 'unknown';
-}
 function PatchScanSummary({ state, lastScan }) {
   const mode = ['cached', 'refreshed', 'native'].includes(state?.scan_mode) ? state.scan_mode : 'legacy';
   const pending = state?.status === 'pending' && (!state.deadline || Date.parse(state.deadline) > Date.now());
@@ -125,18 +119,26 @@ function PatchesScreen({ navigate }) {
 // Keep the API order for ties and missing values last in either direction.
 // Sort actual counts and timestamps, never their formatted display strings.
 function complianceRows(data, search, sort) {
-  const needle = search.toLowerCase();
+  const now = Date.now();
+  const needle = search.trim().toLowerCase();
   const values = {
     hostname: (r) => r.hostname, description: (r) => r.description, os: (r) => r.os,
-    status: (r) => r.status ? t('comp.' + patchComplianceStatus(r)) : null,
+    status: (r) => r.status ? t('comp.' + r.status) : null,
     missing_total: (r) => r.missing_total, missing_security: (r) => r.missing_security,
     approved: (r) => r.approved, failed: (r) => r.failed,
-    reboot_pending: (r) => r.reboot_pending == null ? null : Number(r.reboot_pending),
+    reboot_pending: (r) => {
+      if (r.reboot_pending == null && !r.reboot_status) return null;
+      if (r.reboot_status && typeof window !== 'undefined' && typeof window.rebootPresentation === 'function') {
+        const state = window.rebootPresentation(r, now).state;
+        return state === 'required' ? 2 : state === 'unknown' ? 1 : 0;
+      }
+      return r.reboot_pending ? 2 : 0;
+    },
     last_scan: (r) => r.last_scan ? Date.parse(r.last_scan) : null,
   };
   const value = values[sort.key] || values.hostname;
   const empty = (v) => v == null || (typeof v === 'string' && !v.trim()) || (typeof v === 'number' && !Number.isFinite(v));
-  return data.filter((r) => !needle || [r.hostname, r.description].some((v) => (v || '').toLowerCase().includes(needle)))
+  return data.filter((r) => !needle || [r.hostname, r.description, r.client, r.site, r.department].some((v) => (v || '').toLowerCase().includes(needle)))
     .sort((a, b) => {
       const x = value(a), y = value(b);
       if (empty(x) || empty(y)) return empty(x) === empty(y) ? 0 : empty(x) ? 1 : -1;
@@ -154,6 +156,8 @@ function ComplianceTab() {
   const [dispatching, setDispatching] = useState(false);
   const [sort, setSort] = useState({ key: 'hostname', dir: 'asc' });
   const rows = complianceRows(q.data?.rows || [], search, sort);
+  const tree = window.FleetTree.use('compliance', (q.data?.rows || []).some((r) => r.client_id || r.site_id || r.group_id), search);
+  const entries = tree.mode === 'tree' ? window.FleetTree.project(rows, (r) => r, (r) => r.agent_id, tree.closed) : rows.map((row) => ({ kind: 'agent', key: 'agent:' + row.agent_id, row }));
   const sortBy = (key) => setSort((s) => ({ key, dir: s.key === key && s.dir === 'asc' ? 'desc' : 'asc' }));
   const sortTh = (key, label) => (
     <th key={key} className="font-medium px-4 py-2.5 whitespace-nowrap border-b border-line" aria-sort={sort.key === key ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}>
@@ -187,6 +191,7 @@ function ComplianceTab() {
           <Input value={search} onChange={(e) => setSearch(e.target.value)} placeholder={t('patches.filterDevices')} className="pl-9 h-8" />
         </div>
         <div className="flex-1" />
+        <window.FleetTree.Choice tree={tree} />
         {can('patches.manage') && <label className="text-[12px] text-muted flex items-center gap-1.5"><input type="checkbox" checked={refreshMetadata} onChange={(e) => setRefreshMetadata(e.target.checked)} />{t('pscan.refresh')}</label>}
         {can('patches.manage') && <Button disabled={dispatching || !rows.length} size="sm" variant="secondary" icon="refresh" onClick={scanAll}>{t('patches.scanAll')}</Button>}
       </div>
@@ -211,17 +216,19 @@ function ComplianceTab() {
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.map((r) => (
-                    <tr key={r.agent_id} className="border-b border-line/60 hover:bg-white/[0.02]">
-                      <td className="px-4 py-2 text-ink font-medium">{r.hostname}</td>
+                  {entries.map((entry) => {
+                    if (entry.kind !== 'agent') return <window.FleetTree.GroupRow key={entry.key} node={entry} colSpan={11} onToggle={tree.toggle} />;
+                    const r = entry.row;
+                    return <tr key={entry.key} data-agent-id={r.agent_id} className="border-b border-line/60 hover:bg-white/[0.02]">
+                      <td className={cx('py-2 text-ink font-medium', tree.mode === 'tree' ? (entry.depth === 3 ? 'ps-16 pe-4' : 'ps-12 pe-4') : 'px-4')}>{r.hostname}</td>
                       <td className="px-4 py-2 truncate max-w-[220px]" title={r.description || undefined}>{r.description?.trim() ? <span className="text-ink">{r.description}</span> : <span className="text-faint">—</span>}</td>
                       <td className="px-4 py-2"><span className="inline-flex items-center gap-1.5"><OsIcon os={r.os} />{r.os}</span></td>
-                      <td className="px-4 py-2"><ComplianceBadge s={patchComplianceStatus(r)} /></td>
+                      <td className="px-4 py-2"><ComplianceBadge s={r.status} /></td>
                       <td className="px-4 py-2 tabular">{r.missing_total}</td>
                       <td className={cx('px-4 py-2 tabular', r.missing_security > 0 && 'text-bad font-semibold')}>{r.missing_security}</td>
                       <td className={cx('px-4 py-2 tabular', r.approved > 0 && 'text-ok font-semibold')}>{r.approved || '—'}</td>
                       <td className={cx('px-4 py-2 tabular', r.failed > 0 && 'text-bad')}>{r.failed}</td>
-                      <td className="px-4 py-2">{r.reboot_pending ? <span className="text-warn inline-flex items-center gap-1"><Icon name="refresh" size={12} />{t('patches.pending')}</span> : <span className="text-faint">—</span>}</td>
+                      <td className="px-4 py-2"><window.RebootStatusBadge device={r} /></td>
                       <td className="px-4 py-2 text-faint whitespace-nowrap"><PatchScanSummary state={r.scan_state} lastScan={r.last_scan} /></td>
                       <td className="px-4 py-2 text-right whitespace-nowrap">{can('patches.manage') && (
                         <span className="inline-flex gap-1.5 justify-end">
@@ -231,7 +238,7 @@ function ComplianceTab() {
                         </span>
                       )}</td>
                     </tr>
-                  ))}
+                  })}
                 </tbody>
               </table>
             </div>

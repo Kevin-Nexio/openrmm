@@ -22,6 +22,7 @@ import (
 	"github.com/p1ngu/rmm/internal/notify"
 	"github.com/p1ngu/rmm/internal/patches"
 	"github.com/p1ngu/rmm/internal/protocol"
+	"github.com/p1ngu/rmm/internal/remote"
 	"github.com/p1ngu/rmm/internal/store"
 )
 
@@ -61,6 +62,7 @@ type Scheduler struct {
 	hub                       *hub.Hub
 	jobs                      *jobs.Service
 	patches                   *patches.Service
+	presence                  *remote.Presence
 	notifier                  *notify.Service
 	consoleURL                string
 	lastPatchTick             time.Time
@@ -97,6 +99,21 @@ func New(s *store.Store, h *hub.Hub, j *jobs.Service, p *patches.Service) *Sched
 	return &Scheduler{store: s, hub: h, jobs: j, patches: p,
 		alertRetentionDays: 90, checkResultRetentionDays: 90, notificationRetentionDays: 90,
 		auditRetentionDays: 90}
+}
+
+// WithPresence attaches the live in-memory remote viewer registry so automatic
+// patch reboots never interrupt active desktop, terminal, or file sessions
+// whose short-lived pairing ticket has already expired.
+func (s *Scheduler) WithPresence(p *remote.Presence) *Scheduler {
+	s.presence = p
+	return s
+}
+
+func (s *Scheduler) hasLiveNativeRemoteSession(ctx context.Context, agentID string) (bool, error) {
+	if s.presence != nil && len(s.presence.ForAgent(agentID)) > 0 {
+		return true, nil
+	}
+	return s.store.HasLiveNativeRemoteSession(ctx, agentID)
 }
 
 // WithAuditRetention bounds the machine-written audit entries. Unlike the
@@ -208,9 +225,9 @@ func (s *Scheduler) tick(ctx context.Context) {
 		if purged, err := s.store.PurgeMonitoringData(ctx, now, s.alertRetentionDays,
 			s.checkResultRetentionDays, s.notificationRetentionDays); err != nil {
 			s.recordError("monitoring retention", err)
-		} else if purged.Alerts+purged.Results+purged.Executions+purged.Notifications+purged.Suppressions > 0 {
-			log.Printf("scheduler: retention purged alerts=%d results=%d executions=%d notifications=%d suppressions=%d",
-				purged.Alerts, purged.Results, purged.Executions, purged.Notifications, purged.Suppressions)
+		} else if purged.Alerts+purged.Results+purged.Executions+purged.Notifications+purged.Suppressions+purged.PatchResults > 0 {
+			log.Printf("scheduler: retention purged alerts=%d results=%d executions=%d notifications=%d suppressions=%d patch_results=%d",
+				purged.Alerts, purged.Results, purged.Executions, purged.Notifications, purged.Suppressions, purged.PatchResults)
 		}
 		// Only the machine-written entries. What a person did is kept whatever
 		// its age — that record is why the log exists, and it is small.
@@ -253,7 +270,7 @@ func (s *Scheduler) patchTick(ctx context.Context, agents []models.Agent, now ti
 		}
 	}
 	pendingReboot := map[string]bool{}
-	if ids, err := s.store.RebootPendingAgents(ctx); err == nil {
+	if ids, err := s.store.RebootEligibleAgents(ctx); err == nil {
 		for _, id := range ids {
 			pendingReboot[id] = true
 		}
@@ -279,17 +296,22 @@ func (s *Scheduler) patchTick(ctx context.Context, agents []models.Agent, now ti
 		if !open {
 			continue
 		}
-		if ids, _ := s.store.ApprovedIdentifiers(ctx, a.ID); len(ids) > 0 {
+		ids, err := s.store.ApprovedIdentifiers(ctx, a.ID)
+		if err != nil {
+			log.Printf("patch approved identifiers %s: %v", a.ID, err)
+			continue
+		}
+		if len(ids) > 0 {
 			if err := s.patches.DispatchInstall(ctx, a.ID, nil); err != nil {
 				log.Printf("patch install %s: %v", a.ID, err)
 			}
 		} else if rebootAllowed && pendingReboot[a.ID] {
-			// Nothing left to install; clear a pending reboot inside the window.
-			live, err := s.store.HasLiveNativeRemoteSession(ctx, a.ID)
+			// Nothing left to install; request a freshly observed pending reboot.
+			live, err := s.hasLiveNativeRemoteSession(ctx, a.ID)
 			if err != nil || live {
 				continue // never interrupt an operator's active remote session automatically
 			}
-			if err := s.patches.DispatchReboot(ctx, a.ID, 60); err != nil {
+			if err := s.patches.DispatchAutomaticReboot(ctx, a.ID, 60); err != nil {
 				log.Printf("patch reboot %s: %v", a.ID, err)
 			}
 		}
@@ -482,6 +504,14 @@ func (s *Scheduler) dispatchTasks(ctx context.Context, agentID string, siteID, c
 	}
 	for i := range tasks {
 		t := &tasks[i]
+		active, err := s.store.HasActiveTaskJob(ctx, t.ID, agentID)
+		if err != nil {
+			log.Printf("scheduler: check active task %s on %s: %v", t.ID, agentID, err)
+			continue
+		}
+		if active {
+			continue
+		}
 		last, _ := s.store.LastTaskRunTime(ctx, t.ID, agentID)
 		if !s.taskDue(t, last, now) {
 			continue
@@ -495,7 +525,7 @@ func (s *Scheduler) dispatchTasks(ctx context.Context, agentID string, siteID, c
 			}
 		}
 		tid := t.ID
-		if _, err := s.jobs.RunAutomated(ctx, agentID, shell, script, "task: "+t.Name, &tid, library); err != nil {
+		if _, err := s.jobs.RunAutomatedWithTimeout(ctx, agentID, shell, script, "task: "+t.Name, &tid, t.TimeoutSec, library); err != nil {
 			log.Printf("scheduler: run task %s: %v", t.ID, err)
 		}
 	}
@@ -837,14 +867,14 @@ func (s *Scheduler) reconcileCheckStates(ctx context.Context) {
 }
 
 // queueAlertNotification copies one durable transition into the per-recipient
-// outbox and only then clears the alert's pending marker. Its sequence makes a
-// retry idempotent even if the first attempt queued only some recipients.
+// outbox and consumes the pending marker in one transaction. Its captured model
+// rejects stale content and its sequence makes concurrent retries idempotent.
 func (s *Scheduler) queueAlertNotification(ctx context.Context, alert *models.Alert, detail string) error {
 	if alert == nil || !alert.NotificationPending {
 		return nil
 	}
 	if alert.AgentSnapshotID == nil {
-		return s.store.MarkAlertNotificationQueued(ctx, alert.ID, alert.NotificationSeq, time.Now())
+		return s.store.QueueAlertNotifications(ctx, alert, "", "", "", false, true)
 	}
 	agentID := *alert.AgentSnapshotID
 	hostname := alert.AgentHostname
@@ -879,11 +909,10 @@ func (s *Scheduler) queueAlertNotification(ctx context.Context, alert *models.Al
 			event = notify.AlertOpenedEvent(eventType, agentID, hostname, description, alert.ID, detail, s.consoleURL)
 		}
 		event.DedupeKey = fmt.Sprintf("alert:%s:%d", alert.ID, alert.NotificationSeq)
-		if err := s.notifier.Queue(ctx, event); err != nil {
-			return err
-		}
+		event.AlertSnapshot = alert
+		return s.notifier.Queue(ctx, event)
 	}
-	return s.store.MarkAlertNotificationQueued(ctx, alert.ID, alert.NotificationSeq, time.Now())
+	return s.store.QueueAlertNotifications(ctx, alert, "", "", "", false, true)
 }
 
 func alertDeviceDescription(alert *models.Alert, agent *models.Agent) string {

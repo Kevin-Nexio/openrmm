@@ -5,13 +5,14 @@ import vm from 'node:vm';
 import { transformSync } from 'esbuild';
 
 const source = await readFile(new URL('../src/screens-patches.jsx', import.meta.url), 'utf8');
+const treeSource = await readFile(new URL('../src/fleet-tree.jsx', import.meta.url), 'utf8');
 const code = source.slice(source.indexOf('function patchScanVerified('), source.indexOf('const PATCH_CLASSES')) +
   source.slice(source.indexOf('function complianceRows('), source.indexOf('function CatalogTab('));
 function harness(rows) {
   const states = [], calls = []; let cursor = 0, tree;
   const sandbox = {
     React: { createElement(type, props, ...children) { return { type, props: props || {}, children }; } },
-    useState(initial) { const i = cursor++; if (!(i in states)) states[i] = initial; return [states[i], (v) => { states[i] = typeof v === 'function' ? v(states[i]) : v; }]; },
+    useState(initial) { const i = cursor++; if (!(i in states)) states[i] = typeof initial === 'function' ? initial() : initial; return [states[i], (v) => { states[i] = typeof v === 'function' ? v(states[i]) : v; }]; },
     useAuth: () => ({ can: () => true }), useQuery: () => ({ data: { rows } }),
     useToast: () => ({ info() {}, error() {} }),
     t: (key) => key, timeAgo: (v) => v, cx: (...values) => values.filter(Boolean).join(' '),
@@ -23,6 +24,7 @@ function harness(rows) {
     ...Object.fromEntries(['Card', 'Icon', 'Input', 'Button', 'Skeleton', 'EmptyState', 'OsIcon', 'ComplianceBadge', 'ConfirmDialog'].map((v) => [v, v])),
   };
   vm.createContext(sandbox);
+  vm.runInContext(transformSync(treeSource, { loader: 'jsx' }).code, sandbox);
   vm.runInContext(transformSync(code, { loader: 'jsx' }).code, sandbox);
   const walk = (node, predicate) => !node || typeof node !== 'object' ? [] : [...(predicate(node) ? [node] : []), ...(node.children || []).flat(Infinity).flatMap((n) => walk(n, predicate))];
   const render = () => { cursor = 0; tree = sandbox.ComplianceTab(); };
@@ -32,7 +34,7 @@ function harness(rows) {
   return { calls, render, find, header,
     sort: (label) => { header(label).children.flat(Infinity)[0].props.onClick(); render(); },
     search: (value) => { find((n) => n.type === 'Input')[0].props.onChange({ target: { value } }); render(); },
-    rows: () => find((n) => n.type === 'tr' && n.props.key != null),
+    rows: () => find((n) => n.type === 'tr' && n.props['data-agent-id'] != null),
     sorted: (key, dir) => [...sandbox.complianceRows(rows, '', { key, dir })].map((r) => r.agent_id),
   };
 }
@@ -46,12 +48,11 @@ const rows = [
 test('all data headers sort with natural text, numeric counts, actual time and stable ties; missing values stay last', () => {
   const before = JSON.stringify(rows), ui = harness(rows);
   assert.equal(ui.find((n) => n.type === 'th' && n.props['aria-sort']).length, 10);
-  for (const key of ['description', 'os', 'missing_total', 'missing_security', 'approved', 'failed', 'reboot_pending', 'last_scan']) {
+  for (const key of ['description', 'os', 'status', 'missing_total', 'missing_security', 'approved', 'failed', 'reboot_pending', 'last_scan']) {
     assert.deepEqual(ui.sorted(key, 'asc'), ['two', 'tie', 'ten', 'empty'], key);
     assert.deepEqual(ui.sorted(key, 'desc'), ['ten', 'two', 'tie', 'empty'], key);
   }
   assert.deepEqual(ui.sorted('hostname', 'asc'), ['two', 'tie', 'ten', 'empty']);
-  assert.deepEqual(ui.sorted('status', 'asc'), ['ten', 'two', 'tie', 'empty'], 'matching displayed statuses keep their original order');
   assert.equal(JSON.stringify(rows), before, 'query cache is not mutated');
   ui.sort('patches.col.missing');
   assert.equal(ui.header('patches.col.missing').props['aria-sort'], 'ascending');
@@ -63,17 +64,17 @@ test('all data headers sort with natural text, numeric counts, actual time and s
 test('descriptions render with tooltip and fallback; search matches hostname or description', () => {
   const ui = harness(rows);
   assert.ok(ui.find((n) => n.type === 'td' && n.props.title === 'Room 10' && n.props.className.includes('truncate')).length);
-  const emptyRow = ui.rows().find((r) => r.props.key === 'empty');
+  const emptyRow = ui.rows().find((r) => r.props['data-agent-id'] === 'empty');
   assert.equal(emptyRow.children.flat(Infinity)[1].children[0].children[0], '—');
-  ui.search('ROOM 10'); assert.deepEqual(ui.rows().map((r) => r.props.key), ['ten']);
-  ui.search('SERVER 2'); assert.deepEqual(ui.rows().map((r) => r.props.key), ['two', 'tie']);
+  ui.search('ROOM 10'); assert.deepEqual(ui.rows().map((r) => r.props['data-agent-id']), ['ten']);
+  ui.search('SERVER 2'); assert.deepEqual(ui.rows().map((r) => r.props['data-agent-id']), ['two', 'tie']);
   ui.search('not present'); assert.equal(ui.find((n) => n.type === 'EmptyState').length, 1);
 });
 
 test('sorted and filtered rows keep scan/install/reboot and bulk scan targets attached', async () => {
   const ui = harness(rows);
   ui.sort('patches.col.missing'); ui.sort('patches.col.missing');
-  assert.equal(ui.rows()[0].props.key, 'ten');
+  assert.equal(ui.rows()[0].props['data-agent-id'], 'ten');
   ui.search('ROOM 10');
   await ui.find((n) => n.type === 'Button' && n.children.includes('dpatch.scan'))[0].props.onClick();
   await ui.find((n) => n.type === 'Button' && n.children.includes('patches.installN'))[0].props.onClick();
@@ -89,4 +90,22 @@ test('sorted and filtered rows keep scan/install/reboot and bulk scan targets at
 test('zero is a value while whitespace, invalid dates, null and undefined are missing', () => {
   const ui = harness([{ agent_id: 'a', description: ' ', last_scan: 'invalid' }, { agent_id: 'b', description: null }, { agent_id: 'c', description: 'Actual', missing_total: 0, last_scan: '2020-01-01' }]);
   for (const dir of ['asc', 'desc']) for (const key of ['description', 'missing_total', 'last_scan']) assert.deepEqual(ui.sorted(key, dir), ['c', 'a', 'b']);
+});
+
+test('reboot column sorts three-state observations consistently when rebootPresentation is present', () => {
+  const sandbox = {
+    window: {
+      rebootPresentation: (r) => ({ state: r.reboot_pending ? 'required' : (r.reboot_observation_fresh && r.reboot_status === 'not_required' ? 'not_required' : 'unknown') }),
+    },
+    t: (k) => k,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(transformSync(code.slice(0, code.indexOf('function ComplianceTab(')), { loader: 'jsx' }).code, sandbox);
+  const sample = [
+    { agent_id: 'req', hostname: 'a', reboot_pending: true, reboot_status: 'required', reboot_observation_fresh: true },
+    { agent_id: 'unk', hostname: 'b', reboot_pending: false, reboot_status: 'unknown', reboot_observation_fresh: true },
+    { agent_id: 'ok', hostname: 'c', reboot_pending: false, reboot_status: 'not_required', reboot_observation_fresh: true },
+  ];
+  assert.deepEqual(sandbox.complianceRows(sample, '', { key: 'reboot_pending', dir: 'asc' }).map((r) => r.agent_id), ['ok', 'unk', 'req']);
+  assert.deepEqual(sandbox.complianceRows(sample, '', { key: 'reboot_pending', dir: 'desc' }).map((r) => r.agent_id), ['req', 'unk', 'ok']);
 });

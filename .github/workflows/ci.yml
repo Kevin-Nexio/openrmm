@@ -35,7 +35,9 @@ jobs:
       # Here rather than in a job of its own: every run passes through this job,
       # and a workflow that breaks one of these rules should not run the rest.
       - name: Workflow policy (release isolation, pinned actions)
-        run: python3 .github/scripts/check-workflow-policy.py
+        run: |
+          python3 .github/scripts/check-workflow-policy.py
+          python3 -m unittest discover -s .github/scripts -p 'test_*.py'
       - id: filter
         name: Work out which areas the change touches
         env:
@@ -113,7 +115,7 @@ jobs:
         # so a 14-second run costs ten. It runs on main, and on a pull request
         # only when the change can actually affect it — which is what makes a
         # macOS defect visible before the merge rather than after.
-        os: ${{ (github.event_name != 'pull_request' || needs.changes.outputs.macos == 'true') && fromJSON('["ubuntu-latest", "windows-latest", "macos-latest"]') || fromJSON('["ubuntu-latest", "windows-latest"]') }}
+        os: ${{ (github.event_name != 'pull_request' || needs.changes.outputs.macos == 'true') && fromJSON('["ubuntu-latest", "windows-latest", "macos-15"]') || fromJSON('["ubuntu-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

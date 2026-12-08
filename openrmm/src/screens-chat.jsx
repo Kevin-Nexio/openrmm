@@ -353,6 +353,7 @@ function ProposedJob({ jobId, navigate }) {
       </div>
       <div className="p-3.5 space-y-3">
         <div className="text-[12.5px] text-ink font-medium">{j.description}</div>
+        {j.timeout_sec && (isAwaiting || j.timeout_sec !== 600) && <div className="text-[11.5px] text-faint">{t('jobs.timeoutValue', { duration: fmtDuration(j.timeout_sec) })}</div>}
         {auto && j.approved_by && <div className="text-[11.5px] text-brandhi" title={j.approved_by}>{t('chat.autonomyBasis', { basis: window.jobApprover ? window.jobApprover(j) : j.approved_by })}</div>}
         <CodeBlock code={j.script} shell={j.shell} dryRun={isAwaiting} maxHeight={200} />
         {j.params && Object.keys(j.params).length > 0 && window.JobParams && <window.JobParams params={j.params} />}

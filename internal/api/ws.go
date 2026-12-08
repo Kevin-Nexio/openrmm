@@ -19,6 +19,7 @@ import (
 	"github.com/p1ngu/rmm/internal/models"
 	"github.com/p1ngu/rmm/internal/protocol"
 	"github.com/p1ngu/rmm/internal/remote"
+	"github.com/p1ngu/rmm/internal/settings"
 	"github.com/p1ngu/rmm/internal/store"
 )
 
@@ -148,6 +149,29 @@ func (s *Server) attachAgentConnection(ctx context.Context, agentID, ip, version
 	return ch, nil
 }
 
+// agentNames are the names a registering device reports, and the one the
+// console shows for it as devices.macos_name asks. A Computer Name is kept only
+// from a Mac, cleaned of control characters; other OSes send none.
+func (s *Server) agentNames(ctx context.Context, reg *protocol.RegisterReq) store.AgentNames {
+	computerName := ""
+	if models.IsMacOS(reg.OS) {
+		computerName = models.CleanComputerName(reg.ComputerName)
+	}
+	source := models.MacOSNameHostname
+	if computerName != "" {
+		// Read only when there is a choice to make; a settings error keeps the
+		// default, the hostname every agent reported before the option.
+		if eff, err := settings.Effective(ctx, s.store, s.cfg); err == nil {
+			source = eff.MacOSNameSource
+		}
+	}
+	return store.AgentNames{
+		Shown:        models.ShownHostname(source, reg.OS, reg.Hostname, computerName),
+		Reported:     reg.Hostname,
+		ComputerName: computerName,
+	}
+}
+
 // registerAgent validates the handshake. On enrollment it returns a freshly
 // minted agent token; on re-auth the returned token is empty (the agent keeps
 // the one it already stored).
@@ -162,7 +186,7 @@ func (s *Server) registerAgent(ctx context.Context, reg *protocol.RegisterReq, i
 		// transaction that consumes the token and creates the agent.
 		limit := s.enforcedDeviceLimit(time.Now())
 		token = auth.NewToken()
-		a, err := s.store.EnrollAgent(ctx, reg.EnrollToken, limit, reg.Hostname, reg.OS, reg.Arch, reg.Version, auth.Hash(token), reg.DevicePublicKey)
+		a, err := s.store.EnrollAgent(ctx, reg.EnrollToken, limit, s.agentNames(ctx, reg), reg.OS, reg.Arch, reg.Version, auth.Hash(token), reg.DevicePublicKey)
 		if errors.Is(err, devicelimit.ErrLimitReached) {
 			go s.observeDeviceLimitNow()
 			return "", "", "", errors.New(devicelimit.RefusalMessage(limit))
@@ -207,7 +231,7 @@ func (s *Server) registerAgent(ctx context.Context, reg *protocol.RegisterReq, i
 	s.reportDeviceKeyOutcome(ctx, reg.AgentID, reg.Hostname, ip, reg.Version, outcome)
 	// The OS on record is the enrolled one; a device naming another is not
 	// believed (policies filter on the OS) and is worth an operator's look.
-	if err := s.store.RefreshAgentInfo(ctx, reg.AgentID, reg.Hostname, reg.OS, reg.Arch, reg.Version); errors.Is(err, store.ErrAgentOSChanged) {
+	if err := s.store.RefreshAgentInfo(ctx, reg.AgentID, s.agentNames(ctx, reg), reg.OS, reg.Arch, reg.Version); errors.Is(err, store.ErrAgentOSChanged) {
 		log.Printf("agent: kept the enrolled OS agent=%s reported=%.32q", reg.AgentID, reg.OS)
 	}
 	cancelCredentialRotationID, err = s.store.PendingAgentCredentialRotationCancellation(ctx, reg.AgentID)
@@ -249,12 +273,18 @@ func (s *Server) handleAgentFrame(ctx context.Context, agentID string, ch chan [
 	case protocol.MsgHeartbeat:
 		// The logged-in user is device data: cleaned before it is stored.
 		var hb protocol.HeartbeatMsg
-		_ = json.Unmarshal(env.Data, &hb)
+		if len(env.Data) > 0 && json.Unmarshal(env.Data, &hb) != nil {
+			_ = s.store.TouchAgent(ctx, agentID)
+			return
+		}
 		if hb.LoggedInUser != nil {
 			clean := models.CleanLoggedInUser(*hb.LoggedInUser)
 			hb.LoggedInUser = &clean
 		}
 		_ = s.store.TouchAgentSession(ctx, agentID, hb.LoggedInUser)
+		if err := s.store.ObserveReboot(ctx, agentID, hb.Reboot); err != nil {
+			logAgentStoreError("reboot", agentID, err)
+		}
 	case protocol.MsgInventory:
 		var inv protocol.InventoryMsg
 		if json.Unmarshal(env.Data, &inv) != nil || len(inv.Data) == 0 || string(inv.Data) == "null" {
@@ -311,7 +341,7 @@ func (s *Server) handleAgentFrame(ctx context.Context, agentID string, ch chan [
 		var res protocol.PatchResultMsg
 		if json.Unmarshal(env.Data, &res) == nil {
 			if err := s.patches.OnResult(ctx, agentID, &res); err != nil {
-				log.Printf("patch result error: %v", err)
+				logAgentStoreError("patch result", agentID, err)
 			}
 		}
 	case protocol.MsgRemoteQueryResult:
@@ -340,6 +370,17 @@ func (s *Server) handleAgentFrame(ctx context.Context, agentID string, ch chan [
 			s.hub.Send(agentID, frame)
 		}
 	}
+}
+
+// logAgentStoreError records database failures from untrusted endpoint frames
+// without echoing raw endpoint text that PostgreSQL error details may contain.
+func logAgentStoreError(op, agentID string, err error) {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		log.Printf("%s: persistence failed agent=%s sqlstate=%s", op, agentID, pgErr.Code)
+		return
+	}
+	log.Printf("%s: failed agent=%s error_type=%T", op, agentID, err)
 }
 
 // writePump drains the hub channel to the socket and keeps the link alive.

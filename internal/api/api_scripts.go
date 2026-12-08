@@ -378,14 +378,24 @@ func (s *Server) runLibraryScript(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		ScriptID        string         `json:"script_id"`
-		RequireApproval *bool          `json:"require_approval"`
-		Params          map[string]any `json:"params"`
+		ScriptID        string                    `json:"script_id"`
+		RequireApproval *bool                     `json:"require_approval"`
+		Params          map[string]any            `json:"params"`
+		TimeoutSec      models.OptionalTimeoutSec `json:"timeout_sec"`
 	}
-	if err := decode(r, &in); err != nil || in.ScriptID == "" {
+	if err := decode(r, &in); err != nil {
+		if timeoutErr := (*models.TimeoutSecError)(nil); errors.As(err, &timeoutErr) {
+			writeErr(w, http.StatusBadRequest, timeoutErr.Error())
+			return
+		}
 		writeErr(w, http.StatusBadRequest, "script_id required")
 		return
 	}
+	if in.ScriptID == "" {
+		writeErr(w, http.StatusBadRequest, "script_id required")
+		return
+	}
+	timeoutSec := in.TimeoutSec.Resolve(models.DefaultJobTimeoutSec)
 	sc, err := s.store.GetScript(r.Context(), in.ScriptID)
 	if err != nil {
 		writeErr(w, httpStatusFor(err), err.Error())
@@ -412,7 +422,7 @@ func (s *Server) runLibraryScript(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		job, err := s.jobs.RunScriptWithParams(r.Context(), chi.URLParam(r, "id"), sc, params, "library: "+sc.Name, actorOf(r), require)
+		job, err := s.jobs.RunScriptWithParams(r.Context(), chi.URLParam(r, "id"), sc, params, "library: "+sc.Name, actorOf(r), require, timeoutSec)
 		if err != nil {
 			writeErr(w, httpStatusFor(err), err.Error())
 			return
@@ -420,7 +430,7 @@ func (s *Server) runLibraryScript(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusCreated, job)
 		return
 	}
-	job, err := s.jobs.Propose(r.Context(), chi.URLParam(r, "id"), sc.Shell, sc.Body, "library: "+sc.Name, actorOf(r), require)
+	job, err := s.jobs.Propose(r.Context(), chi.URLParam(r, "id"), sc.Shell, sc.Body, "library: "+sc.Name, actorOf(r), require, timeoutSec)
 	if err != nil {
 		writeErr(w, httpStatusFor(err), err.Error())
 		return

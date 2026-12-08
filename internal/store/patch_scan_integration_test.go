@@ -220,8 +220,8 @@ func TestCachedAfterFreshCannotInheritFreshnessOrEraseSecurity(t *testing.T) {
 		t.Fatal("fresh scan did not reconcile")
 	}
 	f.report(t, f.reserve(t, false), protocol.PatchScanCached, "")
-	if f.compliance(t).Status != "unknown" {
-		t.Fatal("cached clean inventory reused old compliance")
+	if row := f.compliance(t); row.Status != "compliant" || row.ScanState == nil || row.ScanState.Freshness != "unverified" {
+		t.Fatalf("cached clean scan must stay compliant and be shown unverified: %+v", row)
 	}
 }
 
@@ -285,8 +285,8 @@ func TestPatchScanStaleAndNativeCompliance(t *testing.T) {
 		t.Fatal("native scan misrepresented catalog refresh")
 	}
 	f.sql(t, `UPDATE agent_patch_scan_state SET last_success=now()-interval '25 hours' WHERE agent_id=$1`, f.agent)
-	if f.compliance(t).Status != "unknown" || f.state(t).Freshness != "stale" {
-		t.Fatal("stale compliance")
+	if row := f.compliance(t); row.Status != "compliant" || row.ScanState == nil || row.ScanState.Freshness != "stale" || f.state(t).Freshness != "stale" {
+		t.Fatalf("a stale clean scan stays compliant and is shown stale: %+v", row)
 	}
 }
 

@@ -55,10 +55,11 @@ const aiTask = { id: 'task-ai', agent_id: 'dev-1', name: 'AI cleanup task', shel
 
 // The fleet: who is logged in where (Devices ▸ Logged-in user), with a device
 // no one is logged in to and one offline with its last report.
+const rebootTime = new Date().toISOString();
 const fleet = [
-  { id: 'dev-1', hostname: 'SMOKE-PC', description: 'Smoke device', os: 'Linux', arch: 'amd64', version: '1.0.0', status: 'online', tags: [], last_seen: '2026-01-01T00:00:00Z', logged_in_user: 'ACME\\zoe', logged_in_user_since: '2026-01-01T00:00:00Z', last_boot_at: '2026-01-01T00:00:00Z' },
-  { id: 'dev-2', hostname: 'ALPHA-WS', description: '', os: 'windows', arch: 'amd64', version: '0.11.0', status: 'online', tags: [], last_seen: '2026-01-01T00:00:00Z', logged_in_user: 'AzureAD\\Ana', last_boot_at: '2025-12-01T00:00:00Z' },
-  { id: 'dev-3', hostname: 'BETA-SRV', description: '', os: 'windows', arch: 'amd64', version: '0.11.0', status: 'offline', tags: [], last_seen: '2025-12-31T00:00:00Z', logged_in_user: '' },
+  { reboot_pending: true, reboot_status: 'required', reboot_reason: 'Kernel update requires restart', reboot_checked_at: rebootTime, reboot_pending_since: rebootTime, reboot_requested_at: rebootTime, reboot_observed_at: rebootTime, id: 'dev-1', site_id: 'site-main', group_id: 'dept-ops', hostname: 'SMOKE-PC', description: 'Smoke device', os: 'Linux', arch: 'amd64', version: '1.0.0', status: 'online', tags: [], last_seen: '2026-01-01T00:00:00Z', logged_in_user: 'ACME\\zoe', logged_in_user_since: '2026-01-01T00:00:00Z', last_boot_at: '2026-01-01T00:00:00Z' },
+  { reboot_status: 'not_required', reboot_checked_at: rebootTime, id: 'dev-2', site_id: 'site-main', group_id: 'dept-ops', hostname: 'ALPHA-WS', description: '', os: 'windows', arch: 'amd64', version: '0.11.0', status: 'online', tags: [], last_seen: '2026-01-01T00:00:00Z', logged_in_user: 'AzureAD\\Ana', last_boot_at: '2025-12-01T00:00:00Z' },
+  { id: 'dev-3', site_id: 'site-remote', hostname: 'BETA-SRV', description: '', os: 'windows', arch: 'amd64', version: '0.11.0', status: 'offline', tags: [], last_seen: '2025-12-31T00:00:00Z', logged_in_user: '' },
 ];
 
 // Devices ▸ a device ▸ Jobs: one finished with output, one waiting for approval.
@@ -70,9 +71,9 @@ const deviceJobs = [
 // Patches > Compliance: descriptions belong to devices, counts sort as
 // numbers, and dates with offsets must be compared by their actual instant.
 const complianceRows = [
-  { agent_id: 'dev-1', hostname: 'SMOKE-PC', description: 'Room 10', os: 'linux', status: 'critical', missing_total: 10, missing_security: 10, approved: 2, failed: 0, reboot_pending: false, last_scan: '2026-01-01T00:00:00Z' },
-  { agent_id: 'dev-2', hostname: 'ALPHA-WS', description: 'Room 2', os: 'windows', status: 'at_risk', missing_total: 2, missing_security: 0, approved: 1, failed: 0, reboot_pending: false, last_scan: '2026-01-01T01:00:00+02:00' },
-  { agent_id: 'dev-3', hostname: 'BETA-SRV', description: '', os: 'windows', status: 'unknown', missing_total: 0, missing_security: 0, approved: 0, failed: 0, reboot_pending: false },
+  { agent_id: 'dev-1', client_id: 'client-north', client: 'Acme North', site_id: 'site-main', site: 'Primary', group_id: 'dept-ops', department: 'Operations', hostname: 'SMOKE-PC', description: 'Room 10', os: 'linux', status: 'critical', missing_total: 10, missing_security: 10, approved: 2, failed: 0, reboot_pending: false, last_scan: '2026-01-01T00:00:00Z' },
+  { agent_id: 'dev-2', client_id: 'client-north', client: 'Acme North', site_id: 'site-main', site: 'Primary', group_id: 'dept-ops', department: 'Operations', hostname: 'ALPHA-WS', description: 'Room 2', os: 'windows', status: 'at_risk', missing_total: 2, missing_security: 0, approved: 1, failed: 0, reboot_pending: false, last_scan: '2026-01-01T01:00:00+02:00' },
+  { agent_id: 'dev-3', client_id: 'client-south', client: 'Acme South', site_id: 'site-remote', site: 'Remote site', hostname: 'BETA-SRV', description: '', os: 'windows', status: 'unknown', missing_total: 0, missing_security: 0, approved: 0, failed: 0, reboot_pending: false },
 ];
 
 // Reports ▸ Hardware & System: the last logged-in user, kept after logoff; one
@@ -86,7 +87,8 @@ const hardwareRows = [
 // Policy targeting (RFC #258): the device's role, and the assistant policy's
 // assignments and exceptions as the console changes them.
 const smokeRole = { os_role: '', role_override: '' };
-const smokeDevice = () => ({ ...fleet[0], os: 'linux', ...smokeRole, role: smokeRole.role_override || smokeRole.os_role });
+const freshReboot = (d) => d.reboot_checked_at ? { ...d, reboot_checked_at: new Date().toISOString() } : d;
+const smokeDevice = () => ({ ...freshReboot(fleet[0]), os: 'linux', ...smokeRole, role: smokeRole.role_override || smokeRole.os_role });
 const policyAssignments = [{ id: 'asg-1', policy_id: 'pol-ai', scope_type: 'agent', scope_id: 'dev-1', os: '', role: '' }];
 const policyExclusions = [];
 // The assistant's patch policy, as its searchable pickers change it.
@@ -293,12 +295,13 @@ const server = createServer(async (req, res) => {
         }
         return json(res, 200, remoteConfig);
       }
-      if (pathname === '/api/devices') return json(res, 200, { devices: fleet });
+      if (pathname === '/api/devices') return json(res, 200, { devices: fleet.map(freshReboot) });
       if (pathname === '/api/reports/compliance') return json(res, 200, { rows: complianceRows });
       if (pathname === '/api/devices/dev-3/patches/scan' && req.method === 'POST') {
         return json(res, 503, { error: 'device is offline', code: 'device_offline' });
       }
       if (/^\/api\/devices\/dev-[123]\/patches\/scan$/.test(pathname) && req.method === 'POST') return json(res, 200, { ok: true });
+      if (pathname === '/api/patches/scan' && req.method === 'POST') return json(res, 202, { dispatched: (payload?.agent_ids || []).length, busy: 0, offline: 0, failed: 0 });
       if (pathname === '/api/reports/hardware') return json(res, 200, { rows: hardwareRows });
       if (pathname === '/api/jobs/bulk' && req.method === 'POST') {
         return json(res, 201, { batches: [{ client_id: 'client-a', batch_id: 'batch-a', count: 1 }, { client_id: 'client-b', batch_id: 'batch-b', count: 1 }], companies: 2, count: 2 });
@@ -323,8 +326,9 @@ const server = createServer(async (req, res) => {
         return json(res, 200, { status: 'canceled' });
       }
       if (pathname === '/api/alerts') return json(res, 200, { alerts: [] });
-      if (pathname === '/api/sites') return json(res, 200, { sites: [] });
-      if (pathname === '/api/clients') return json(res, 200, { clients: [] });
+      if (pathname === '/api/sites') return json(res, 200, { sites: [{ id: 'site-main', client_id: 'client-north', name: 'Primary' }, { id: 'site-remote', client_id: 'client-south', name: 'Remote site' }] });
+      if (pathname === '/api/clients') return json(res, 200, { clients: [{ id: 'client-north', name: 'Acme North' }, { id: 'client-south', name: 'Acme South' }] });
+      if (pathname === '/api/groups') return json(res, 200, { groups: [{ id: 'dept-ops', site_id: 'site-main', name: 'Operations' }] });
       if (pathname === '/api/chat/sessions') return json(res, 200, { sessions: [] });
       return json(res, 200, {});
     }
@@ -822,11 +826,13 @@ async function patchComplianceBrowserFlow() {
     throw new Error('Patch compliance E2E timed out: ' + fn.toString());
   };
   const button = (label, root = document) => [...root.querySelectorAll('button')].find((el) => el.textContent.trim() === label);
-  const rows = () => [...document.querySelectorAll('tbody tr')];
+  const rows = () => [...document.querySelectorAll('tbody tr[data-agent-id]')];
   const order = () => rows().map((r) => r.cells[0].textContent).join(',');
   const assert = (condition, message) => { if (!condition) throw new Error(message); };
   (await wait(() => button('Patches'))).click();
   await wait(() => rows().length === 3 && button('Description', document.querySelector('thead')));
+  button('List').click();
+  await wait(() => order() === 'ALPHA-WS,BETA-SRV,SMOKE-PC');
   assert(rows()[2].cells[1].title === 'Room 10', 'Description tooltip uses the device description');
   const sort = async (label, expected, direction) => {
     const header = button(label, document.querySelector('thead'));
@@ -864,7 +870,7 @@ async function patchScanFreshnessBrowserFlow() {
   (await wait(() => button('Patches'))).click();
   await wait(() => row('SMOKE-PC') && row('LEGACY-CLEAN'));
   if (!row('SMOKE-PC').textContent.includes('Critical')) throw new Error('Known security finding hidden');
-  if (row('LEGACY-CLEAN').textContent.includes('Compliant')) throw new Error('Legacy clean report claimed compliance');
+  if (!row('LEGACY-CLEAN').textContent.includes('Compliant')) throw new Error('Freshness replaced the server compliance status');
   if (!row('LEGACY-CLEAN').querySelector('[data-patch-freshness="unverified"]')) throw new Error('Legacy freshness missing');
   const refresh = [...document.querySelectorAll('label')].find((el) => el.textContent.includes('Refresh package metadata'))?.querySelector('input');
   if (!refresh) throw new Error('Fresh scan option missing'); refresh.click();
@@ -889,6 +895,63 @@ async function patchScanFreshnessBrowserFlow() {
   await wait(() => document.body.textContent.includes('Dispatched: 0. Busy: 1. Offline: 1. Failed: 0.'));
   if (document.body.textContent.includes('Scan requested for online devices')) throw new Error('Fleet announced unconditional success');
   document.documentElement.dataset.patchScanE2e = 'passed'; return true;
+}
+
+// Same inline tree in Devices and Compliance, with real clicks and a filtered
+// scan-all request that still includes devices hidden by a collapsed client.
+async function fleetTreeBrowserFlow() {
+  const wait = async (fn) => {
+    for (let i = 0; i < 150; i++) { const value = fn(); if (value) return value; await new Promise((r) => setTimeout(r, 50)); }
+    throw new Error('Fleet tree E2E timed out: ' + fn.toString());
+  };
+  const button = (text, root = document) => [...(root?.querySelectorAll('button') || [])].find((el) => el.textContent.trim() === text);
+  const group = (key) => document.querySelector('[data-fleet-group="' + key + '"] button');
+  const ids = () => [...document.querySelectorAll('tbody tr[data-agent-id]')].map((r) => r.dataset.agentId).join(',');
+  const type = (input, text) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, text); input.dispatchEvent(new Event('input', { bubbles: true })); };
+  const assert = (condition, message) => { if (!condition) throw new Error(message); };
+  (await wait(() => button('Devices'))).click();
+  await wait(() => group('client:client-north') && group('dept:dept-ops'));
+  assert(!group('dept:unassigned:site:site-remote'), 'Sites without departments do not emit an empty department row');
+  assert(ids() === 'dev-2,dev-1,dev-3', 'Initially expanded devices, sorted within their departments');
+  group('dept:dept-ops').click();
+  await wait(() => ids() === 'dev-3');
+  const input = [...document.querySelectorAll('input')].find((el) => /search/i.test(el.placeholder || ''));
+  type(input, 'Operations'); await wait(() => ids() === 'dev-2,dev-1');
+  type(input, ''); await wait(() => ids() === 'dev-3');
+  group('dept:dept-ops').click(); await wait(() => ids() === 'dev-2,dev-1,dev-3');
+  const site = group('site:site-main'); site.focus(); site.click();
+  await wait(() => ids() === 'dev-3');
+  assert(document.activeElement === site, 'Chevron retains focus');
+  assert(!button('Inventory'), 'A group toggle does not open device details');
+  type(input, 'Smoke device'); await wait(() => ids() === 'dev-1');
+  type(input, ''); await wait(() => ids() === 'dev-3');
+  group('site:site-main').click(); await wait(() => ids() === 'dev-2,dev-1,dev-3');
+  button('Hostname', document.querySelector('thead')).click();
+  await wait(() => ids() === 'dev-1,dev-2,dev-3');
+  document.querySelector('[data-agent-id="dev-1"]').click();
+  await wait(() => button('Inventory'));
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  await wait(() => !button('Inventory'));
+  type(input, 'Primary'); await wait(() => ids() === 'dev-1,dev-2');
+  type(input, ''); await wait(() => ids() === 'dev-1,dev-2,dev-3');
+  button('List').click(); await wait(() => !group('client:client-north'));
+  assert(localStorage.getItem('rmm-fleet-view:user-1:devices') === 'flat', 'List choice is saved for this viewer');
+  button('Organization').click(); await wait(() => group('client:client-north') && group('dept:dept-ops'));
+  (await wait(() => button('Patches'))).click();
+  await wait(() => document.querySelector('input[placeholder="Filter devices…"]') && group('dept:dept-ops') && button('Missing', document.querySelector('thead')));
+  button('Missing', document.querySelector('thead')).click(); await wait(() => ids() === 'dev-2,dev-1,dev-3');
+  button('Missing', document.querySelector('thead')).click(); await wait(() => ids() === 'dev-1,dev-2,dev-3');
+  group('site:site-main').click(); await wait(() => ids() === 'dev-3');
+  const patchInput = document.querySelector('input[placeholder="Filter devices…"]');
+  type(patchInput, 'ROOM 2'); await wait(() => ids() === 'dev-2');
+  type(patchInput, ''); await wait(() => ids() === 'dev-3');
+  type(patchInput, 'Acme North'); await wait(() => ids() === 'dev-1,dev-2');
+  group('client:client-north').click(); await wait(() => ids() === '');
+  assert(group('client:client-north').textContent.includes('2 agents'), 'Count is based on filtered devices');
+  button('Scan all').click();
+  await wait(() => document.body.textContent.includes('Dispatched: 2. Busy: 0. Offline: 0. Failed: 0.'));
+  document.documentElement.dataset.fleetTreeE2e = 'passed';
+  return true;
 }
 
 async function patchPolicyPickersBrowserFlow() {
@@ -1110,7 +1173,9 @@ async function devicesUserBrowserFlow() {
   const hosts = () => rows().map((tr) => ['SMOKE-PC', 'ALPHA-WS', 'BETA-SRV'].find((h) => tr.textContent.includes(h))).join(',');
   try { localStorage.removeItem('rmm-devices-hidden-columns'); } catch (e) {}
   (await wait(() => button('Devices'))).click();
-  await wait(() => rows().length === 3);
+  await wait(() => rows().length === 3 && button('List'));
+  button('List').click();
+  await wait(() => !document.querySelector('[data-fleet-group]'));
   const header = await wait(() => [...document.querySelectorAll('th button')].find((el) => el.textContent.trim().startsWith('Logged-in user')));
   const beta = rows().find((tr) => tr.textContent.includes('BETA-SRV'));
   if (!beta.textContent.includes('No user logged in')) throw new Error('A device without a session must say so');
@@ -1140,6 +1205,31 @@ async function devicesUserBrowserFlow() {
   toggle.click();
   await wait(() => [...document.querySelectorAll('th')].some((th) => th.textContent.trim().startsWith('Logged-in user')));
   document.documentElement.dataset.devicesUserE2e = 'passed';
+  return true;
+}
+
+async function rebootBrowserFlow() {
+  const wait = async (fn) => { for (let i = 0; i < 150; i++) { const v = fn(); if (v) return v; await new Promise((r) => setTimeout(r, 50)); } throw new Error('Reboot E2E timed out: ' + fn.toString()); };
+  const button = (text) => [...document.querySelectorAll('button')].find((el) => el.textContent.trim() === text);
+  const rows = () => [...document.querySelectorAll('tbody tr')].filter((tr) => tr.querySelector('td') && !tr.querySelector('[colspan]'));
+  (await wait(() => button('Devices'))).click();
+  await wait(() => rows().length === 3);
+  const filter = await wait(() => document.querySelector('select[aria-label="Restart status"]'));
+  const choose = (value) => { Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(filter, value); filter.dispatchEvent(new Event('change', { bubbles: true })); };
+  choose('required');
+  await wait(() => rows().length === 1 && rows()[0].textContent.includes('SMOKE-PC'));
+  if (!rows()[0].textContent.includes('Restart required')) throw new Error('Missing reboot badge');
+  choose('not_required');
+  await wait(() => rows().length === 1 && rows()[0].textContent.includes('ALPHA-WS'));
+  choose('unknown');
+  await wait(() => rows().length === 1 && rows()[0].textContent.includes('BETA-SRV'));
+  if (!rows()[0].textContent.includes('Unknown')) throw new Error('Legacy device must show unknown');
+  choose('required');
+  await wait(() => rows().length === 1 && rows()[0].textContent.includes('SMOKE-PC'));
+  rows()[0].click();
+  await wait(() => document.body.textContent.includes('Kernel update requires restart'));
+  for (const text of ['Checked', 'First detected', 'Last request', 'not a confirmation', 'Boot change observed']) if (!document.body.textContent.includes(text)) throw new Error('Missing reboot detail: ' + text);
+  document.documentElement.dataset.rebootE2e = 'passed';
   return true;
 }
 
@@ -1399,6 +1489,10 @@ try {
       '/api/devices/dev-2/patches/scan',
       '/api/devices/dev-3/patches/scan',
     ], 'each filtered row scans only its own device');
+    const treeScanStart = apiRequests.filter((r) => r.method === 'POST' && /\/patches\/scan$/.test(r.pathname)).length;
+    const treeFlow = await runMobileChrome(chrome, baseURL + '/authenticated/', { width: 1280, flow: fleetTreeBrowserFlow });
+    assertBrowser(treeFlow, /data-fleet-tree-e2e="passed"/);
+    assert.deepEqual(apiRequests.filter((r) => r.method === 'POST' && /\/patches\/scan$/.test(r.pathname)).slice(treeScanStart).map((r) => [r.pathname, r.payload?.agent_ids]), [['/api/patches/scan', ['dev-1', 'dev-2']]], 'Scan all includes the collapsed matching client, excluding the other client');
     const targetingFlow = await runMobileChrome(chrome, baseURL + '/authenticated/', { width: 1280, flow: policyTargetingBrowserFlow });
     assertBrowser(targetingFlow, /data-policy-targeting-e2e="passed"/);
     assert.deepEqual(apiRequests.filter((r) => r.method === 'PUT' && r.pathname === '/api/devices/dev-1/role').map((r) => r.payload), [{ role: 'server' }, { role: '' }]);
@@ -1407,13 +1501,15 @@ try {
     assert.ok(apiRequests.some((r) => r.method === 'DELETE' && r.pathname === '/api/policies/pol-ai/exclusions/dev-1'), 'the device was put back');
     assert.equal(policyExclusions.length, 0);
     patchScanScenario = true;
+    const patchScanStart = apiRequests.length;
     const patchScanFlow = await runMobileChrome(chrome, baseURL + '/authenticated/', { width: 1280, flow: patchScanFreshnessBrowserFlow });
     patchScanScenario = false;
     assertBrowser(patchScanFlow, /data-patch-scan-e2e="passed"/);
-    const scanRequests = apiRequests.filter((r) => r.method === 'POST' && r.pathname === '/api/devices/dev-1/patches/scan');
+    const patchScanRequests = apiRequests.slice(patchScanStart);
+    const scanRequests = patchScanRequests.filter((r) => r.method === 'POST' && r.pathname === '/api/devices/dev-1/patches/scan');
     assert.equal(scanRequests.length, 2);
     assert.ok(scanRequests.every((r) => r.payload?.refresh_metadata === true), 'fresh request option reached the endpoint');
-    assert.equal(apiRequests.filter((r) => r.method === 'POST' && r.pathname === '/api/patches/scan').length, 1);
+    assert.equal(patchScanRequests.filter((r) => r.method === 'POST' && r.pathname === '/api/patches/scan').length, 1);
     const patchPickersFlow = await runMobileChrome(chrome, baseURL + '/authenticated/', { width: 1280, flow: patchPolicyPickersBrowserFlow });
     assertBrowser(patchPickersFlow, /data-patch-pickers-e2e="passed"/);
     assert.deepEqual(apiRequests.find((r) => r.method === 'POST' && r.pathname === '/api/patch-policies/patch-ai/assignments')?.payload,
@@ -1447,6 +1543,8 @@ try {
     assert.equal(sharedCheck.attachments.length, 2, 'sharing preserves the direct device attachment');
     const usersFlow = await runMobileChrome(chrome, baseURL + '/authenticated/', { width: 1280, flow: devicesUserBrowserFlow });
     assertBrowser(usersFlow, /data-devices-user-e2e="passed"/);
+    const rebootFlow = await runMobileChrome(chrome, baseURL + '/authenticated/', { width: 1280, flow: rebootBrowserFlow });
+    assertBrowser(rebootFlow, /data-reboot-e2e="passed"/);
     const hardwareFlow = await runMobileChrome(chrome, baseURL + '/authenticated/', { width: 1280, flow: hardwareLastUserBrowserFlow });
     assertBrowser(hardwareFlow, /data-hardware-user-e2e="passed"/);
     const csvFlow = await runMobileChrome(chrome, baseURL + '/authenticated/', { width: 1280, flow: auditCsvBrowserFlow });

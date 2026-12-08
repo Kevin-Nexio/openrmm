@@ -14,6 +14,12 @@ Defined in `internal/protocol`.
 1. Agent → `register`:
     - Explicit one-shot enrollment (`-enroll-only`): `{ "enroll_token": "...", "hostname", "os", "arch", "version", "device_public_key?": "..." }`
     - Later: `{ "agent_id": "...", "agent_token": "...", "hostname", ..., "device_public_key?": "...", "device_key_status?": "unavailable" }`
+    - Both may carry `computer_name`: a Mac's Computer Name (System Settings →
+      General → Sharing), beside the hostname its OS reports. Other OSes and
+      older agents omit it. The server keeps it only for a device enrolled as a Mac
+      (whatever OS a later registration claims), without control, invisible
+      formatting or line separator characters and at most 255 characters, and `devices.macos_name` chooses
+      which of the two names the console shows.
 2. Server validates (consumes the enroll token, or verifies the token hash) and
    replies:
     - `registered` → `{ "agent_id": "...", "agent_token": "...", "cancel_credential_rotation_id?": "..." }`
@@ -107,7 +113,7 @@ normally necessary.
 
 | type | data | effect |
 |------|------|--------|
-| `job` | `{ job_id, type, shell, script, params? }` | run it, reply with `job_result`. `type` `device_query` runs a built-in query instead of a shell; `params` are a released script's parameters (see below) |
+| `job` | `{ job_id, type, shell, script, timeout_sec?, params?, vars?, secret_vars? }` | run it, reply with `job_result`. `type` `device_query` runs a built-in query instead of a shell; `timeout_sec` bounds execution (5–86400s, default 600s; older agents ignore it and keep 10m); `params` are a released script's parameters (see below) |
 | `job_result_ack` | `{ job_id }` | confirm a `job_result` was durably recorded; the agent drops it from its retry outbox |
 | `check_result_ack` | `{ execution_id }` | same for a `check_result`, keyed by the execution rather than the check: a result may be re-sent until it is acknowledged |
 | `remote_start` | `{ session_id, agent_ticket, kind, allow_files, no_chat?, e2e?, viewer_key?, guest_mode? }` | connect a remote module to the relay; the agent derives `/ws/remote` from its own control WebSocket origin. When `e2e` is true, the agent/sidecar signs an ephemeral delegation with its device identity key and binds the handshake to `viewer_key` (and `guest_mode` enforces view/control restrictions locally on the endpoint) |
@@ -174,7 +180,9 @@ after the fleet has the ticket-aware sidecar.
 The agent periodically checks `/dl/rmm-agent-<os>-<arch>` (HEAD, ETag) and, when
 the published build changes, downloads it, verifies its detached Ed25519
 signature when configured, validates it, atomically swaps the binary, and reloads
-(re-exec on Unix; a detached service restart on Windows). Disable with
+(re-exec on Unix; a detached service restart on Windows). A running job holds
+the reload back to a later check, for up to 24 hours (the longest a job may
+run); past that the agent updates anyway. Disable with
 `RMM_AUTO_UPDATE=0`; tune the cadence with `RMM_UPDATE_INTERVAL` (default 30m).
 Use `RMM_UPDATE_VERIFY=strict` and `RMM_UPDATE_PUBLIC_KEY` for production. See
 [02-getting-started](02-getting-started.md#updating-agents-self-update) and
@@ -221,8 +229,11 @@ line break, and any parameter on a `cmd` job (cmd expands variables into its own
 command line). Agents before 0.10.0 ignore `params`, which is why the server
 refuses parameterised jobs and device queries for them.
 
-Execution is bounded by a 10-minute timeout; stdout/stderr and the exit code are
-returned.
+Execution is bounded by `timeout_sec` (5–86400s, default 600s / 10 minutes;
+older agents ignore `timeout_sec` and keep the 10-minute default). When a script
+exceeds its timeout, the agent kills its process tree, appends
+`[timed out after <duration>]` to `stderr`, and reports a non-zero exit code.
+Otherwise stdout/stderr and the exit code are returned.
 
 ### Python
 

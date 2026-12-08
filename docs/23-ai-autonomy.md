@@ -67,7 +67,7 @@ A name filter is applied to the data the agent read, never passed to a command.
 | `processes` | `sort` = `cpu` \| `memory` (default `cpu`), `limit` 1–25 (15) | Top processes by CPU (sampled over one second) or memory. Names only, never command lines. |
 | `services` | `name` filter, `state` = `any` \| `running` \| `stopped` | Services and their state (Windows services, systemd units, launchd jobs). |
 | `events` | `hours` 1–72 (24), `source` filter, `limit` 1–100 (50) | Recent errors and critical events (Windows System and Application logs, the systemd journal, macOS unified log). First line of each message. |
-| `disk` | — | Usage per volume. |
+| `disk` | — | Usage per storage volume, the same volumes as the inventory: no snap images (`squashfs`), `devfs` or `autofs`, and on a Mac no system volume (`/System/...`, or flagged hidden from Finder). |
 | `network` | `section` = `config` \| `listening` \| `connections` | Interfaces and addresses; listening ports with their process; a summary of TCP connections by state and the busiest remote endpoints. |
 | `system` | — | OS, kernel, uptime, boot time and whether a reboot is pending. |
 | `software` | `name` filter, `limit` 1–200 (100) | Installed software, read live. |
@@ -160,6 +160,10 @@ diagnostic report.
     day.
 
   Past a limit, the call becomes a request for approval.
+- **10-minute autonomous timeout cap.** Autonomous runs are capped at 600
+  seconds (10 minutes). `run_preapproved_action` accepts an optional
+  `timeout_sec` (`5`–`86400`); values up to `600` may run automatically, while
+  anything above `600` becomes a request awaiting human approval.
 - **Immediate delivery only.** Autonomous jobs are never re-sent on reconnect.
   Their dispatch carries an absolute 30-second start deadline, checked by agent
   0.10.0 against its own clock, so keep endpoint clocks synchronised: on a
