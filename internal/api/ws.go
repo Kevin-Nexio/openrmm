@@ -257,7 +257,9 @@ func (s *Server) handleAgentFrame(ctx context.Context, agentID string, ch chan [
 			hb.LoggedInUser = &clean
 		}
 		_ = s.store.TouchAgentSession(ctx, agentID, hb.LoggedInUser)
-		_ = s.store.ObserveReboot(ctx, agentID, hb.Reboot)
+		if err := s.store.ObserveReboot(ctx, agentID, hb.Reboot); err != nil {
+			logAgentStoreError("reboot", agentID, err)
+		}
 	case protocol.MsgInventory:
 		var inv protocol.InventoryMsg
 		if json.Unmarshal(env.Data, &inv) != nil || len(inv.Data) == 0 || string(inv.Data) == "null" {
@@ -314,7 +316,7 @@ func (s *Server) handleAgentFrame(ctx context.Context, agentID string, ch chan [
 		var res protocol.PatchResultMsg
 		if json.Unmarshal(env.Data, &res) == nil {
 			if err := s.patches.OnResult(ctx, agentID, &res); err != nil {
-				log.Printf("patch result error: %v", err)
+				logAgentStoreError("patch result", agentID, err)
 			}
 		}
 	case protocol.MsgRemoteQueryResult:
@@ -343,6 +345,17 @@ func (s *Server) handleAgentFrame(ctx context.Context, agentID string, ch chan [
 			s.hub.Send(agentID, frame)
 		}
 	}
+}
+
+// logAgentStoreError records database failures from untrusted endpoint frames
+// without echoing raw endpoint text that PostgreSQL error details may contain.
+func logAgentStoreError(op, agentID string, err error) {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		log.Printf("%s: persistence failed agent=%s sqlstate=%s", op, agentID, pgErr.Code)
+		return
+	}
+	log.Printf("%s: failed agent=%s error_type=%T", op, agentID, err)
 }
 
 // writePump drains the hub channel to the socket and keeps the link alive.

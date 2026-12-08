@@ -22,6 +22,7 @@ import (
 	"github.com/p1ngu/rmm/internal/notify"
 	"github.com/p1ngu/rmm/internal/patches"
 	"github.com/p1ngu/rmm/internal/protocol"
+	"github.com/p1ngu/rmm/internal/remote"
 	"github.com/p1ngu/rmm/internal/store"
 )
 
@@ -61,6 +62,7 @@ type Scheduler struct {
 	hub                       *hub.Hub
 	jobs                      *jobs.Service
 	patches                   *patches.Service
+	presence                  *remote.Presence
 	notifier                  *notify.Service
 	consoleURL                string
 	lastPatchTick             time.Time
@@ -97,6 +99,21 @@ func New(s *store.Store, h *hub.Hub, j *jobs.Service, p *patches.Service) *Sched
 	return &Scheduler{store: s, hub: h, jobs: j, patches: p,
 		alertRetentionDays: 90, checkResultRetentionDays: 90, notificationRetentionDays: 90,
 		auditRetentionDays: 90}
+}
+
+// WithPresence attaches the live in-memory remote viewer registry so automatic
+// patch reboots never interrupt active desktop, terminal, or file sessions
+// whose short-lived pairing ticket has already expired.
+func (s *Scheduler) WithPresence(p *remote.Presence) *Scheduler {
+	s.presence = p
+	return s
+}
+
+func (s *Scheduler) hasLiveNativeRemoteSession(ctx context.Context, agentID string) (bool, error) {
+	if s.presence != nil && len(s.presence.ForAgent(agentID)) > 0 {
+		return true, nil
+	}
+	return s.store.HasLiveNativeRemoteSession(ctx, agentID)
 }
 
 // WithAuditRetention bounds the machine-written audit entries. Unlike the
@@ -208,9 +225,9 @@ func (s *Scheduler) tick(ctx context.Context) {
 		if purged, err := s.store.PurgeMonitoringData(ctx, now, s.alertRetentionDays,
 			s.checkResultRetentionDays, s.notificationRetentionDays); err != nil {
 			s.recordError("monitoring retention", err)
-		} else if purged.Alerts+purged.Results+purged.Executions+purged.Notifications+purged.Suppressions > 0 {
-			log.Printf("scheduler: retention purged alerts=%d results=%d executions=%d notifications=%d suppressions=%d",
-				purged.Alerts, purged.Results, purged.Executions, purged.Notifications, purged.Suppressions)
+		} else if purged.Alerts+purged.Results+purged.Executions+purged.Notifications+purged.Suppressions+purged.PatchResults > 0 {
+			log.Printf("scheduler: retention purged alerts=%d results=%d executions=%d notifications=%d suppressions=%d patch_results=%d",
+				purged.Alerts, purged.Results, purged.Executions, purged.Notifications, purged.Suppressions, purged.PatchResults)
 		}
 		// Only the machine-written entries. What a person did is kept whatever
 		// its age — that record is why the log exists, and it is small.
@@ -279,13 +296,18 @@ func (s *Scheduler) patchTick(ctx context.Context, agents []models.Agent, now ti
 		if !open {
 			continue
 		}
-		if ids, _ := s.store.ApprovedIdentifiers(ctx, a.ID); len(ids) > 0 {
+		ids, err := s.store.ApprovedIdentifiers(ctx, a.ID)
+		if err != nil {
+			log.Printf("patch approved identifiers %s: %v", a.ID, err)
+			continue
+		}
+		if len(ids) > 0 {
 			if err := s.patches.DispatchInstall(ctx, a.ID, nil); err != nil {
 				log.Printf("patch install %s: %v", a.ID, err)
 			}
 		} else if rebootAllowed && pendingReboot[a.ID] {
 			// Nothing left to install; request a freshly observed pending reboot.
-			live, err := s.store.HasLiveNativeRemoteSession(ctx, a.ID)
+			live, err := s.hasLiveNativeRemoteSession(ctx, a.ID)
 			if err != nil || live {
 				continue // never interrupt an operator's active remote session automatically
 			}

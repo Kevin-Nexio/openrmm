@@ -3,6 +3,7 @@ package protocol
 import (
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -21,23 +22,28 @@ type RebootStatus struct {
 }
 
 func (r RebootStatus) Valid() bool {
-	return (r.Status == RebootRequired || r.Status == RebootNotRequired || r.Status == RebootUnknown) && len(r.Reason) <= 2048 && len(r.BootID) <= 128
+	return (r.Status == RebootRequired || r.Status == RebootNotRequired || r.Status == RebootUnknown) &&
+		len(r.Reason) <= 2048 && len(r.BootID) <= 128 &&
+		utf8.ValidString(r.Reason) && utf8.ValidString(r.BootID)
 }
 
 func (r RebootStatus) Clean() RebootStatus {
 	r.Reason = strings.Map(func(c rune) rune {
-		if unicode.IsControl(c) {
+		if unicode.Is(unicode.Cf, c) {
+			return -1
+		}
+		if unicode.IsControl(c) || unicode.In(c, unicode.Zl, unicode.Zp) {
 			return ' '
 		}
 		return c
-	}, r.Reason)
+	}, strings.ToValidUTF8(r.Reason, ""))
 	r.Reason = strings.Join(strings.Fields(r.Reason), " ")
 	r.BootID = strings.Map(func(c rune) rune {
-		if unicode.IsControl(c) {
+		if unicode.IsControl(c) || unicode.In(c, unicode.Cf, unicode.Zl, unicode.Zp) {
 			return -1
 		}
 		return c
-	}, r.BootID)
+	}, strings.ToValidUTF8(r.BootID, ""))
 	r.BootID = strings.Join(strings.Fields(r.BootID), "")
 	return r
 }

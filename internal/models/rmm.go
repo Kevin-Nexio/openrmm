@@ -634,13 +634,14 @@ type ComplianceRow struct {
 	MissingSec         int        `json:"missing_security"`
 	Approved           int        `json:"approved"`
 	Failed             int        `json:"failed"`
-	RebootPending      bool       `json:"reboot_pending"`
-	RebootStatus       string     `json:"reboot_status"`
-	RebootReason       string     `json:"reboot_reason"`
-	RebootCheckedAt    *time.Time `json:"reboot_checked_at,omitempty"`
-	RebootPendingSince *time.Time `json:"reboot_pending_since,omitempty"`
-	RebootRequestedAt  *time.Time `json:"reboot_requested_at,omitempty"`
-	RebootObservedAt   *time.Time `json:"reboot_observed_at,omitempty"`
+	RebootPending          bool       `json:"reboot_pending"`
+	RebootStatus           string     `json:"reboot_status"`
+	RebootReason           string     `json:"reboot_reason"`
+	RebootCheckedAt        *time.Time `json:"reboot_checked_at,omitempty"`
+	RebootObservationFresh *bool      `json:"reboot_observation_fresh,omitempty"`
+	RebootPendingSince     *time.Time `json:"reboot_pending_since,omitempty"`
+	RebootRequestedAt      *time.Time `json:"reboot_requested_at,omitempty"`
+	RebootObservedAt       *time.Time `json:"reboot_observed_at,omitempty"`
 	LastScan           *time.Time `json:"last_scan,omitempty"`
 	Status             string     `json:"status"` // compliant|at_risk|critical|unknown
 }

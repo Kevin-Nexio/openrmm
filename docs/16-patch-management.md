@@ -189,48 +189,12 @@ until a conclusive negative observation. Omitted fields from older agents leave
 state unchanged. An unknown observation records the failed check but retains
 any previous positive flag and its first-detected time.
 
-Linux checks `/var/run/reboot-required`. An absent marker is conclusive only on
-Debian/Ubuntu-family systems; other distributions and macOS report unknown.
-Windows checks Component Based Servicing, Windows Update, and pending file
-renames. Registry access failures are unknown unless another check positively
-requires a restart. These are OS indicators, not a guarantee that every installed
-application has no outstanding restart requirement.
+Linux checks `/var/run/reboot-required` (without following symlinks or blocking on special files). An absent marker is conclusive only on Debian/Ubuntu-family systems; other distributions and macOS report unknown. Windows checks Component Based Servicing (`RebootPending`) and Windows Update (`RebootRequired`) in the 64-bit registry view (`WOW64_64KEY`), deliberately excluding `PendingFileRenameOperations` because routine software and temp-file cleanup writes it continuously without requiring an OS restart. Registry access failures are unknown unless another check positively requires a restart. These are OS indicators, not a guarantee that every installed application has no outstanding restart requirement.
 
-The Devices list has a sortable restart-status column and filters; its detail
-shows the reason, first detection, last check, and request and observed boot-change times.
-An observation older than two minutes, an offline device, or an unknown check
-cannot display a healthy status. A retained positive flag remains visible as
-last known required. Compliance uses the same observation freshness threshold;
-otherwise clean devices that are offline or have legacy or unknown reboot telemetry are unknown.
+The Devices list has a sortable restart-status column and filters; its detail shows the reason, first detection, last check, and request and observed boot-change times. Observation freshness (`reboot_observation_fresh`) is evaluated server-side against the database clock so browser clock skew cannot misclassify live state. An observation older than two minutes, an offline or revoked device, or an unknown check cannot display a healthy restart-status badge. A retained positive flag remains visible as last known required. Patch compliance status remains `compliant` when a scanned device has zero missing patches and no confirmed `reboot_pending` flag, while still exposing the device's reboot observation status and freshness.
 
-Sending a reboot command records a request and never clears `reboot_pending`.
-Concurrent or repeated manual requests are rejected for 15 minutes (HTTP 409).
-A failed queue delivery restores the previous request state so it can be retried.
-Automatic policy reboots require either a positive OS observation received within
-the last two minutes or an explicit patch-installation result requiring reboot.
-This patch source preserves support for macOS, DNF and older agents without
-inventing an OS observation or freshness timestamp. Migration 044 preserves
-existing patch-derived pending flags; unknown observations retain that source,
-while a conclusive `not_required` observation clears it.
+Sending a reboot command records a request and never clears `reboot_pending`. Concurrent or repeated manual requests are rejected for 15 minutes (HTTP 409). A failed queue delivery restores the previous request state so it can be retried. The active native remote-session guard checks both the in-memory live relay viewer registry (protecting sessions for their full lifetime beyond the 2-minute pairing ticket TTL) and pending pairing tickets; manual `force:true` overrides are recorded in the audit log. Automatic policy reboots require either a positive OS observation received within the last two minutes or an explicit patch-installation result requiring reboot. This patch source preserves support for macOS, DNF and older agents without inventing an OS observation or freshness timestamp. Migration 044 preserves existing patch-derived pending flags; unknown observations retain that source until a conclusive `not_required` observation arrives or, for patch-only pending flags on platforms that cannot report OS `not_required` (such as non-Debian Linux and macOS), until a changed boot identity is observed.
 
-Automatic delivery is limited to one request per OS pending episode or distinct
-patch-installation result, even after 15 minutes or a changed boot identity. A persistent marker cannot cause an
-endless automatic reboot cycle. An operator may explicitly retry after the
-15-minute cooldown. A conclusive clear followed by a new requirement starts a
-new OS episode. A new patch-installation request ID also starts a new eligible
-generation, without resetting the original first-detected pending time. This
-allows later patch cycles on platforms that cannot report an OS clear. Result
-identities are retained per agent, so duplicate or delayed A-B-A results cannot
-reopen eligibility or resurrect a cleared flag. Empty or oversized IDs share one
-conservative lifetime slot per agent; they never produce a new generation on
-each replay. The existing window, cooldown and active-session guards still apply.
-Reboot-pending alerts continue using the retained flag and first-detected time.
+Automatic delivery is limited to one request per OS pending episode or distinct server-dispatched patch-installation result, even after 15 minutes or a changed boot identity. A persistent marker cannot cause an endless automatic reboot cycle. An operator may explicitly retry after the 15-minute cooldown. A conclusive clear followed by a new requirement starts a new OS episode. A new server-dispatched patch-installation request ID also starts a new eligible generation, without resetting the original first-detected pending time. Server-dispatched request IDs are recorded before dispatch and consumed once when the install result arrives (even when `reboot_required` is false), preventing unsolicited agent IDs from growing storage or forging reboot generations and preventing delayed A-B-A replays from reopening eligibility or resurrecting a cleared flag. Expired non-empty request records are pruned with monitoring retention. Empty IDs from legacy agents share one conservative lifetime slot per agent; they never produce a new generation on each replay. The existing window, cooldown and active-session guards still apply. Reboot-pending alerts continue using the retained flag and first-detected time.
 
-A changed reliable boot identity records a boot change observed by the server,
-independently of any reboot request. It does not confirm that a particular
-request caused the boot: a report can arrive after an unrelated restart.
-Currently Linux supplies `/proc/sys/kernel/random/boot_id`; Windows and macOS do
-not report a boot identity. A new heartbeat or cleared reboot indicator alone
-is not proof that a boot occurred. An observed boot change can still leave an
-outstanding restart requirement. API access remains device-scoped; boot identity,
-patch source and dispatch reservation metadata are not exposed to console users.
+A changed reliable boot identity records a boot change observed by the server, independently of any reboot request. It does not confirm that a particular request caused the boot: a report can arrive after an unrelated restart. Linux supplies `/proc/sys/kernel/random/boot_id` and macOS supplies `kern.bootsessionuuid`; Windows does not report a boot identity. A new heartbeat or cleared reboot indicator alone is not proof that a boot occurred. An observed boot change can still leave an outstanding OS-detected restart requirement. API access remains device-scoped; boot identity, patch source and dispatch reservation metadata are not exposed to console users.

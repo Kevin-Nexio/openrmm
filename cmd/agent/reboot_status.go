@@ -48,17 +48,24 @@ func rebootStatusUnix(goos string, readFile func(string) ([]byte, error), stat f
 		return r
 	}
 	osRelease, err := readFile("/etc/os-release")
+	if errors.Is(err, fs.ErrNotExist) {
+		osRelease, err = readFile("/usr/lib/os-release")
+	}
 	if err != nil {
 		r.Reason = "operating system could not be identified"
 		return r
 	}
 	for _, line := range strings.Split(string(osRelease), "\n") {
+		line = strings.TrimSpace(line)
 		k, v, ok := strings.Cut(line, "=")
+		k = strings.TrimSpace(k)
 		if !ok || (k != "ID" && k != "ID_LIKE") {
 			continue
 		}
-		for _, id := range strings.Fields(strings.Trim(v, "\"'")) {
-			if id == "debian" || id == "ubuntu" {
+		v = strings.Trim(strings.TrimSpace(v), `"'`)
+		for _, id := range strings.Fields(v) {
+			switch strings.ToLower(id) {
+			case "debian", "ubuntu":
 				r.Status = protocol.RebootNotRequired
 				r.Reason = ""
 				return r
@@ -71,12 +78,13 @@ func rebootStatusUnix(goos string, readFile func(string) ([]byte, error), stat f
 
 // Readers distinguish missing Windows registry markers from access errors.
 // A positive marker wins over an earlier error; otherwise ambiguity is unknown.
+// PendingFileRenameOperations is intentionally excluded because routine software
+// and temp-file cleanup writes it continuously without requiring an OS restart.
 func rebootStatusWindows(read func(string, string) (bool, error)) *protocol.RebootStatus {
 	r := &protocol.RebootStatus{Status: protocol.RebootNotRequired}
 	for _, marker := range []struct{ path, value, reason string }{
 		{`SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending`, "", "component servicing"},
 		{`SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired`, "", "Windows Update"},
-		{`SYSTEM\CurrentControlSet\Control\Session Manager`, "PendingFileRenameOperations", "file renames queued for the next boot"},
 	} {
 		present, err := read(marker.path, marker.value)
 		if present {

@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"time"
 
 	"github.com/google/uuid"
@@ -58,10 +59,20 @@ func (s *Service) DispatchInstall(ctx context.Context, agentID string, identifie
 	if len(claimed) == 0 {
 		return ErrNoApproved
 	}
+	requestID := uuid.NewString()
+	if err := s.store.RecordPatchInstallRequest(ctx, agentID, requestID); err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = s.store.RequeueClaimedPatches(cleanupCtx, agentID, claimed)
+		return err
+	}
 	if err := s.send(agentID, protocol.MsgPatchInstall, protocol.PatchInstallMsg{
-		RequestID: uuid.NewString(), Identifiers: claimed,
+		RequestID: requestID, Identifiers: claimed,
 	}); err != nil {
-		_ = s.store.RequeueClaimedPatches(ctx, agentID, claimed)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = s.store.RequeueClaimedPatches(cleanupCtx, agentID, claimed)
+		_ = s.store.DeletePatchInstallRequest(cleanupCtx, agentID, requestID)
 		return ErrOffline
 	}
 	return nil
@@ -99,6 +110,7 @@ func (s *Service) dispatchReboot(ctx context.Context, agentID string, delaySecon
 		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if err := s.store.ReleaseRebootRequest(releaseCtx, agentID, token); err != nil {
+			log.Printf("patches: release reboot request %s failed: %v", agentID, err)
 			return errors.Join(sendErr, err)
 		}
 		return sendErr

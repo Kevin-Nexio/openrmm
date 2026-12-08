@@ -85,3 +85,21 @@ test('zero is a value while whitespace, invalid dates, null and undefined are mi
   const ui = harness([{ agent_id: 'a', description: ' ', last_scan: 'invalid' }, { agent_id: 'b', description: null }, { agent_id: 'c', description: 'Actual', missing_total: 0, last_scan: '2020-01-01' }]);
   for (const dir of ['asc', 'desc']) for (const key of ['description', 'missing_total', 'last_scan']) assert.deepEqual(ui.sorted(key, dir), ['c', 'a', 'b']);
 });
+
+test('reboot column sorts three-state observations consistently when rebootPresentation is present', () => {
+  const sandbox = {
+    window: {
+      rebootPresentation: (r) => ({ state: r.reboot_pending ? 'required' : (r.reboot_observation_fresh && r.reboot_status === 'not_required' ? 'not_required' : 'unknown') }),
+    },
+    t: (k) => k,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(transformSync(code.slice(0, code.indexOf('function ComplianceTab(')), { loader: 'jsx' }).code, sandbox);
+  const sample = [
+    { agent_id: 'req', hostname: 'a', reboot_pending: true, reboot_status: 'required', reboot_observation_fresh: true },
+    { agent_id: 'unk', hostname: 'b', reboot_pending: false, reboot_status: 'unknown', reboot_observation_fresh: true },
+    { agent_id: 'ok', hostname: 'c', reboot_pending: false, reboot_status: 'not_required', reboot_observation_fresh: true },
+  ];
+  assert.deepEqual(sandbox.complianceRows(sample, '', { key: 'reboot_pending', dir: 'asc' }).map((r) => r.agent_id), ['ok', 'unk', 'req']);
+  assert.deepEqual(sandbox.complianceRows(sample, '', { key: 'reboot_pending', dir: 'desc' }).map((r) => r.agent_id), ['req', 'unk', 'ok']);
+});

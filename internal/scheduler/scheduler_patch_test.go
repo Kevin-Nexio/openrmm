@@ -17,6 +17,7 @@ import (
 	"github.com/p1ngu/rmm/internal/models"
 	"github.com/p1ngu/rmm/internal/patches"
 	"github.com/p1ngu/rmm/internal/protocol"
+	"github.com/p1ngu/rmm/internal/remote"
 	"github.com/p1ngu/rmm/internal/store"
 )
 
@@ -51,6 +52,23 @@ func TestWindowState(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSchedulerPresenceProtectsLongLivedRemoteSession(t *testing.T) {
+	presence := remote.NewPresence()
+	leave := presence.Join(remote.Viewer{
+		SessionID: "sess-long",
+		AgentID:   "agent-1",
+		User:      "tech",
+		Kind:      "terminal",
+		Since:     time.Now().Add(-20 * time.Minute),
+	})
+	s := New(nil, nil, nil, nil).WithPresence(presence)
+	live, err := s.hasLiveNativeRemoteSession(context.Background(), "agent-1")
+	if err != nil || !live {
+		t.Fatalf("presence did not protect long-lived remote session: live=%v err=%v", live, err)
+	}
+	leave()
 }
 
 func TestSchedulerPatchTickDoesNotRebootWithLiveRemoteSession(t *testing.T) {

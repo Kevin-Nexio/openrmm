@@ -12,11 +12,16 @@ const now = Date.now();
 const fresh = { status: 'online', reboot_status: 'not_required', reboot_checked_at: new Date(now).toISOString() };
 test('reboot filters distinguish current, stale, legacy and retained positive observations', () => {
   assert.equal(sandbox.present(fresh, now).state, 'not_required');
-  for (const d of [{}, { ...fresh, status: 'offline' }, { ...fresh, status: 'compliant', agent_status: 'offline' }, { ...fresh, reboot_checked_at: new Date(now - 121000).toISOString() }, { ...fresh, reboot_status: 'unknown' }]) {
+  for (const d of [{}, { ...fresh, status: 'offline' }, { ...fresh, status: 'revoked' }, { ...fresh, status: 'compliant', agent_status: 'offline' }, { ...fresh, status: 'compliant', agent_status: 'revoked' }, { ...fresh, reboot_checked_at: new Date(now - 121000).toISOString() }, { ...fresh, reboot_status: 'unknown' }]) {
     assert.equal(sandbox.present(d, now).state, 'unknown');
     assert.equal(sandbox.matches(d, 'not_required', now), false);
     assert.equal(sandbox.matches(d, 'unknown', now), true);
   }
+  // Server-computed reboot_observation_fresh beats skewed browser clocks.
+  const skewedBrowserFresh = { ...fresh, reboot_checked_at: new Date(now - 600000).toISOString(), reboot_observation_fresh: true };
+  assert.equal(sandbox.present(skewedBrowserFresh, now).state, 'not_required');
+  const skewedBrowserStale = { ...fresh, reboot_checked_at: new Date(now + 600000).toISOString(), reboot_observation_fresh: false };
+  assert.equal(sandbox.present(skewedBrowserStale, now).state, 'unknown');
   const retained = { ...fresh, reboot_pending: true, reboot_status: 'unknown' };
   assert.equal(sandbox.present(retained, now).lastKnown, true);
   assert.equal(sandbox.matches(retained, 'required', now), true);
@@ -24,7 +29,7 @@ test('reboot filters distinguish current, stale, legacy and retained positive ob
 });
 test('detail exposes reason, first detection, checked time and distinct request/observed boot', () => {
   const text = JSON.stringify(sandbox.details({ device: { ...fresh, reboot_pending: true, reboot_reason: '<kernel>', reboot_pending_since: 'first', reboot_requested_at: 'requested', reboot_observed_at: 'confirmed' } }));
-  for (const value of ['<kernel>', 'reboot.checked', 'reboot.detectedSince', 'reboot.lastRequest', 'reboot.observed']) assert.ok(text.includes(value), value);
+  for (const value of ['<kernel>', 'break-words', 'max-h-24', 'reboot.checked', 'reboot.detectedSince', 'reboot.lastRequest', 'reboot.observed']) assert.ok(text.includes(value), value);
   const legacy = JSON.stringify(sandbox.details({ device: {} }));
   assert.ok(legacy.includes('reboot.neverChecked'));
   assert.ok(!legacy.includes('reboot.observed'));

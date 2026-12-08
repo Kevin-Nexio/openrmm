@@ -24,7 +24,14 @@ func TestHeartbeatRebootOptionalAndExplicit(t *testing.T) {
 			t.Fatalf("roundtrip %s: %+v %v", raw, output, err)
 		}
 	}
-	for _, r := range []RebootStatus{{Status: ""}, {Status: "yes"}, {Status: RebootRequired, Reason: strings.Repeat("x", 2049)}, {Status: RebootUnknown, BootID: strings.Repeat("x", 129)}} {
+	for _, r := range []RebootStatus{
+		{Status: ""},
+		{Status: "yes"},
+		{Status: RebootRequired, Reason: strings.Repeat("x", 2049)},
+		{Status: RebootUnknown, BootID: strings.Repeat("x", 129)},
+		{Status: RebootRequired, Reason: "bad\xffutf8"},
+		{Status: RebootRequired, BootID: "bad\xffutf8"},
+	} {
 		if r.Valid() {
 			t.Fatalf("accepted malformed report: %+v", r)
 		}
@@ -33,8 +40,12 @@ func TestHeartbeatRebootOptionalAndExplicit(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"reboot":false}`), &hb); err == nil {
 		t.Fatal("accepted wrong heartbeat shape")
 	}
-	r := (RebootStatus{Status: RebootRequired, Reason: "kernel\x00\r\nupdate", BootID: " boot-one\x00\n"}).Clean()
-	if r.Reason != "kernel update" || r.BootID != "boot-one" {
-		t.Fatalf("control characters survived: %+v", r)
+	r := (RebootStatus{
+		Status: RebootRequired,
+		Reason: "kernel\x00\r\n\u202e\u2066update\u2028now\u2029\u2069",
+		BootID: " boot-\u202eone\x00\n\u2028",
+	}).Clean()
+	if r.Reason != "kernel update now" || r.BootID != "boot-one" {
+		t.Fatalf("control or bidi format characters survived: %+v", r)
 	}
 }

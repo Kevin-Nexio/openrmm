@@ -94,9 +94,18 @@ function LastBoot({ device }) {
 
 // A retained positive flag is not lost when the next observation is unknown.
 // Conversely, stale or legacy false flags must never look freshly healthy.
+// Prefer the server-computed freshness flag when present so browser clock skew
+// cannot misclassify a live observation.
 function rebootPresentation(device, now = Date.now()) {
-  const checked = Date.parse(device.reboot_checked_at || '');
-  const stale = !Number.isFinite(checked) || now - checked > 120000 || (device.agent_status || device.status) === 'offline';
+  const status = device.agent_status || device.status;
+  const offline = status !== 'online';
+  let stale;
+  if (typeof device.reboot_observation_fresh === 'boolean') {
+    stale = !device.reboot_observation_fresh || offline;
+  } else {
+    const checked = Date.parse(device.reboot_checked_at || '');
+    stale = !Number.isFinite(checked) || now - checked > 120000 || offline;
+  }
   const unknown = !['required', 'not_required'].includes(device.reboot_status);
   const state = device.reboot_pending ? 'required' : (unknown || stale ? 'unknown' : device.reboot_status);
   const lastKnown = state === 'required' && (unknown || stale);
@@ -121,7 +130,7 @@ function RebootStatusBadge({ device }) {
 function RebootDetails({ device }) {
   return <div className="mt-3 rounded-lg border border-line bg-elevated/30 p-3 text-[12px] space-y-1">
     <div className="flex items-center gap-2"><span className="font-medium">{t('reboot.col')}</span><RebootStatusBadge device={device} /></div>
-    {device.reboot_reason && <p className="text-muted">{device.reboot_reason}</p>}
+    {device.reboot_reason && <p className="text-muted break-words max-h-24 overflow-y-auto">{device.reboot_reason}</p>}
     <p className="text-faint">{device.reboot_checked_at ? t('reboot.checked', { when: timeAgo(device.reboot_checked_at) }) : t('reboot.neverChecked')}</p>
     {device.reboot_pending && device.reboot_pending_since && <p className="text-faint">{t('reboot.detectedSince', { when: timeAgo(device.reboot_pending_since) })}</p>}
     {device.reboot_requested_at && <p className="text-faint">{t('reboot.lastRequest', { when: timeAgo(device.reboot_requested_at) })}</p>}
@@ -173,12 +182,13 @@ function DevicesScreen({ navigate }) {
   // A department (device group) sits under a site; most devices have none.
   const departmentName = (groupId) => (groupId && groups.find((g) => g.id === groupId)?.name) || '—';
 
+  const now = Date.now();
   const needle = q.toLowerCase();
   const filtered = devices.filter((d) => {
     if (q && !(d.hostname.toLowerCase().includes(needle) || (d.description || '').toLowerCase().includes(needle) || (d.logged_in_user || '').toLowerCase().includes(needle) || d.tags.some((tag) => tag.includes(needle)))) return false;
     if (userF === 'with' && !d.logged_in_user) return false;
     if (userF === 'none' && d.logged_in_user) return false;
-    if (!matchesRebootFilter(d, rebootF)) return false;
+    if (!matchesRebootFilter(d, rebootF, now)) return false;
     if (osF !== 'all' && window.osFamily(d.os) !== osF) return false;
     if (statusF !== 'all' && d.status !== statusF) return false;
     // The role policy assignments filter on; "none" finds the devices that
@@ -191,7 +201,9 @@ function DevicesScreen({ navigate }) {
     hostname: (d) => d.hostname, description: (d) => d.description || '', os: (d) => window.osLabel(d.os),
     client: (d) => clientName(d.site_id).replace('—', ''), site: (d) => siteName(d.site_id).replace('—', ''),
     department: (d) => departmentName(d.group_id).replace('—', ''),
-    user: (d) => d.logged_in_user || '', reboot: (d) => rebootPresentation(d).state, status: (d) => d.status, last_seen: (d) => d.last_seen || '',
+    user: (d) => d.logged_in_user || '',
+    reboot: (d) => { const s = rebootPresentation(d, now).state; return s === 'required' ? '3' : s === 'unknown' ? '2' : '1'; },
+    status: (d) => d.status, last_seen: (d) => d.last_seen || '',
     last_boot: (d) => d.last_boot_at || '',
   };
   sortDevices(filtered, sortValue[sort.key] || sortValue.hostname, sort.dir);
@@ -591,7 +603,7 @@ function DeviceDetail({ id, onClose, navigate, sites, clients }) {
   const toast = useToast();
   const [tab, setTab] = useState('inventory');
   useEffect(() => { setTab('inventory'); }, [id]);
-  const devQ = useQuery([id, 'dev'], () => id ? api.getDevice(id) : Promise.resolve(null), { invalidateOn: ['devices'] });
+  const devQ = useQuery([id, 'dev'], () => id ? api.getDevice(id) : Promise.resolve(null), { invalidateOn: ['devices'], poll: 15000 });
   const d = devQ.data;
   const cfgQ = useQuery(['config'], () => api.getConfig(), {});
   const rustdeskEnabled = !!cfgQ.data?.remote?.rustdesk_enabled;
@@ -2731,3 +2743,4 @@ window.DevicePatches = DevicePatches;
 window.RemoteViewer = RemoteViewer;
 
 window.RebootStatusBadge = RebootStatusBadge;
+window.rebootPresentation = rebootPresentation;

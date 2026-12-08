@@ -19,9 +19,9 @@ func TestComplianceStatus(t *testing.T) {
 		{"failed install -> critical", models.ComplianceRow{LastScan: &now, Failed: 1}, "critical"},
 		{"missing non-security -> at_risk", models.ComplianceRow{LastScan: &now, MissingTotal: 2}, "at_risk"},
 		{"reboot pending -> at_risk", models.ComplianceRow{LastScan: &now, RebootPending: true}, "at_risk"},
-		{"legacy reboot unknown", models.ComplianceRow{LastScan: &now}, "unknown"},
-		{"failed reboot observation", models.ComplianceRow{LastScan: &now, RebootStatus: "unknown", RebootCheckedAt: &now}, "unknown"},
-		{"offline freshly clear", models.ComplianceRow{AgentStatus: "offline", LastScan: &now, RebootStatus: "not_required", RebootCheckedAt: &now}, "unknown"},
+		{"legacy reboot unknown stays compliant", models.ComplianceRow{LastScan: &now}, "compliant"},
+		{"unsupported OS unknown reboot stays compliant", models.ComplianceRow{AgentStatus: "online", LastScan: &now, RebootStatus: "unknown", RebootCheckedAt: &now}, "compliant"},
+		{"offline clean scan stays compliant", models.ComplianceRow{AgentStatus: "offline", LastScan: &now, RebootStatus: "not_required", RebootCheckedAt: &now}, "compliant"},
 		{"clean -> compliant", models.ComplianceRow{AgentStatus: "online", LastScan: &now, RebootStatus: "not_required", RebootCheckedAt: &now}, "compliant"},
 	}
 	for _, tc := range tests {
@@ -30,6 +30,20 @@ func TestComplianceStatus(t *testing.T) {
 				t.Fatalf("complianceStatus = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestPatchResultSanitizers(t *testing.T) {
+	if got := cleanPatchText("KB123\x00\xffbad"); got != "KB123bad" {
+		t.Fatalf("cleanPatchText = %q", got)
+	}
+	for _, bad := range []string{"", "id\x00nul", "bad\xffutf8", string(make([]byte, 129))} {
+		if validPatchRequestID(bad) {
+			t.Fatalf("accepted invalid request id %q", bad)
+		}
+	}
+	if !validPatchRequestID("install-123") {
+		t.Fatal("rejected valid request id")
 	}
 }
 

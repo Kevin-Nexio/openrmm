@@ -10,7 +10,7 @@ import (
 
 func collectRebootStatus() *protocol.RebootStatus {
 	return rebootStatusWindows(func(path, value string) (bool, error) {
-		key, err := registry.OpenKey(registry.LOCAL_MACHINE, path, registry.QUERY_VALUE)
+		key, err := registry.OpenKey(registry.LOCAL_MACHINE, path, registry.QUERY_VALUE|registry.WOW64_64KEY)
 		if errors.Is(err, registry.ErrNotExist) {
 			return false, nil
 		}

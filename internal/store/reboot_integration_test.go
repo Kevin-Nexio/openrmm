@@ -153,6 +153,9 @@ func TestRebootPatchSourcesAndSingleAutomaticEpisode(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if err = st.RecordPatchInstallRequest(ctx, a.ID, "install-A"); err != nil {
+				t.Fatal(err)
+			}
 			if err = st.ApplyPatchResult(ctx, a.ID, &protocol.PatchResultMsg{RequestID: "install-A", RebootRequired: true}); err != nil {
 				t.Fatal(err)
 			}
@@ -213,6 +216,9 @@ func TestRebootPatchSourcesAndSingleAutomaticEpisode(t *testing.T) {
 			// macOS/DNF/legacy agents, and keep the original first detection.
 			before, err := st.GetAgent(ctx, a.ID)
 			if err != nil {
+				t.Fatal(err)
+			}
+			if err = st.RecordPatchInstallRequest(ctx, a.ID, "install-B"); err != nil {
 				t.Fatal(err)
 			}
 			if err = st.ApplyPatchResult(ctx, a.ID, &protocol.PatchResultMsg{RequestID: "install-B", RebootRequired: true}); err != nil {
@@ -374,35 +380,62 @@ func TestRebootPatchReplayCannotResurrectClearedRequirement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	dispatchAndApply := func(id string) {
+		t.Helper()
+		if err := st.RecordPatchInstallRequest(ctx, a.ID, id); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.ApplyPatchResult(ctx, a.ID, &protocol.PatchResultMsg{RequestID: id, RebootRequired: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	apply := func(id string) {
 		t.Helper()
 		if err := st.ApplyPatchResult(ctx, a.ID, &protocol.PatchResultMsg{RequestID: id, RebootRequired: true}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	apply("A")
-	apply("B")
+	dispatchAndApply("A")
+	dispatchAndApply("B")
 	if err = st.ObserveReboot(ctx, a.ID, &protocol.RebootStatus{Status: "not_required"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{"A", "B", "A"} {
+	// Unsolicited/forged request IDs and replays must neither resurrect pending
+	// nor insert unbounded rows into agent_reboot_patch_results.
+	for _, id := range []string{"A", "B", "A", "forged-unsolicited", "forged\x00nul"} {
 		apply(id)
 		a, err = st.GetAgent(ctx, a.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if a.RebootPending || a.RebootPendingSince != nil {
-			t.Fatalf("replay %s resurrected pending", id)
+			t.Fatalf("replay or forgery %q resurrected pending", id)
 		}
+	}
+	// A non-reboot result must also consume its dispatched request ID so it
+	// cannot be replayed later with RebootRequired=true.
+	if err = st.RecordPatchInstallRequest(ctx, a.ID, "no-reboot"); err != nil {
+		t.Fatal(err)
+	}
+	if err = st.ApplyPatchResult(ctx, a.ID, &protocol.PatchResultMsg{RequestID: "no-reboot", RebootRequired: false}); err != nil {
+		t.Fatal(err)
+	}
+	apply("no-reboot")
+	a, err = st.GetAgent(ctx, a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.RebootPending {
+		t.Fatal("consumed non-reboot request ID resurrected pending")
 	}
 	var count int
 	if err = st.pool.QueryRow(ctx, `SELECT count(*) FROM agent_reboot_patch_results WHERE agent_id=$1`, a.ID).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
-	if count != 2 {
-		t.Fatalf("identities not durable/deduplicated: %d", count)
+	if count != 3 {
+		t.Fatalf("identities not bounded/deduplicated: %d", count)
 	}
-	apply("C")
+	dispatchAndApply("C")
 	if _, err = st.ClaimAutomaticRebootRequest(ctx, a.ID); err != nil {
 		t.Fatalf("new result after clear: %v", err)
 	}
@@ -411,6 +444,53 @@ func TestRebootPatchReplayCannotResurrectClearedRequirement(t *testing.T) {
 	}
 	if err = st.pool.QueryRow(ctx, `SELECT count(*) FROM agent_reboot_patch_results WHERE agent_id=$1`, a.ID).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("result identities must cascade with device: %d %v", count, err)
+	}
+}
+
+func TestRebootBootChangeClearsPatchOnlyPendingOnUnknownOS(t *testing.T) {
+	url := os.Getenv("RMM_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("RMM_TEST_DATABASE_URL is not set")
+	}
+	ctx := context.Background()
+	st := newMigrationTestStore(t, url)
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	a, err := st.CreateAgent(ctx, "dnf-or-macos", "darwin", "arm64", "0.13.0", "hash-boot", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = st.ObserveReboot(ctx, a.ID, &protocol.RebootStatus{Status: protocol.RebootUnknown, BootID: "boot-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = st.RecordPatchInstallRequest(ctx, a.ID, "patch-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err = st.ApplyPatchResult(ctx, a.ID, &protocol.PatchResultMsg{RequestID: "patch-1", RebootRequired: true}); err != nil {
+		t.Fatal(err)
+	}
+	// Same boot keeps patch-derived pending set.
+	if err = st.ObserveReboot(ctx, a.ID, &protocol.RebootStatus{Status: protocol.RebootUnknown, BootID: "boot-1"}); err != nil {
+		t.Fatal(err)
+	}
+	a, err = st.GetAgent(ctx, a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !a.RebootPending {
+		t.Fatal("same boot cleared patch-derived pending")
+	}
+	// Observed boot change clears patch-only pending on platforms that cannot report not_required.
+	if err = st.ObserveReboot(ctx, a.ID, &protocol.RebootStatus{Status: protocol.RebootUnknown, BootID: "boot-2"}); err != nil {
+		t.Fatal(err)
+	}
+	a, err = st.GetAgent(ctx, a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.RebootPending || a.RebootPendingSince != nil || a.RebootObservedAt == nil {
+		t.Fatalf("boot change did not clear patch-only pending: %+v", a)
 	}
 }
 

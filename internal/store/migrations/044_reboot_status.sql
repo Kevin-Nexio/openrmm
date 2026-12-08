@@ -16,12 +16,19 @@ ALTER TABLE agents ADD COLUMN reboot_patch_required_at TIMESTAMPTZ;
 UPDATE agents SET reboot_patch_required=TRUE,
  reboot_patch_required_at=COALESCE(reboot_pending_since, now()) WHERE reboot_pending;
 
--- Keep result identities after a clear: delayed A-B-A delivery must not create
--- another reboot generation. Empty IDs share one conservative lifetime slot.
+-- Track server-dispatched install request IDs and consumed reboot results:
+-- unsolicited agent IDs cannot grow the table or forge reboot generations, and
+-- delayed A-B-A replays cannot resurrect a cleared flag. Empty IDs share one
+-- conservative lifetime slot per agent.
 CREATE TABLE agent_reboot_patch_results (
  agent_id UUID NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
  request_id TEXT NOT NULL CHECK (octet_length(request_id)<=128),
+ dispatched_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+ recorded_at TIMESTAMPTZ,
  PRIMARY KEY (agent_id, request_id)
 );
-INSERT INTO agent_reboot_patch_results (agent_id,request_id)
- SELECT id,'' FROM agents WHERE reboot_pending;
+CREATE INDEX idx_agent_reboot_patch_results_retention
+ ON agent_reboot_patch_results (COALESCE(recorded_at, dispatched_at))
+ WHERE request_id <> '';
+INSERT INTO agent_reboot_patch_results (agent_id,request_id,recorded_at)
+ SELECT id,'',now() FROM agents WHERE reboot_pending;
