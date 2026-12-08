@@ -52,7 +52,8 @@ queuing them behind a potentially long installation or reboot operation.
 Device patch responses and compliance rows include `scan_state`. It contains
 `request_id`, `refresh_metadata`, `status`, `last_attempt`, `deadline`,
 `last_success`, `last_metadata_refresh`, `scan_mode`, `error_code`,
-`consecutive_failures` and `freshness`. All times come from the server. The
+`consecutive_failures` and `freshness`. All times come from the database
+clock, and deadlines and freshness are judged against that same clock. The
 historical `last_metadata_refresh` records the last successful explicitly
 refreshed catalog; it does not certify a later cached scan. No file modification
 time is treated as proof of freshness. `agents.last_patch_scan` remains the last
@@ -89,12 +90,16 @@ The agent's mutex continues to prevent simultaneous native operations.
 
 The protocol adds optional `request_id` and `refresh_metadata` fields to
 `patch_scan`, and optional `request_id`, `scan_mode` and `error_code` fields to
-`patch_report`. Empty requests and older reports still decode. A missing ID
-cannot complete tracked pending work, especially an explicitly fresh request.
-Old, duplicate and expired IDs cannot replace inventory or clear a newer request.
-Unsolicited legacy reports outside pending work are merged without claiming
-freshness. Upgrade both server and agents to use tracked scans: an older agent
-that cannot echo IDs can leave a request pending until its timeout. The console
+`patch_report`. Empty requests and older reports still decode. Old, duplicate
+and expired IDs cannot replace inventory or clear a newer request. An agent
+older than request IDs scans only when asked and never echoes the ID, so a
+report without an ID that arrives while a request is pending is the answer to
+that request: it completes it as a `legacy` scan (or fails it, keeping the
+attempt time for backoff), merges findings conservatively and never claims
+freshness, even when a refresh was asked for. Older agents therefore keep their
+inventory current and do not fall into timeout backoff. Current agents always
+echo the ID. Unsolicited legacy reports outside pending work are merged the same
+way. Upgrade agents to get cached, refreshed and native provenance. The console
 handles older APIs with missing state fields as unknown freshness.
 
 ## Explicit APT metadata refresh

@@ -176,7 +176,7 @@ func TestPatchFailurePreservesEveryRowAndApproval(t *testing.T) {
 	}
 }
 
-func TestPatchScanIgnoresStaleDuplicateAndLegacyReports(t *testing.T) {
+func TestPatchScanIgnoresStaleAndDuplicateReports(t *testing.T) {
 	f := newScanFixture(t)
 	old := f.reserve(t, true)
 	f.report(t, old, protocol.PatchScanRefreshed, "", protocol.PatchItem{Identifier: "security", Classification: protocol.PatchSecurity})
@@ -189,13 +189,57 @@ func TestPatchScanIgnoresStaleDuplicateAndLegacyReports(t *testing.T) {
 	current := f.reserve(t, true)
 	pending := f.state(t)
 	f.report(t, old, protocol.PatchScanRefreshed, "timeout")
-	f.report(t, "", protocol.PatchScanRefreshed, "", protocol.PatchItem{Identifier: "legacy"})
 	if !reflect.DeepEqual(before, f.inventory(t)) || !reflect.DeepEqual(pending, f.state(t)) {
-		t.Fatal("old or legacy report consumed current request")
+		t.Fatal("old report consumed current request")
 	}
 	f.report(t, current, protocol.PatchScanRefreshed, "")
 	if len(f.inventory(t)) != 0 || f.state(t).Status != "succeeded" {
 		t.Fatal("matching authoritative report not applied")
+	}
+}
+
+// An agent older than request IDs scans only when asked and never echoes the
+// ID. Its report must answer the pending request, or its inventory would freeze
+// and every scan would count as a timeout.
+func TestLegacyAgentReportAnswersPendingScan(t *testing.T) {
+	f := newScanFixture(t)
+	f.report(t, f.reserve(t, false), protocol.PatchScanNative, "", protocol.PatchItem{Identifier: "resolved-elsewhere"})
+	id := f.reserve(t, true)
+	reserved := f.state(t)
+	f.report(t, "", protocol.PatchScanRefreshed, "", protocol.PatchItem{Identifier: "legacy-finding", Classification: protocol.PatchSecurity})
+	state := f.state(t)
+	if state.Status != "succeeded" || state.ScanMode != protocol.PatchScanLegacy || state.Freshness != "unverified" ||
+		state.ConsecutiveFailures != 0 || state.ErrorCode != "" || state.Deadline != nil ||
+		!state.LastAttempt.Equal(*reserved.LastAttempt) || state.LastMetadataRefresh != nil {
+		t.Fatalf("legacy answer: %+v", state)
+	}
+	ids := map[string]bool{}
+	for _, p := range f.inventory(t) {
+		ids[p.Identifier] = true
+	}
+	if !ids["legacy-finding"] || !ids["resolved-elsewhere"] {
+		t.Fatalf("a legacy report adds findings and, being unverified, removes none: %v", ids)
+	}
+	if row := f.compliance(t); row.Status != "critical" || row.LastScan == nil {
+		t.Fatalf("legacy finding missing from compliance: %+v", row)
+	}
+	// The answered request is closed: its ID can no longer change anything.
+	f.report(t, id, protocol.PatchScanRefreshed, "")
+	if after := f.state(t); after.ScanMode != protocol.PatchScanLegacy || len(f.inventory(t)) != 2 {
+		t.Fatalf("closed request reopened: %+v", after)
+	}
+	// A legacy failure answers its request too, keeping the attempt time for backoff.
+	f.reserve(t, false)
+	reserved = f.state(t)
+	if err := f.st.UpsertPatchReport(f.ctx, f.agent, &protocol.PatchReportMsg{OS: "linux", Error: "exit status 100"}); err != nil {
+		t.Fatal(err)
+	}
+	state = f.state(t)
+	if state.Status != "failed" || state.ErrorCode != "scan_failed" || state.ConsecutiveFailures != 1 || !state.LastAttempt.Equal(*reserved.LastAttempt) {
+		t.Fatalf("legacy failure: %+v", state)
+	}
+	if len(f.inventory(t)) != 2 {
+		t.Fatal("legacy failure changed inventory")
 	}
 }
 

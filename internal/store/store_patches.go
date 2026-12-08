@@ -71,24 +71,28 @@ func (s *Store) UpsertPatchReport(ctx context.Context, agentID string, rep *prot
 	if _, err = tx.Exec(ctx, `INSERT INTO agent_patch_scan_state(agent_id) VALUES($1) ON CONFLICT DO NOTHING`, agentID); err != nil {
 		return err
 	}
-	state, err := readPatchScanState(tx.QueryRow(ctx, `SELECT `+patchScanStateCols+` FROM agent_patch_scan_state WHERE agent_id=$1 FOR UPDATE`, agentID))
+	state, dbNow, err := readPatchScanState(tx.QueryRow(ctx, `SELECT `+patchScanStateCols+` FROM agent_patch_scan_state WHERE agent_id=$1 FOR UPDATE`, agentID))
 	if err != nil {
 		return err
 	}
+	live := state.Status == "pending" && state.Deadline != nil && dbNow.Before(*state.Deadline)
 	if rep.RequestID != "" {
 		if state.RequestID != rep.RequestID || state.Status != "pending" {
 			return nil
 		}
-		if state.Deadline == nil || !time.Now().Before(*state.Deadline) {
+		if !live {
 			if _, err = tx.Exec(ctx, `UPDATE agent_patch_scan_state SET status='timed_out',error_code='timeout',deadline=NULL,consecutive_failures=consecutive_failures+1 WHERE agent_id=$1`, agentID); err != nil {
 				return err
 			}
 			return tx.Commit(ctx)
 		}
-	} else if state.Status == "pending" {
-		// Old agents cannot correlate a report, so they cannot complete tracked work.
-		return nil
 	}
+	// An agent older than request IDs scans only when asked and never echoes
+	// the ID, so its report is the answer to the pending request. It completes
+	// that request as a legacy scan: inventory is kept current, freshness is
+	// never claimed, and the agent does not fall into timeout backoff.
+	// Current agents always echo the ID.
+	answersPending := rep.RequestID != "" || live
 	mode := rep.ScanMode
 	if rep.RequestID == "" {
 		mode = protocol.PatchScanLegacy
@@ -110,7 +114,7 @@ func (s *Store) UpsertPatchReport(ctx context.Context, agentID string, rep *prot
 	}
 	if code != "" {
 		if _, err = tx.Exec(ctx, `UPDATE agent_patch_scan_state SET status='failed',deadline=NULL,error_code=$2,scan_mode=$3,
-   last_attempt=CASE WHEN $4='' THEN now() ELSE last_attempt END,consecutive_failures=consecutive_failures+1 WHERE agent_id=$1`, agentID, code, mode, rep.RequestID); err != nil {
+   last_attempt=CASE WHEN $4 THEN last_attempt ELSE now() END,consecutive_failures=consecutive_failures+1 WHERE agent_id=$1`, agentID, code, mode, answersPending); err != nil {
 			return err
 		}
 		return tx.Commit(ctx)
@@ -177,9 +181,9 @@ func (s *Store) UpsertPatchReport(ctx context.Context, agentID string, rep *prot
 		return err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE agent_patch_scan_state SET status='succeeded',deadline=NULL,error_code='',scan_mode=$2,
- last_attempt=CASE WHEN $3='' THEN now() ELSE last_attempt END,last_success=now(),
+ last_attempt=CASE WHEN $3 THEN last_attempt ELSE now() END,last_success=now(),
  last_metadata_refresh=CASE WHEN $2='refreshed' THEN now() ELSE last_metadata_refresh END,
- consecutive_failures=0 WHERE agent_id=$1`, agentID, mode, rep.RequestID); err != nil {
+ consecutive_failures=0 WHERE agent_id=$1`, agentID, mode, answersPending); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -922,7 +926,7 @@ func (s *Store) ComplianceReport(ctx context.Context, f ReportFilter) ([]models.
 		       COUNT(ap.patch_id) FILTER (WHERE ap.status='failed'),
 		       a.status, a.reboot_pending, a.last_patch_scan, a.reboot_status, a.reboot_reason, a.reboot_checked_at,
 		       (a.status = 'online' AND a.reboot_checked_at IS NOT NULL AND a.reboot_checked_at > now() - interval '2 minutes'),
-		       a.reboot_pending_since, a.reboot_requested_at, a.reboot_observed_at, to_jsonb(ps)
+		       a.reboot_pending_since, a.reboot_requested_at, a.reboot_observed_at, to_jsonb(ps), now()
 		FROM agents a` + reportJoins + `
 		LEFT JOIN agent_patch_scan_state ps ON ps.agent_id=a.id
 		LEFT JOIN agent_patches ap ON ap.agent_id = a.id
@@ -939,9 +943,10 @@ func (s *Store) ComplianceReport(ctx context.Context, f ReportFilter) ([]models.
 		var r models.ComplianceRow
 		var rebootFresh bool
 		var stateJSON []byte
+		var dbNow time.Time
 		if err := rows.Scan(&r.AgentID, &r.Hostname, &r.Description, &r.OS, &r.ClientID, &r.SiteID, &r.GroupID, &r.Client, &r.Site, &r.Department,
 			&r.MissingTotal, &r.MissingSec, &r.Approved, &r.Failed, &r.AgentStatus, &r.RebootPending, &r.LastScan,
-			&r.RebootStatus, &r.RebootReason, &r.RebootCheckedAt, &rebootFresh, &r.RebootPendingSince, &r.RebootRequestedAt, &r.RebootObservedAt, &stateJSON); err != nil {
+			&r.RebootStatus, &r.RebootReason, &r.RebootCheckedAt, &rebootFresh, &r.RebootPendingSince, &r.RebootRequestedAt, &r.RebootObservedAt, &stateJSON, &dbNow); err != nil {
 			return nil, err
 		}
 		r.RebootObservationFresh = &rebootFresh
@@ -949,7 +954,7 @@ func (s *Store) ComplianceReport(ctx context.Context, f ReportFilter) ([]models.
 			if err := json.Unmarshal(stateJSON, &r.ScanState); err != nil {
 				return nil, err
 			}
-			r.ScanState.Freshness = models.PatchFreshness(r.ScanState, time.Now())
+			r.ScanState.Freshness = models.PatchFreshness(r.ScanState, dbNow)
 		}
 		r.Status = complianceStatus(r)
 		out = append(out, r)

@@ -13,16 +13,20 @@ import (
 var ErrPatchScanBusy = errors.New("patch scan already pending")
 
 const PatchScanTimeout = 6 * time.Minute
-const patchScanStateCols = `request_id, refresh_metadata, status, last_attempt, deadline, last_success, last_metadata_refresh, scan_mode, error_code, consecutive_failures`
 
-func readPatchScanState(row interface{ Scan(...any) error }) (*models.PatchScanState, error) {
+// The trailing now() is the database clock that wrote every timestamp in the
+// row; deadlines and ages are judged against it, never against this server's.
+const patchScanStateCols = `request_id, refresh_metadata, status, last_attempt, deadline, last_success, last_metadata_refresh, scan_mode, error_code, consecutive_failures, now()`
+
+func readPatchScanState(row interface{ Scan(...any) error }) (*models.PatchScanState, time.Time, error) {
 	s := &models.PatchScanState{}
-	err := row.Scan(&s.RequestID, &s.RefreshMetadata, &s.Status, &s.LastAttempt, &s.Deadline, &s.LastSuccess, &s.LastMetadataRefresh, &s.ScanMode, &s.ErrorCode, &s.ConsecutiveFailures)
+	var dbNow time.Time
+	err := row.Scan(&s.RequestID, &s.RefreshMetadata, &s.Status, &s.LastAttempt, &s.Deadline, &s.LastSuccess, &s.LastMetadataRefresh, &s.ScanMode, &s.ErrorCode, &s.ConsecutiveFailures, &dbNow)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
-	s.Freshness = models.PatchFreshness(s, time.Now())
-	return s, nil
+	s.Freshness = models.PatchFreshness(s, dbNow)
+	return s, dbNow, nil
 }
 
 // ExpirePatchScans releases abandoned requests before polling or scheduling.
@@ -35,7 +39,7 @@ func (s *Store) GetPatchScanState(ctx context.Context, agentID string) (*models.
 	if err := s.ExpirePatchScans(ctx); err != nil {
 		return nil, err
 	}
-	state, err := readPatchScanState(s.pool.QueryRow(ctx, `SELECT `+patchScanStateCols+` FROM agent_patch_scan_state WHERE agent_id=$1`, agentID))
+	state, _, err := readPatchScanState(s.pool.QueryRow(ctx, `SELECT `+patchScanStateCols+` FROM agent_patch_scan_state WHERE agent_id=$1`, agentID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return &models.PatchScanState{Status: "unknown", ScanMode: protocol.PatchScanLegacy, Freshness: "unknown"}, nil
 	}
