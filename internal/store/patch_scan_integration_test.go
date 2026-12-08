@@ -360,6 +360,25 @@ func TestUnverifiedReportsPreserveVersionsMetadataAndInstallResults(t *testing.T
 		}
 	}
 	assertMetadata()
+	// Nor can an unverified report grow the CVE list every device shows for
+	// that catalog entry; it may only fill a list that is still empty.
+	injected := current
+	injected.CVEs = []string{"CVE-2099-0001", "CVE-2099-0002"}
+	for _, cves := range [][]string{nil, {"CVE-2026-55555"}} {
+		if err = f.st.UpsertPatchReport(f.ctx, other.ID, &protocol.PatchReportMsg{OS: "linux", Patches: []protocol.PatchItem{injected, {Identifier: "curl", CVEs: cves}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertMetadata()
+	otherRows, err := f.st.ListAgentPatches(f.ctx, other.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range otherRows {
+		if p.Identifier == "curl" && !reflect.DeepEqual(p.CVEs, []string{"CVE-2026-55555"}) {
+			t.Fatalf("an empty CVE list was not filled: %+v", p)
+		}
+	}
 	f.report(t, f.reserve(t, false), protocol.PatchScanCached, "", stale)
 	assertMetadata()
 	f.report(t, "", protocol.PatchScanLegacy, "", stale)

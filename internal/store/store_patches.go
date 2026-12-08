@@ -132,7 +132,7 @@ func (s *Store) UpsertPatchReport(ctx context.Context, agentID string, rep *prot
 			    title=CASE WHEN $9 OR patches.title='' THEN EXCLUDED.title ELSE patches.title END,
                 classification=CASE WHEN NOT $9 AND patches.classification IN ('security','critical') THEN patches.classification ELSE EXCLUDED.classification END,
                 kb=CASE WHEN $9 OR patches.kb='' THEN EXCLUDED.kb ELSE patches.kb END,
-                cves=CASE WHEN $9 THEN EXCLUDED.cves ELSE ARRAY(SELECT DISTINCT unnest(patches.cves || EXCLUDED.cves)) END,
+                cves=CASE WHEN $9 OR cardinality(patches.cves)=0 THEN EXCLUDED.cves ELSE patches.cves END,
                 reboot_required=CASE WHEN $9 THEN EXCLUDED.reboot_required ELSE patches.reboot_required OR EXCLUDED.reboot_required END,
                 last_seen=now()
 			RETURNING id`,
