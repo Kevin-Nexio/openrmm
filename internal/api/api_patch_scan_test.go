@@ -66,6 +66,22 @@ func TestPatchScanAPIOutcomesAndScope(t *testing.T) {
 	if !request.RefreshMetadata || request.RequestID != response.RequestID {
 		t.Fatalf("wire request: %+v", request)
 	}
+	auditDetail := func() map[string]any {
+		t.Helper()
+		entry := f.audit("patch.scan")
+		if entry == nil {
+			t.Fatal("dispatched scan was not audited")
+		}
+		var detail map[string]any
+		if err := json.Unmarshal(entry.Detail, &detail); err != nil {
+			t.Fatal(err)
+		}
+		return detail
+	}
+	// A refresh runs apt-get update as root on the endpoint: the audit says so.
+	if d := auditDetail(); d["refresh_metadata"] != true || d["hostname"] != "online" {
+		t.Fatalf("device scan audit detail: %v", d)
+	}
 	if rec = f.do(http.MethodPost, "/api/devices/"+online.ID+"/patches/scan", ""); rec.Code != http.StatusConflict {
 		t.Fatalf("busy: %d %s", rec.Code, rec.Body)
 	}
@@ -105,6 +121,9 @@ func TestPatchScanAPIOutcomesAndScope(t *testing.T) {
 		t.Fatalf("fleet: %d %s", rec.Code, rec.Body)
 	}
 	_ = <-outbound
+	if d := auditDetail(); d["refresh_metadata"] != true || d["hostname"] != "online" {
+		t.Fatalf("fleet scan audit detail: %v", d)
+	}
 	rec = f.do(http.MethodPost, "/api/patches/scan", `{"agent_ids":["`+online.ID+`"]}`)
 	_ = json.Unmarshal(rec.Body.Bytes(), &counts)
 	if counts["busy"] != 1 || counts["dispatched"] != 0 {
@@ -212,7 +231,12 @@ func TestPatchScanDistinguishesOfflineFromBackpressure(t *testing.T) {
 	default:
 		t.Fatal("scan accepted without dispatch")
 	}
-	if f.audit("patch.scan") == nil {
+	entry := f.audit("patch.scan")
+	if entry == nil {
 		t.Fatal("dispatched scan was not audited")
+	}
+	var detail map[string]any
+	if err := json.Unmarshal(entry.Detail, &detail); err != nil || detail["refresh_metadata"] != false || detail["hostname"] != "scan-target" {
+		t.Fatalf("cached scan audit detail: %s (%v)", entry.Detail, err)
 	}
 }

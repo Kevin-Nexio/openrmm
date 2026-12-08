@@ -60,8 +60,20 @@ func (s *Server) scanDevicePatches(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	_ = s.store.AddAudit(r.Context(), actorOf(r), "patch.scan", id, s.deviceAuditLabel(r, id))
+	_ = s.store.AddAudit(r.Context(), actorOf(r), "patch.scan", id, s.patchScanAuditDetail(r, id, in.RefreshMetadata))
 	writeJSON(w, http.StatusAccepted, map[string]any{"status": "scanning", "request_id": requestID, "dispatched": 1, "busy": 0, "offline": 0})
+}
+
+// patchScanAuditDetail names the device, as deviceAuditLabel does, and records
+// whether the scan refreshes the package catalog: that runs apt-get update as
+// root on the endpoint, so the audit log says who asked for it.
+func (s *Server) patchScanAuditDetail(r *http.Request, agentID string, refresh bool) []byte {
+	detail := map[string]any{"refresh_metadata": refresh}
+	if a, err := s.store.GetAgent(r.Context(), agentID); err == nil && a != nil {
+		detail["hostname"] = a.Hostname
+	}
+	b, _ := json.Marshal(detail)
+	return b
 }
 
 func (s *Server) installDevicePatches(w http.ResponseWriter, r *http.Request) {
@@ -565,7 +577,7 @@ func (s *Server) scanFleetPatches(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case err == nil:
 			counts["dispatched"]++
-			_ = s.store.AddAudit(r.Context(), actorOf(r), "patch.scan", id, s.deviceAuditLabel(r, id))
+			_ = s.store.AddAudit(r.Context(), actorOf(r), "patch.scan", id, s.patchScanAuditDetail(r, id, in.RefreshMetadata))
 		case errors.Is(err, store.ErrPatchScanBusy):
 			counts["busy"]++
 		case errors.Is(err, patches.ErrOffline):
