@@ -93,7 +93,7 @@ var editToolDefs = []Tool{
 	editToolDef("propose_check_edit", "check", "name, config, warn_threshold, err_threshold, interval_sec, failure_count, recovery_count, hysteresis, cooldown_sec, timeout_sec, timeout_policy (count or ignore), enabled",
 		`"attach":{"type":"array","maxItems":50,"description":"policies or devices to apply it to as well","items":`+attachmentItems+`},
 		"detach":{"type":"array","maxItems":50,"description":"policies or devices to take it off","items":`+attachmentItems+`}`),
-	editToolDef("propose_task_edit", "scheduled task", "name, script_id, shell, script, schedule_kind, interval_sec, run_at_minute, days_of_week, run_at_minutes, timezone, enabled",
+	editToolDef("propose_task_edit", "scheduled task", "name, script_id, shell, script, schedule_kind, interval_sec, run_at_minute, days_of_week, run_at_minutes, timezone, timeout_sec, enabled",
 		`"attach":{"type":"array","maxItems":50,"items":`+attachmentItems+`},
 		"detach":{"type":"array","maxItems":50,"items":`+attachmentItems+`}`),
 	editToolDef("propose_policy_edit", "policy", "name, description, and enabled only to switch it off (switching it on goes through its activation review)",
@@ -378,6 +378,11 @@ func validateEditedObject(kind string, object map[string]any, fields map[string]
 		var t models.Task
 		if err := decode(&t); err != nil {
 			return err
+		}
+		if _, set := fields["timeout_sec"]; set {
+			if err := models.ValidateJobTimeout(t.TimeoutSec); err != nil {
+				return err
+			}
 		}
 		if t.ScheduleKind == "" {
 			t.ScheduleKind = models.ScheduleInterval

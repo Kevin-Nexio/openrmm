@@ -186,6 +186,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    # The jobs after this one take its artifact by ID, not by name: see sbom.
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     env:
       RMM_UPDATE_PUBLIC_KEY: ${{ secrets.RMM_UPDATE_PUBLIC_KEY }}
     steps:
@@ -207,7 +210,8 @@ jobs:
           make dist-clean
           make VERSION="${GITHUB_REF_NAME}" agent-dist
           make remote-dist
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: portable-binaries
           path: |
@@ -228,6 +232,9 @@ jobs:
     # left with no remote module at all.
     runs-on: macos-15
     timeout-minutes: 30
+    # The jobs after this one take its artifact by ID, not by name: see sbom.
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     # The certificate and its password reach only the step that imports them;
     # the job itself only learns whether an identity exists.
     env:
@@ -368,7 +375,8 @@ jobs:
       - name: Remove the signing keychain
         if: always() && env.HAS_APPLE_SIGNING == 'true'
         run: security delete-keychain "$RUNNER_TEMP/openrmm-signing.keychain-db" || true
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-sidecar
           # fail on a missing file: an absent ad-hoc archive would publish a
@@ -382,9 +390,52 @@ jobs:
             rmm-remote-darwin-amd64.app.tar.gz
             rmm-remote-darwin-amd64.adhoc.app.tar.gz
 
+  # Syft, which writes the SBOM, is a program download-syft fetches when the
+  # job runs, so a compromised Syft release runs as whichever job calls it.
+  # That is this job, with no environment, no secrets and a read-only token,
+  # and not publish, where it would run beside the signing keys and the job's
+  # OIDC token. It could still rewrite this run's artifacts, so publish takes
+  # the binaries by the IDs they were uploaded under (an artifact deleted and
+  # uploaded again under its name has another ID and is not found), and takes
+  # from this job only one file named SBOM.spdx.json that parses as SPDX.
+  sbom:
+    name: SBOM
+    needs: [portable, macos-sidecar]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.portable.outputs.artifact-id }}
+          path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.macos-sidecar.outputs.artifact-id }}
+          path: release
+      # What publish puts in the release, less the SBOM itself, SHA256SUMS
+      # and the signatures.
+      - name: Assemble the release files
+        run: cp deploy/public/install.sh deploy/public/install.ps1 deploy/public/uninstall.sh LICENSE THIRD_PARTY_NOTICES release/
+      - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+      - name: Generate SBOM
+        run: syft dir:release -o spdx-json=SBOM.spdx.json
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: SBOM.spdx.json
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: Sign, attest and publish
-    needs: [portable, macos-sidecar]
+    needs: [portable, macos-sidecar, sbom]
     runs-on: ubuntu-latest
     # Gates the only job that reads the private signing key behind a protected
     # GitHub Environment. Configure "release" with required reviewers and a branch
@@ -394,6 +445,9 @@ jobs:
       contents: write
       id-token: write
       attestations: write
+    # artifacts-image takes the signed release by this ID.
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     env:
       RMM_UPDATE_PUBLIC_KEY: ${{ secrets.RMM_UPDATE_PUBLIC_KEY }}
       RMM_MANIFEST_PUBLIC_KEY: ${{ secrets.RMM_MANIFEST_PUBLIC_KEY }}
@@ -412,27 +466,53 @@ jobs:
           # run code (tests, npm packages, actions) that the release, its build
           # and its signing key need not trust.
           cache: false
+      # By the IDs they were uploaded under: see the sbom job.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: '*-binaries'
+          artifact-ids: ${{ needs.portable.outputs.artifact-id }}
           path: release
-          merge-multiple: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: 'macos-sidecar'
+          artifact-ids: ${{ needs.macos-sidecar.outputs.artifact-id }}
           path: release
-          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sbom.outputs.artifact-id }}
+          path: ${{ runner.temp }}/sbom
       - name: Assemble unsigned release
         run: |
           test -n "$RMM_UPDATE_PUBLIC_KEY"
           cp deploy/public/install.sh deploy/public/install.ps1 deploy/public/uninstall.sh release/
           cp LICENSE THIRD_PARTY_NOTICES release/
           go build -buildvcs=false -o rmm-sign ./cmd/rmm-sign
-      - uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
-      - name: Generate SBOM and checksums
+      # The sbom job ran a downloaded program: take one regular file, by its
+      # name, bounded in size (a real release SBOM is ~200 KB; this also goes
+      # into openrmm-artifacts), and only if it parses as an SPDX document.
+      - name: Take the SBOM
         run: |
-          syft dir:release -o spdx-json=release/SBOM.spdx.json
-          (cd release && sha256sum rmm-agent-* rmm-remote-* install.sh install.ps1 uninstall.sh SBOM.spdx.json > SHA256SUMS)
+          sbom="$RUNNER_TEMP/sbom"
+          test "$(find "$sbom" -mindepth 1 | wc -l)" -eq 1
+          test -f "$sbom/SBOM.spdx.json"
+          test ! -L "$sbom/SBOM.spdx.json"
+          size="$(wc -c < "$sbom/SBOM.spdx.json")"
+          test "$size" -gt 0 -a "$size" -le 10485760
+          python3 -c '
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              doc = json.load(f)
+          ok = (
+              isinstance(doc, dict)
+              and isinstance(doc.get("spdxVersion"), str)
+              and doc["spdxVersion"].startswith("SPDX-")
+              and doc.get("SPDXID") == "SPDXRef-DOCUMENT"
+              and doc.get("dataLicense") == "CC0-1.0"
+              and isinstance(doc.get("packages"), list)
+          )
+          sys.exit(0 if ok else "not an SPDX document")
+          ' "$sbom/SBOM.spdx.json"
+          cp "$sbom/SBOM.spdx.json" release/
+      - name: Checksums
+        run: (cd release && sha256sum rmm-agent-* rmm-remote-* install.sh install.ps1 uninstall.sh SBOM.spdx.json > SHA256SUMS)
       # Two signatures on the manifest: Ed25519 (with every artifact), and ECDSA
       # P-256, which a stock macOS (LibreSSL) and OpenSSL 1.1 can check where
       # they cannot check Ed25519. install.sh takes whichever the host can.
@@ -461,19 +541,42 @@ jobs:
       # own release notice was all anyone saw, on the page and on Discord.
       - name: Release notes from the CHANGELOG
         run: python3 .github/scripts/release-announcement.py notes "${GITHUB_REF_NAME#v}" > "$RUNNER_TEMP/release-notes.md"
-      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
-        with:
-          fail_on_unmatched_files: true
-          files: release/*
-          body_path: ${{ runner.temp }}/release-notes.md
       # Handed to the artifacts-image job below, which has registry access and
       # no signing key. The files are already signed; that job only packages them.
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: signed-release
           path: release/*
           if-no-files-found: error
           retention-days: 7
+      # Uses the runner's preinstalled gh CLI rather than a third-party release
+      # action so publish runs zero third-party actions beside the signing keys
+      # and OIDC token. Handles re-runs by updating an existing release and
+      # clobbering its assets.
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(release/*)
+          test "${#files[@]}" -gt 0
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            args=(
+              "$GITHUB_REF_NAME" "${files[@]}"
+              --repo "$GITHUB_REPOSITORY"
+              --title "$GITHUB_REF_NAME"
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+              --verify-tag
+            )
+            case "$GITHUB_REF_NAME" in *-*) args+=(--prerelease) ;; esac
+            gh release create "${args[@]}"
+          fi
       # The Discord announcement: what changed (the CHANGELOG section), how to
       # upgrade, and the link. It replaces GitHub's repository webhook, whose
       # release events (one "edited" per uploaded asset) exhausted Discord's
@@ -509,7 +612,7 @@ jobs:
       # SHA256SUMS and its signature describe.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: signed-release
+          artifact-ids: ${{ needs.publish.outputs.artifact-id }}
           path: deploy/public
       - name: Every binary arrives with its signature
         run: |

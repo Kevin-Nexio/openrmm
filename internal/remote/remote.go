@@ -414,7 +414,7 @@ func (p *meshProvider) StartSession(ctx context.Context, agent *models.Agent, cr
 	case byHostname && !hostnameAllowed:
 		return nil, fmt.Errorf("this device has no linked MeshCentral node, and opening by hostname needs access to every device or a MeshCentral account of your own: ask an administrator to link its node")
 	case byHostname:
-		name, err := meshDeviceName(agent.Hostname)
+		name, err := meshDeviceName(meshLookupHostname(agent))
 		if err != nil {
 			return nil, err
 		}
@@ -560,4 +560,16 @@ func (p *rustdeskProvider) StartSession(ctx context.Context, agent *models.Agent
 		return nil, err
 	}
 	return rs, nil
+}
+
+// meshLookupHostname is the name a device is looked up by in MeshCentral: the
+// hostname its OS reports. MeshCentral's own agent names the computer from the
+// OS too, so the lookup does not follow devices.macos_name, which may show a
+// Mac by its Computer Name instead. A device not seen since migration 046 has
+// only the hostname it was shown by.
+func meshLookupHostname(agent *models.Agent) string {
+	if agent.ReportedHostname != "" {
+		return agent.ReportedHostname
+	}
+	return agent.Hostname
 }

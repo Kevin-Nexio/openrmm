@@ -178,6 +178,24 @@ chronologically; empty values stay last in either direction. Row actions stay
 attached to the displayed device. The report API adds `description` to each
 row without changing existing fields or the caller’s access scope.
 
+The Organization view groups devices by their existing Client, Site and
+Department IDs. Sites show a Department level when at least one device in that
+site belongs to a department; sites with no departments list their devices
+directly under the site. The tree starts expanded when authorized organization
+metadata is available. List view remains available; the choice is stored per
+signed-in user and screen in this browser. No organization hierarchy or
+department assignment is changed.
+
+Column sorts apply within each branch in the tree; client, site and department
+branches sort by name, then ID, with unassigned and unavailable groups last.
+Counts reflect only authorized devices matching the current filters. Searching a
+hostname, description, client, site or department temporarily opens matching
+branches; clearing search restores manual expansion. Polling keeps the current
+expansion and selected device. Scan all includes every filtered device, even
+inside collapsed branches. The report adds `client_id`, `site_id` and `group_id`
+without changing its access scope. Devices uses a neutral list when the viewer
+lacks `clients.view` or organization metadata is unavailable.
+
 ## OS reboot observations
 
 Building on the patch/reboot workflow in PR #35 and pending-reboot alerts in
@@ -193,7 +211,7 @@ Linux checks `/var/run/reboot-required` (without following symlinks or blocking 
 
 The Devices list has a sortable restart-status column and filters; its detail shows the reason, first detection, last check, and request and observed boot-change times. Observation freshness (`reboot_observation_fresh`) is evaluated server-side against the database clock so browser clock skew cannot misclassify live state. An observation older than two minutes, an offline or revoked device, or an unknown check cannot display a healthy restart-status badge. A retained positive flag remains visible as last known required. Patch compliance status remains `compliant` when a scanned device has zero missing patches and no confirmed `reboot_pending` flag, while still exposing the device's reboot observation status and freshness.
 
-Sending a reboot command records a request and never clears `reboot_pending`. Concurrent or repeated manual requests are rejected for 15 minutes (HTTP 409). A failed queue delivery restores the previous request state so it can be retried. The active native remote-session guard checks both the in-memory live relay viewer registry (protecting sessions for their full lifetime beyond the 2-minute pairing ticket TTL) and pending pairing tickets; manual `force:true` overrides are recorded in the audit log. Automatic policy reboots require either a positive OS observation received within the last two minutes or an explicit patch-installation result requiring reboot. This patch source preserves support for macOS, DNF and older agents without inventing an OS observation or freshness timestamp. Migration 044 preserves existing patch-derived pending flags; unknown observations retain that source until a conclusive `not_required` observation arrives or, for patch-only pending flags on platforms that cannot report OS `not_required` (such as non-Debian Linux and macOS), until a changed boot identity is observed.
+Sending a reboot command records a request and never clears `reboot_pending`. Concurrent or repeated manual requests are rejected for 15 minutes (HTTP 409). A failed queue delivery restores the previous request state so it can be retried. The active native remote-session guard checks both the in-memory live relay viewer registry (protecting sessions for their full lifetime beyond the 2-minute pairing ticket TTL) and pending pairing tickets; manual `force:true` overrides are recorded in the audit log. Automatic policy reboots require either a positive OS observation received within the last two minutes or an explicit patch-installation result requiring reboot. This patch source preserves support for macOS, DNF and older agents without inventing an OS observation or freshness timestamp. Migration 048 preserves existing patch-derived pending flags; unknown observations retain that source until a conclusive `not_required` observation arrives or, for patch-only pending flags on platforms that cannot report OS `not_required` (such as non-Debian Linux and macOS), until a changed boot identity is observed.
 
 Automatic delivery is limited to one request per OS pending episode or distinct server-dispatched patch-installation result, even after 15 minutes or a changed boot identity. A persistent marker cannot cause an endless automatic reboot cycle. An operator may explicitly retry after the 15-minute cooldown. A conclusive clear followed by a new requirement starts a new OS episode. A new server-dispatched patch-installation request ID also starts a new eligible generation, without resetting the original first-detected pending time. Server-dispatched request IDs are recorded before dispatch and consumed once when the install result arrives (even when `reboot_required` is false), preventing unsolicited agent IDs from growing storage or forging reboot generations and preventing delayed A-B-A replays from reopening eligibility or resurrecting a cleared flag. Expired non-empty request records are pruned with monitoring retention. Empty IDs from legacy agents share one conservative lifetime slot per agent; they never produce a new generation on each replay. The existing window, cooldown and active-session guards still apply. Reboot-pending alerts continue using the retained flag and first-detected time.
 

@@ -961,6 +961,7 @@ function TaskReview({ task, target, scriptName }) {
     <div className="space-y-2">
       <ReviewRow label={t('review.target')}>{target || '—'}</ReviewRow>
       <ReviewRow label={t('review.schedule')}>{taskSchedule(task)}</ReviewRow>
+      <ReviewRow label={t('review.timeout')}>{fmtDuration(task.timeout_sec || 600)}</ReviewRow>
       {task.proposed_by && <ReviewRow label={t('review.proposedByLabel')}>{task.proposed_by}</ReviewRow>}
       {task.script_id
         ? <ReviewRow label={t('review.script')}>{t('review.libraryScript', { name: scriptName || task.script_id })}</ReviewRow>
@@ -1044,7 +1045,7 @@ function TasksScreen() {
                 <tr key={task.id} className="hover:bg-elevated/40 transition">
                   <td className="px-4 py-3"><div className="flex items-center gap-2"><Icon name="tasks" size={15} className="text-muted" /><span className="text-[13px] text-ink font-medium">{task.name}</span>{awaitingReview(task) && <ProposalBadge />}</div></td>
                   <td className="px-3 py-3 hidden md:table-cell text-[12.5px] text-muted"><AppliesTo item={task} devMap={devMap} policies={policiesQ.data?.policies || []} /></td>
-                  <td className="px-3 py-3 text-[12.5px] text-muted flex items-center gap-1.5"><Icon name="clock" size={13} className="text-faint" />{taskSchedule(task)}</td>
+                  <td className="px-3 py-3 text-[12.5px] text-muted flex items-center gap-1.5 flex-wrap"><Icon name="clock" size={13} className="text-faint" />{taskSchedule(task)}{task.timeout_sec && task.timeout_sec !== 600 && <span className="text-[11.5px] text-faint">· {t('jobs.timeoutValue', { duration: fmtDuration(task.timeout_sec) })}</span>}</td>
                   <td className="px-3 py-3 hidden lg:table-cell text-[12px] text-faint">{sc?.name || t('tasks.inline')}</td>
                   <td className="px-3 py-3"><Toggle checked={task.enabled} onChange={() => (!task.enabled && awaitingReview(task) ? setReviewTask(task) : setConfirmToggleTask(task))} disabled={!can('tasks.manage')} /></td>
                   <td className="px-4 py-3 text-right">{can('tasks.manage') && <div className="flex items-center justify-end gap-1">{!awaitingReview(task) && <Button size="sm" variant="ghost" icon="play" onClick={() => askRun(task)}>{t('action.runNow')}</Button>}<Button size="sm" variant="ghost" icon="edit" onClick={() => setEditing(task)}>{t('action.edit')}</Button></div>}</td>
@@ -1094,14 +1095,23 @@ function TaskEditor({ task, onClose, devMap, policies, scripts, defaultPolicyId 
   // A new task starts in this browser's zone; an existing one keeps its own,
   // and one from before zones existed shows as the UTC it runs in.
   const [timezone, setTimezone] = useState(task ? scheduleZone(task.timezone) : browserTimezone());
+  const [timeoutSec, setTimeoutSec] = useState(task?.timeout_sec ?? 600);
   const [enabled, setEnabled] = useState(task?.enabled ?? true);
   const [busy, setBusy] = useState(false);
+  // An AI proposal is switched on through its review in the list, which shows
+  // its script in full. Edited here, it stays off.
+  const pendingReview = awaitingReview(task);
+  // A task that carries its own script (an AI proposal, or one made through
+  // the API) has no saved script to pick. It keeps its script and shell unless
+  // a saved script replaces them; a save without them would empty it.
+  const inline = !scriptId && !!task?.script;
+  const timeoutOk = jobTimeoutValid(timeoutSec);
 
   const save = async () => {
     if (kind === 'weekly' && (daysOfWeek === 0 || times.length === 0)) { toast.error(t('tasks.pickWeekday')); return; }
     setBusy(true);
     const sc = scripts.find((s) => s.id === scriptId);
-    const body = { name: name || t('tasks.defaultName'), script_id: scriptId || undefined, shell: sc?.shell || 'bash', schedule_kind: kind, interval_sec: Number(intervalSec), run_at_minute: Number(minute), days_of_week: kind === 'weekly' ? daysOfWeek : 0, run_at_minutes: kind === 'weekly' ? times : [], timezone, enabled };
+    const body = { name: name || t('tasks.defaultName'), script_id: scriptId || undefined, shell: sc?.shell || (inline && task.shell) || 'bash', ...(inline ? { script: task.script } : {}), schedule_kind: kind, interval_sec: Number(intervalSec), run_at_minute: Number(minute), days_of_week: kind === 'weekly' ? daysOfWeek : 0, run_at_minutes: kind === 'weekly' ? times : [], timezone, enabled, timeout_sec: Number(timeoutSec) };
     try {
       if (task) { await api.updateTask(task.id, body); await syncAttachments('task', task.id, initialAtts, atts); }
       else await api.createTask({ ...body, attachments: atts });
@@ -1124,6 +1134,7 @@ function TaskEditor({ task, onClose, devMap, policies, scripts, defaultPolicyId 
         <Field label={t('checks.applyTo')}><AttachmentsField value={atts} onChange={setAtts} devMap={devMap} policies={policies} /></Field>
         <Field label={t('tasks.col.script')}><Combobox value={scriptId} onChange={setScriptId} placeholder={t('tasks.chooseScript')}
           options={scripts.map((s) => ({ value: s.id, label: s.name }))} /></Field>
+        {inline && <CodeBlock code={task.script} shell={task.shell} maxHeight={180} label={task.shell} />}
         <Field label={t('tasks.schedule')}>
           <div className="flex gap-1 p-0.5 bg-app rounded-lg border border-line2 w-fit mb-2">
             {['interval', 'daily', 'weekly'].map((v) => [v, t('tasks.kind.' + v)]).map(([v, l]) => <button key={v} onClick={() => setKind(v)} className={cx('h-7 px-3 rounded-md text-[12px] font-medium transition', kind === v ? 'bg-elevated text-ink' : 'text-faint hover:text-muted')}>{l}</button>)}
@@ -1157,9 +1168,10 @@ function TaskEditor({ task, onClose, devMap, policies, scripts, defaultPolicyId 
           )}
         </Field>
         {kind !== 'interval' && <Field label={t('schedule.timezone')} hint={t('schedule.timezoneHint')}><TimezoneSelect value={timezone} onChange={setTimezone} /></Field>}
-        <label className="flex items-center gap-2.5"><Toggle checked={enabled} onChange={setEnabled} /><span className="text-[13px] text-ink">{t('checks.enabledLabel')}</span></label>
+        <JobTimeoutField value={timeoutSec} onChange={setTimeoutSec} />
+        <label className="flex items-center gap-2.5"><Toggle checked={enabled} onChange={setEnabled} disabled={pendingReview} /><span className="text-[13px] text-ink">{t('checks.enabledLabel')}</span>{pendingReview && <ProposalBadge />}</label>
       </div>
-      <div className="px-5 py-3.5 border-t border-line flex items-center gap-2">{task && can('tasks.manage') && <Button variant="danger" icon="trash" onClick={del}>{t('action.delete')}</Button>}<div className="flex-1" /><Button variant="ghost" onClick={onClose}>{t('action.cancel')}</Button><Button variant="primary" loading={busy} onClick={save}>{task ? t('tasks.save') : t('tasks.create')}</Button></div>
+      <div className="px-5 py-3.5 border-t border-line flex items-center gap-2">{task && can('tasks.manage') && <Button variant="danger" icon="trash" onClick={del}>{t('action.delete')}</Button>}<div className="flex-1" /><Button variant="ghost" onClick={onClose}>{t('action.cancel')}</Button><Button variant="primary" loading={busy} disabled={!timeoutOk} onClick={save}>{task ? t('tasks.save') : t('tasks.create')}</Button></div>
     </Modal>
     <ConfirmDialog open={confirmDel} onClose={() => setConfirmDel(false)} onConfirm={doDelete} danger title={t('tasks.deletePrompt')} body="" confirmLabel={t('action.delete')} />
     </>

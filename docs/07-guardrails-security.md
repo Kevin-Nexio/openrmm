@@ -329,7 +329,9 @@ silently omitted:
 6. ~~**Agent token rotation and revocation**~~ — **DONE**: revocation fences live
    control/relay attachment; rotation is single-flight and commits on reconnect.
 7. **Output size limits** — the reference agent caps stdout and stderr at 1 MiB
-   each. A server-side cap remains desirable for non-reference agent clients.
+   each, and holds at most 4 MiB of each in memory while a script runs (a job
+   may run for up to 24 hours). A server-side cap remains desirable for
+   non-reference agent clients.
 8. **Single replica / observability** — hub, relay and scheduler are process-local;
    there is no supported HA mode. `/healthz` is liveness only; `/readyz` adds a
    database ping and the token-gated `/metrics` a small snapshot. There is no
@@ -355,7 +357,10 @@ exposes no secrets).
   generic message to the client).
 - `RMM_ADMIN_TOKEN` must be ≥ 32 chars (rejected at startup otherwise).
 - Login runs a dummy bcrypt compare for unknown users (mitigates enumeration).
-- Agent caps job stdout/stderr at 1 MiB each (DoS / DB-bloat guard).
+- Agent caps job stdout/stderr at 1 MiB each (DoS / DB-bloat guard), and holds
+  at most 4 MiB of each in memory while the script runs. Output cut at that
+  limit also loses its last bytes, as many as the longest secret value, so a
+  secret the cut splits is not reported in part.
 - API/MCP request bodies are capped at 1 MiB (`http.MaxBytesReader`), and the
   agent/relay WebSockets cap per-message reads (8 MiB / 32 MiB via
   `SetReadLimit`) — a single peer can't force an unbounded allocation.

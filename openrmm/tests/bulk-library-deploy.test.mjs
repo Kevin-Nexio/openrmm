@@ -33,7 +33,8 @@ function harness({ perms } = {}) {
     tn: (key, n) => key + ':' + n,
     cx: (...v) => v.filter(Boolean).join(' '),
     api: { async createBulkJob(body) { calls.push({ name: 'createBulkJob', body: JSON.parse(JSON.stringify(body)) }); return { count: 2, companies: 1 }; } },
-    ...Object.fromEntries(['Modal', 'Field', 'Select', 'Input', 'Button', 'Icon', 'OsIcon', 'CodeEditor', 'CodeBlock', 'Combobox'].map((n) => [n, n])),
+    jobTimeoutValid: () => true,
+    ...Object.fromEntries(['Modal', 'Field', 'Select', 'Input', 'Button', 'Icon', 'OsIcon', 'CodeEditor', 'CodeBlock', 'Combobox', 'JobTimeoutField'].map((n) => [n, n])),
   };
   vm.createContext(sandbox);
   vm.runInContext(transformSync(source, { loader: 'jsx' }).code, sandbox);

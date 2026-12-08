@@ -45,7 +45,7 @@ func (r *PolicyReview) Seal() {
 	type task struct {
 		ID, Name, Shell, Script, ScheduleKind, Timezone, ProposedBy, ApprovedBy string
 		ScriptID                                                                string
-		IntervalSec, RunAtMinute, DaysOfWeek                                    int
+		IntervalSec, RunAtMinute, DaysOfWeek, TimeoutSec                        int
 		RunAtMinutes                                                            []int
 		Enabled                                                                 bool
 	}
@@ -70,7 +70,7 @@ func (r *PolicyReview) Seal() {
 			scriptID = *t.ScriptID
 		}
 		tasks = append(tasks, task{t.ID, t.Name, t.Shell, t.Script, t.ScheduleKind, t.Timezone, t.ProposedBy, t.ApprovedBy,
-			scriptID, t.IntervalSec, t.RunAtMinute, t.DaysOfWeek, slices.Clone(t.RunAtMinutes), t.Enabled})
+			scriptID, t.IntervalSec, t.RunAtMinute, t.DaysOfWeek, t.TimeoutSec, slices.Clone(t.RunAtMinutes), t.Enabled})
 	}
 	checks := make([]check, 0, len(r.Checks))
 	for _, c := range r.Checks {

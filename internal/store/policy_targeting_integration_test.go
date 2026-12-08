@@ -388,7 +388,7 @@ func TestDeviceCannotRetargetItselfIntegration(t *testing.T) {
 
 	// A Linux machine re-registers as Windows and reports a Windows Server
 	// inventory; a Windows workstation reports itself a server.
-	if err := f.st.RefreshAgentInfo(f.ctx, f.lin, "LIN-1", "windows", "amd64", "0.11.1"); !errors.Is(err, ErrAgentOSChanged) {
+	if err := f.st.RefreshAgentInfo(f.ctx, f.lin, HostnameOnly("LIN-1"), "windows", "amd64", "0.11.1"); !errors.Is(err, ErrAgentOSChanged) {
 		t.Fatalf("an OS change was not reported: %v", err)
 	}
 	server := []byte(`{"os":"windows","platform":"Microsoft Windows Server 2022 Standard","platform_family":"Server"}`)
@@ -410,14 +410,14 @@ func TestDeviceCannotRetargetItselfIntegration(t *testing.T) {
 	}
 
 	// The same OS is not an error, and an OS never recorded is filled in.
-	if err := f.st.RefreshAgentInfo(f.ctx, f.winWS, "WS-1", "windows", "amd64", "0.11.1"); err != nil {
+	if err := f.st.RefreshAgentInfo(f.ctx, f.winWS, HostnameOnly("WS-1"), "windows", "amd64", "0.11.1"); err != nil {
 		t.Fatalf("same OS: %v", err)
 	}
 	blank, err := f.st.CreateAgent(f.ctx, "BLANK", "", "amd64", "0.11.0", "tok-"+uuid.NewString(), &f.site, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.st.RefreshAgentInfo(f.ctx, blank.ID, "BLANK", "windows", "amd64", "0.11.0"); err != nil {
+	if err := f.st.RefreshAgentInfo(f.ctx, blank.ID, HostnameOnly("BLANK"), "windows", "amd64", "0.11.0"); err != nil {
 		t.Fatalf("filling in an OS: %v", err)
 	}
 	// A role is detected once, from the enrolled OS, and only an override moves it.
@@ -440,7 +440,7 @@ func TestDeviceCannotRetargetItselfIntegration(t *testing.T) {
 	if err := f.st.RevokeAgent(f.ctx, f.mac); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.st.RefreshAgentInfo(f.ctx, f.mac, "MAC-1", "windows", "amd64", "0.11.1"); err != nil {
+	if err := f.st.RefreshAgentInfo(f.ctx, f.mac, HostnameOnly("MAC-1"), "windows", "amd64", "0.11.1"); err != nil {
 		t.Fatalf("revoked device: %v", err)
 	}
 }

@@ -44,7 +44,7 @@ import (
 // release whose capabilities this source actually has: the server gates features
 // on this string, so an agent that under-reports is refused work it can do, and
 // one that over-reports is handed work it cannot.
-var agentVersion = "0.13.0"
+var agentVersion = "0.13.2"
 
 type state struct {
 	AgentID               string `json:"agent_id"`
@@ -69,7 +69,10 @@ type agent struct {
 	connMu          sync.Mutex
 	conn            *websocket.Conn
 	running         map[string]context.CancelFunc // job_id -> cancel, for in-flight jobs
-	patchMu         sync.Mutex                    // scan/install/reboot must not overlap
+	// updateHeldSince is when running jobs first held back a self-update
+	// (zero while none is held). See updateHeldByJobs.
+	updateHeldSince time.Time
+	patchMu         sync.Mutex // scan/install/reboot must not overlap
 	checkMu         sync.Mutex
 	runningChecks   map[string]struct{} // execution_id -> running, prevents duplicate dispatch work
 
@@ -385,6 +388,7 @@ func (a *agent) handshake(conn *websocket.Conn) error {
 	a.mu.Unlock()
 	reg := protocol.RegisterReq{
 		Hostname:        hostname,
+		ComputerName:    computerName(),
 		OS:              runtime.GOOS,
 		Arch:            runtime.GOARCH,
 		Version:         agentVersion,
@@ -518,10 +522,25 @@ var runJobScript = runScriptCtx
 // runJobScriptEnv runs a released script with its parameters in the
 // environment. A variable for tests, like runJobScript.
 var runJobScriptEnv = runScriptCtxEnv
+
+// runJobScriptVars runs a script with script variables and secret redaction.
 var runJobScriptVars = runScriptCtxEnvSecrets
 
+// jobTimeout resolves a job's execution timeout (replaceable in tests).
+var jobTimeout = jobExecutionTimeout
+
+func jobExecutionTimeout(timeoutSec int) time.Duration {
+	if timeoutSec < 5 || timeoutSec > 86400 {
+		// Older servers did not send a timeout. Keep the historical 10-minute
+		// limit while bounding malformed values from a compromised controller.
+		return 10 * time.Minute
+	}
+	return time.Duration(timeoutSec) * time.Second
+}
+
 func (a *agent) runJob(job protocol.JobMsg) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	timeout := jobTimeout(job.TimeoutSec)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	// Claiming the id in running and checking it happen under one lock, so two
 	// copies of the same job arriving together cannot both start.
 	a.mu.Lock()
@@ -576,11 +595,17 @@ func (a *agent) runJob(job protocol.JobMsg) {
 			}
 		}
 	default:
-		log.Printf("running job %s (%s)", job.JobID, job.Shell)
+		log.Printf("running job %s (%s, timeout %s)", job.JobID, job.Shell, timeout)
 		exitCode, stdout, stderr = runJobScript(ctx, job.Shell, job.Script)
 	}
-	if ctx.Err() == context.Canceled {
+	switch ctx.Err() {
+	case context.Canceled:
 		stderr = strings.TrimSpace(stderr + "\n[canceled by operator]")
+		if exitCode == 0 {
+			exitCode = -1
+		}
+	case context.DeadlineExceeded:
+		stderr = strings.TrimSpace(stderr + fmt.Sprintf("\n[timed out after %s]", timeout))
 		if exitCode == 0 {
 			exitCode = -1
 		}
@@ -662,9 +687,35 @@ func (a *agent) ackResult(jobID string) {
 }
 
 // startedRetention bounds the start records: a job deleted server-side is never
-// acked, and its record would otherwise stay forever. A week is far past any
-// job's ten-minute limit and any realistic offline spell before a reconnect.
+// acked, and its record would otherwise stay forever. A week is far past the
+// 24-hour job timeout limit and any realistic offline spell before a reconnect.
 const startedRetention = 7 * 24 * time.Hour
+
+// maxUpdateHold is how long running jobs may hold back a self-update: the
+// longest a job may run. A device whose tasks keep it busy around the clock
+// still updates once it has waited that long.
+const maxUpdateHold = 24 * time.Hour
+
+// updateHeldByJobs reports whether running jobs hold back a self-update now.
+// Reloading the agent mid-job would orphan the script and record the job as
+// failed, and a job may now run for hours.
+func (a *agent) updateHeldByJobs(now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.running) == 0 {
+		a.updateHeldSince = time.Time{}
+		return false
+	}
+	if a.updateHeldSince.IsZero() {
+		a.updateHeldSince = now
+	}
+	if now.Sub(a.updateHeldSince) >= maxUpdateHold {
+		log.Printf("update: %d job(s) running, but the update has waited %s; updating", len(a.running), maxUpdateHold)
+		return false
+	}
+	log.Printf("update: deferring self-update while %d job(s) are running", len(a.running))
+	return true
+}
 
 func (a *agent) loadStarted() {
 	b, err := os.ReadFile(a.startedPath)
@@ -1357,36 +1408,97 @@ func runScriptCtxEnvSecrets(ctx context.Context, shell, script string, extraEnv,
 	// A process the script leaves in the background can hold its output open
 	// after the script itself has exited. Stop waiting for it shortly after.
 	cmd.WaitDelay = scriptOutputWait
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := &limitedBuffer{limit: maxJobCaptureBytes}
+	stderr := &limitedBuffer{limit: maxJobCaptureBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	err := cmd.Run()
 	exitCode := 0
+	// Notes the agent adds go after the cut, so a script that printed past the
+	// limit cannot push them out of what is kept.
+	var notes []string
 	if errors.Is(err, exec.ErrWaitDelay) {
 		// The script exited successfully; only its output was still held open.
 		// Its exit status stands, and the note says why the output may be cut.
 		err = nil
-		stderr.WriteString("\n" + scriptOutputHeldNote)
+		notes = append(notes, scriptOutputHeldNote)
 	}
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
 			exitCode = ee.ExitCode()
 		} else {
 			exitCode = -1
-			stderr.WriteString("\n" + err.Error())
+			notes = append(notes, err.Error())
 		}
 	}
-	// Redact only secret values, before truncation and the durable outbox.
-	cleanOut := scriptvars.Redact(decodeShellOutput(shell, stdout.Bytes()), secretValues)
-	cleanErr := scriptvars.Redact(decodeShellOutput(shell, stderr.Bytes()), secretValues)
-	// Cap captured output to avoid DB bloat from runaway scripts.
-	return exitCode,
-		truncateRunes(cleanOut, maxJobOutput),
-		truncateRunes(cleanErr, maxJobOutput)
+	errOut := capturedOutput(shell, stderr, secretValues)
+	for _, note := range notes {
+		errOut += "\n" + note
+	}
+	return exitCode, capturedOutput(shell, stdout, secretValues), errOut
 }
 
-// maxJobOutput bounds stdout/stderr captured per job (1 MiB each).
-const maxJobOutput = 1 << 20
+// capturedOutput decodes what a script printed, redacts its secret values and
+// caps it at maxJobOutput, before any of it reaches the durable outbox.
+func capturedOutput(shell string, b *limitedBuffer, secretValues []string) string {
+	raw := b.buf.Bytes()
+	if b.truncated {
+		// A cut through a character would make the whole capture invalid UTF-8,
+		// and decoding would then read all of it in the code page.
+		raw = dropPartialRune(raw)
+	}
+	text := scriptvars.Redact(decodeShellOutput(shell, raw), secretValues)
+	if b.truncated {
+		// Capture stopped mid-stream, possibly partway through a secret, and
+		// Redact only matches a whole value. Every whole one is masked by now,
+		// so dropping a tail as long as the longest secret takes any partial
+		// one with it. It is the end of output that was cut short anyway.
+		text = dropTail(text, longestSecret(secretValues))
+	}
+	text = truncateRunes(text, maxJobOutput)
+	if b.truncated && !strings.HasSuffix(text, truncatedMark) {
+		text += truncatedMark
+	}
+	return text
+}
+
+func longestSecret(secretValues []string) int {
+	n := 0
+	for _, v := range secretValues {
+		n = max(n, len(v))
+	}
+	return n
+}
+
+const (
+	// maxJobOutput bounds stdout/stderr kept per job (1 MiB each).
+	maxJobOutput = 1 << 20
+	// maxJobCaptureBytes bounds what a running script's output may hold in
+	// memory. Output was capped only after the script exited, and a verbose
+	// script running for hours could exhaust the agent's memory first. Four
+	// times the kept size leaves room for decoding and redaction to shrink it.
+	maxJobCaptureBytes = 4 * maxJobOutput
+)
+
+// limitedBuffer keeps the first limit bytes written to it and drops the rest,
+// while still accepting every write so the script never blocks on a full pipe.
+type limitedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if room := b.limit - b.buf.Len(); room < len(p) {
+		b.truncated = true
+		if room > 0 {
+			b.buf.Write(p[:room])
+		}
+		return len(p), nil
+	}
+	b.buf.Write(p)
+	return len(p), nil
+}
 
 // ---------- monitoring checks ----------
 
@@ -1586,19 +1698,8 @@ func collectInventory() json.RawMessage {
 		data["mem_total_bytes"] = m.Total
 		data["mem_used_percent"] = inventoryPercent(m.UsedPercent)
 	}
-	if parts, err := disk.Partitions(false); err == nil {
-		var disks []map[string]any
-		for _, p := range parts {
-			if u, err := disk.Usage(p.Mountpoint); err == nil {
-				disks = append(disks, map[string]any{
-					"mount":        p.Mountpoint,
-					"fstype":       p.Fstype,
-					"total_bytes":  u.Total,
-					"used_percent": inventoryPercent(u.UsedPercent),
-				})
-			}
-		}
-		data["disks"] = disks
+	if vols, err := storageVolumes(context.Background()); err == nil {
+		data["disks"] = inventoryDisks(vols)
 	}
 	data["hardware"] = collectHardware()
 	data["network_interfaces"] = collectNetwork()

@@ -758,6 +758,9 @@ func (s *Server) getConfig(w http.ResponseWriter, r *http.Request) {
 		"jobs": map[string]any{
 			"allow_unapproved": eff.JobsAllowUnapproved,
 		},
+		"devices": map[string]any{
+			"macos_name": eff.MacOSNameSource,
+		},
 		"server": map[string]any{
 			"version":  serverVersion(s.cfg),
 			"base_url": s.cfg.PublicURL,
@@ -819,7 +822,7 @@ func (s *Server) updateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	before, _ := settings.Effective(r.Context(), s.store, s.cfg)
 	eff, err := settings.Save(r.Context(), s.store, s.cfg, in)
-	if errors.Is(err, settings.ErrRustDeskDefaultDisabled) || errors.Is(err, settings.ErrInvalidRemoteE2EPolicy) {
+	if errors.Is(err, settings.ErrRustDeskDefaultDisabled) || errors.Is(err, settings.ErrInvalidRemoteE2EPolicy) || errors.Is(err, settings.ErrInvalidMacOSName) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -850,6 +853,21 @@ func (s *Server) updateConfig(w http.ResponseWriter, r *http.Request) {
 
 	changed := changedSettings(before, eff, in)
 	_ = s.store.AddAudit(r.Context(), actorOf(r), "config.update", "app_settings", settings.AuditDetail(changed))
+
+	// Every Mac takes the name the option asks for at once, rather than as each
+	// agent reconnects. Done whenever the request carries the option, not only
+	// when it changes, so saving again repairs a rename that failed; the
+	// rename only touches Macs whose shown name differs.
+	if before.MacOSNameSource != eff.MacOSNameSource || strings.TrimSpace(in.Devices.MacOSName) != "" {
+		n, err := s.store.ApplyMacOSNameSource(r.Context(), eff.MacOSNameSource)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "devices.macos_name saved, but renaming the Macs failed (save again to retry): "+err.Error())
+			return
+		}
+		if n > 0 {
+			log.Printf("config: devices.macos_name=%s renamed %d Mac(s)", eff.MacOSNameSource, n)
+		}
+	}
 	s.getConfig(w, r)
 }
 
@@ -892,6 +910,7 @@ func changedSettings(before, after settings.Editable, in settings.SaveRequest) [
 	add("remote.e2e_policy", before.RemoteE2EPolicy != after.RemoteE2EPolicy)
 	add("ai.autonomy_paused", before.AIAutonomyPaused != after.AIAutonomyPaused)
 	add("jobs.allow_unapproved", before.JobsAllowUnapproved != after.JobsAllowUnapproved)
+	add("devices.macos_name", before.MacOSNameSource != after.MacOSNameSource)
 	return out
 }
 
@@ -1606,11 +1625,12 @@ func (s *Server) listJobs(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		AgentID         string `json:"agent_id"`
-		Shell           string `json:"shell"`
-		Script          string `json:"script"`
-		Description     string `json:"description"`
-		RequireApproval *bool  `json:"require_approval"`
+		AgentID         string                    `json:"agent_id"`
+		Shell           string                    `json:"shell"`
+		Script          string                    `json:"script"`
+		Description     string                    `json:"description"`
+		TimeoutSec      models.OptionalTimeoutSec `json:"timeout_sec"`
+		RequireApproval *bool                     `json:"require_approval"`
 		// Variables are script variable names the job receives, as a library
 		// run's do. Only a caller who could bind them to a saved script may ask.
 		Variables []string `json:"variables"`
@@ -1619,6 +1639,7 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	timeoutSec := in.TimeoutSec.Resolve(models.DefaultJobTimeoutSec)
 	if !s.requireAgent(w, r, in.AgentID) {
 		return
 	}
@@ -1633,10 +1654,10 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		require = false
 	}
 	if len(in.Variables) > 0 {
-		s.createJobWithVariables(w, r, in.AgentID, in.Shell, in.Script, in.Description, in.Variables, require)
+		s.createJobWithVariables(w, r, in.AgentID, in.Shell, in.Script, in.Description, in.Variables, require, timeoutSec)
 		return
 	}
-	job, err := s.jobs.Propose(r.Context(), in.AgentID, in.Shell, in.Script, in.Description, actorOf(r), require)
+	job, err := s.jobs.Propose(r.Context(), in.AgentID, in.Shell, in.Script, in.Description, actorOf(r), require, timeoutSec)
 	if err != nil {
 		writeErr(w, httpStatusFor(err), err.Error())
 		return
@@ -1653,7 +1674,7 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 // for approval like any job, unless require is false: the instance allows
 // skipping approval and this caller may (mayRunUnapproved), as for a library
 // run with variables.
-func (s *Server) createJobWithVariables(w http.ResponseWriter, r *http.Request, agentID, shell, script, description string, variables []string, require bool) {
+func (s *Server) createJobWithVariables(w http.ResponseWriter, r *http.Request, agentID, shell, script, description string, variables []string, require bool, timeoutSec int) {
 	if !hasPermission(r, models.PermScriptsManage) || !hasPermission(r, models.PermScriptsVariables) {
 		writeErr(w, http.StatusForbidden, "passing script variables to a job requires scripts.manage and scripts.variables")
 		return
@@ -1666,7 +1687,7 @@ func (s *Server) createJobWithVariables(w http.ResponseWriter, r *http.Request, 
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	job, err := s.jobs.ProposeWithVariables(r.Context(), agentID, shell, script, description, actorOf(r), names, require)
+	job, err := s.jobs.ProposeWithVariables(r.Context(), agentID, shell, script, description, actorOf(r), names, require, timeoutSec)
 	if err != nil {
 		writeErr(w, httpStatusFor(err), err.Error())
 		return
@@ -1698,19 +1719,25 @@ func (s *Server) mayRunUnapproved(r *http.Request) bool {
 // it runs from one device's page.
 func (s *Server) createBulkJob(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		AgentIDs    []string       `json:"agent_ids"`
-		GroupID     string         `json:"group_id"`
-		SiteID      string         `json:"site_id"`
-		Shell       string         `json:"shell"`
-		Script      string         `json:"script"`
-		ScriptID    string         `json:"script_id"`
-		Params      map[string]any `json:"params"`
-		Description string         `json:"description"`
+		AgentIDs    []string                  `json:"agent_ids"`
+		GroupID     string                    `json:"group_id"`
+		SiteID      string                    `json:"site_id"`
+		Shell       string                    `json:"shell"`
+		Script      string                    `json:"script"`
+		ScriptID    string                    `json:"script_id"`
+		Params      map[string]any            `json:"params"`
+		Description string                    `json:"description"`
+		TimeoutSec  models.OptionalTimeoutSec `json:"timeout_sec"`
 	}
 	if err := decode(r, &in); err != nil {
+		if timeoutErr := (*models.TimeoutSecError)(nil); errors.As(err, &timeoutErr) {
+			writeErr(w, http.StatusBadRequest, timeoutErr.Error())
+			return
+		}
 		writeErr(w, http.StatusBadRequest, "invalid body")
 		return
 	}
+	timeoutSec := in.TimeoutSec.Resolve(models.DefaultJobTimeoutSec)
 	var library *models.Script
 	var params map[string]string
 	switch {
@@ -1805,9 +1832,9 @@ func (s *Server) createBulkJob(w http.ResponseWriter, r *http.Request) {
 	var batches []jobs.BatchInfo
 	var err error
 	if library != nil {
-		batches, err = s.jobs.ProposeBulkScript(r.Context(), ids, library, params, in.Description, actorOf(r))
+		batches, err = s.jobs.ProposeBulkScript(r.Context(), ids, library, params, in.Description, actorOf(r), timeoutSec)
 	} else {
-		batches, err = s.jobs.ProposeBulk(r.Context(), ids, in.Shell, in.Script, in.Description, actorOf(r))
+		batches, err = s.jobs.ProposeBulk(r.Context(), ids, in.Shell, in.Script, in.Description, actorOf(r), timeoutSec)
 	}
 	if err != nil {
 		writeErr(w, httpStatusFor(err), err.Error())
