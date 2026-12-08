@@ -42,7 +42,20 @@ import (
 // Per-IP rate limits (requests per minute).
 const (
 	authRateLimit = 10 // login / bootstrap — strict (anti brute-force)
-	mcpRateLimit  = 60 // external AI clients
+
+	// MCP budgets. A single per-IP budget cannot survive an aggregating gateway:
+	// every consumer behind LiteLLM arrives from one address, and one proxied
+	// tool call costs three upstream requests (initialize +
+	// notifications/initialized + tools/call), so ~20 calls/min of aggregate
+	// traffic drained the fleet's shared bucket — OpenRMM answered 429 and the
+	// gateway reported a dropped session. The budget belongs to the consumer
+	// (bearer token), with a per-IP safety net in front of auth. The net stays
+	// at the API's default: /mcp can be public for cloud connectors, and every
+	// request that reaches auth with an unknown token costs database lookups.
+	// A gateway that needs more raises RMM_MCP_IP_RATE_LIMIT, ideally with
+	// RMM_MCP_ALLOWED_IPS set to its address.
+	defaultMCPTokenRateLimit = 300 // per consumer token, per minute
+	defaultMCPIPRateLimit    = 600 // per source address, per minute (flood net)
 	// The general API limit is per-IP and tunable via RMM_API_RATE_LIMIT
 	// (config.APIRateLimit, default 600) — see s.apiRateLimit().
 )
@@ -215,10 +228,14 @@ func (s *Server) Router() http.Handler {
 		}
 	})
 	r.Group(func(r chi.Router) {
-		r.Use(s.rateLimit(mcpRateLimit))
+		// Order matters: the per-IP net is cheap and bounds anonymous floods,
+		// auth resolves the consumer, and only then does the per-token budget
+		// apply — a budget keyed on the address would be the fleet's budget.
+		r.Use(s.rateLimit(s.mcpIPRateLimit()))
 		r.Use(maxBody)
 		r.Use(s.mcpIPAllowlist)
 		r.Use(s.authMiddleware)
+		r.Use(s.rateLimitByKey(s.mcpTokenRateLimit(), s.mcpTokenKey))
 		r.Use(s.requirePermission(models.PermMCPUse))
 		r.Handle("/mcp", mcpHandler)
 		r.Handle("/mcp/*", mcpHandler)
@@ -667,18 +684,52 @@ func (s *Server) apiRateLimit() int {
 	return 600
 }
 
-// rateLimit returns a per-IP rate-limiting middleware. The key respects the
-// trusted-proxy setting so it works both directly and behind a reverse proxy.
-func (s *Server) rateLimit(perMinute int) func(http.Handler) http.Handler {
+// mcpTokenRateLimit is the per-minute request budget for one MCP consumer.
+// Env: RMM_MCP_RATE_LIMIT (default 300).
+func (s *Server) mcpTokenRateLimit() int {
+	if s.cfg.MCPRateLimit > 0 {
+		return s.cfg.MCPRateLimit
+	}
+	return defaultMCPTokenRateLimit
+}
+
+// mcpIPRateLimit is the per-source-address safety net in front of auth.
+// Env: RMM_MCP_IP_RATE_LIMIT (default 600).
+func (s *Server) mcpIPRateLimit() int {
+	if s.cfg.MCPIPRateLimit > 0 {
+		return s.cfg.MCPIPRateLimit
+	}
+	return defaultMCPIPRateLimit
+}
+
+// rateLimitByKey is rateLimit with a caller-supplied bucket key, for budgets
+// that belong to a consumer rather than to a source address.
+func (s *Server) rateLimitByKey(perMinute int, key func(*http.Request) (string, error)) func(http.Handler) http.Handler {
 	return httprate.Limit(
 		perMinute, time.Minute,
-		httprate.WithKeyFuncs(func(r *http.Request) (string, error) {
-			return clientIP(r, s.cfg.TrustProxyHeaders), nil
-		}),
+		httprate.WithKeyFuncs(key),
 		httprate.WithLimitHandler(func(w http.ResponseWriter, _ *http.Request) {
 			writeErr(w, http.StatusTooManyRequests, "rate limit exceeded; slow down")
 		}),
 	)
+}
+
+// mcpTokenKey buckets MCP traffic by the bearer token that authenticated it, so
+// one consumer cannot spend another's budget. Falls back to the client address
+// if the request carries no token (impossible behind authMiddleware).
+func (s *Server) mcpTokenKey(r *http.Request) (string, error) {
+	if t := bearer(r); t != "" {
+		return "mcp-token:" + auth.Hash(t), nil
+	}
+	return "mcp-ip:" + clientIP(r, s.cfg.TrustProxyHeaders), nil
+}
+
+// rateLimit returns a per-IP rate-limiting middleware. The key respects the
+// trusted-proxy setting so it works both directly and behind a reverse proxy.
+func (s *Server) rateLimit(perMinute int) func(http.Handler) http.Handler {
+	return s.rateLimitByKey(perMinute, func(r *http.Request) (string, error) {
+		return clientIP(r, s.cfg.TrustProxyHeaders), nil
+	})
 }
 
 // cors adds CORS headers so a browser frontend (served from another origin) can

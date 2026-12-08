@@ -75,9 +75,10 @@ designed defense-first. This summarizes the posture; details live in
   agent comparisons are constant-time. Configuration secrets are write-only;
   enrollment tokens, TOTP setup secrets and recovery codes are intentionally
   returned once by their creation endpoints.
-- **Per-IP rate limiting** on auth (10/min), MCP (60/min) and the API
-  (600/min, tunable via `RMM_API_RATE_LIMIT`) to blunt brute-force and
-  token-guessing.
+- **Rate limiting** per IP on auth (10/min) and the API (600/min, tunable via
+  `RMM_API_RATE_LIMIT`), and on MCP per bearer token (300/min, `RMM_MCP_RATE_LIMIT`)
+  behind a per-IP flood net (600/min, `RMM_MCP_IP_RATE_LIMIT`), to blunt
+  brute-force and token-guessing.
 - **Resource caps** against memory-exhaustion: API/MCP request bodies are
   capped at 1 MiB, and the agent/relay WebSockets cap per-message reads
   (8 MiB / 32 MiB) so no single peer can force an unbounded allocation.

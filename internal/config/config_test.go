@@ -424,3 +424,31 @@ func TestRemoteE2EPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPRateLimits(t *testing.T) {
+	t.Setenv("RMM_ADMIN_TOKEN", strings.Repeat("a", 32))
+	t.Setenv("RMM_MCP_OAUTH_ENABLED", "false")
+	for _, tc := range []struct {
+		name, token, address string
+		wantToken, wantAddr  int
+	}{
+		{"unset", "", "", 300, 600},
+		{"overrides", "1200", " 4800 ", 1200, 4800},
+		{"zero", "0", "0", 300, 600},
+		{"negative", "-5", "-10", 300, 600},
+		{"not a number", "lots", "1e3", 300, 600},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("RMM_MCP_RATE_LIMIT", tc.token)
+			t.Setenv("RMM_MCP_IP_RATE_LIMIT", tc.address)
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.MCPRateLimit != tc.wantToken || cfg.MCPIPRateLimit != tc.wantAddr {
+				t.Fatalf("MCP limits = %d per token, %d per address; want %d, %d",
+					cfg.MCPRateLimit, cfg.MCPIPRateLimit, tc.wantToken, tc.wantAddr)
+			}
+		})
+	}
+}
