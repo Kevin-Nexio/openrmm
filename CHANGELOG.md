@@ -29,6 +29,22 @@ tag.
     rounded to whole minutes, including where a job or task is approved.
   - **Run now** on a task is audited as `task.start`, with who ran it and the
     timeout. `task.approve` and `job.autonomous` record the timeout too.
+- **Patch scans report their freshness, and APT can refresh its catalog in
+  isolation.** Each scan request is tracked per device (pending, succeeded,
+  failed, timed out or offline) separately from the last good inventory, so a
+  failed or cached scan no longer erases known findings or approvals. The
+  compliance table and device patches show the last attempt, last success,
+  scan source (cached, refreshed, native or legacy) and whether the result is
+  verified. Freshness is informational: a clean device stays `compliant`.
+  **Refresh package metadata** runs `apt-get update` into a private catalog
+  with APT hooks cleared, without touching the host's catalog. **Scan all**
+  uses the new `POST /api/patches/scan`, which reports how many scans were
+  dispatched, busy, offline or failed. Failed scans retry with backoff, from
+  15 minutes up to six hours. Agents older than this release keep reporting as
+  before, as legacy scans. `patch.scan` audit entries record
+  `refresh_metadata`. Migration 049 adds `agent_patch_scan_state`. Thanks to
+  Kevin-Nexio for the contribution in
+  [#327](https://github.com/openrmm-project/openrmm/pull/327).
 
 ### Changed
 

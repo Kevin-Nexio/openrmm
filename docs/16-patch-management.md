@@ -39,7 +39,9 @@ cannot receive the request returns HTTP 503 and its reservation is released.
 The fleet endpoint returns actual `dispatched`, `busy`, `offline` and `failed`
 counts, after checking all selected devices against the caller's scope. A 202
 response means the command was queued for the agent, not that scanning started
-or that the catalog was refreshed. Disconnecting the current transport releases
+or that the catalog was refreshed. Each dispatched scan is audited as
+`patch.scan` with the device's hostname and `refresh_metadata`, since a refresh
+runs `apt-get update` as root on the endpoint. Disconnecting the current transport releases
 its pending request; a replaced transport cannot release newer work.
 
 The regular six-hour scheduler uses cached APT metadata by default. Failed,
@@ -79,9 +81,10 @@ Cached and legacy reports merge findings conservatively: omission alone cannot
 remove a known missing package or downgrade a known security classification.
 Only successful explicitly refreshed/native reports reconcile absent findings;
 confirmed installation results can separately mark a package installed.
-Non-authoritative reports preserve known versions, titles and KBs, merge CVEs,
-and retain reboot requirements, including catalog entries shared by other
-devices. They cannot reopen installed patches or interrupt installing claims.
+Non-authoritative reports preserve known versions, titles, KBs and CVE lists
+(filling only a list that is still empty, so one endpoint cannot grow the CVEs
+every device shows) and retain reboot requirements, including catalog entries
+shared by other devices. They cannot reopen installed patches or interrupt installing claims.
 An authoritative report predating a later install claim or install result (success or failure)
 also cannot reopen or delete that work. The server dates claims and results separately for
 this comparison. This is observation ordering, not an execution-order guarantee:

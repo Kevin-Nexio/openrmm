@@ -459,7 +459,11 @@ must be recovered separately with the database backup.
 
 `patches` is the fleet catalog keyed by `(os, identifier)`.
 `agent_patches` tracks each device's missing/approved/installing/installed/failed/
-excluded state. `patch_approvals` stores the latest global/client/site/agent
+excluded state, with server times for the install claim (`install_claimed_at`)
+and its result (`install_result_at`) so an older scan cannot reopen them.
+`agent_patch_scan_state` holds one row per device: the current scan request and
+its deadline, the last attempt and last success, the last refreshed catalog,
+the scan source and the failure count used for backoff (migration 049). `patch_approvals` stores the latest global/client/site/agent
 approve-or-decline decision; a device reporting a patch takes the most specific
 one covering it, and a new decision replaces the narrower ones inside its scope. `patch_policies` stores auto-approval, exclusions,
 maintenance windows (with the IANA `timezone` their days and minutes are in,
