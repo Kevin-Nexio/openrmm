@@ -139,7 +139,8 @@ grep -q 'timeline 2 began on timeline 1' "$dir/pitr.log" || fail "the refusal do
 for writer in server frontend; do
   [[ "$(dc ps --status running -q "$writer")" != "" ]] || fail "$writer was not started again after the refusal"
 done
-docker volume ls -q | grep -q "${project}_pitr_rehearsal" && fail "the rehearsal volume was left behind"
+# A here-string rather than a pipe into "grep -q" (shellcheck SC2337).
+grep -q "${project}_pitr_rehearsal" <<<"$(docker volume ls -q)" && fail "the rehearsal volume was left behind"
 expect_marks before "after a refused recovery"
 
 # Everything the latest history holds, from a base backup that still carries an
