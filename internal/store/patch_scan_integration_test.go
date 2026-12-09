@@ -243,6 +243,68 @@ func TestLegacyAgentReportAnswersPendingScan(t *testing.T) {
 	}
 }
 
+// A report for the current request that arrives after its deadline, before a
+// sweep has expired the request, closes it as a timeout and changes nothing
+// else: a refreshed report with no findings would otherwise clear them.
+func TestLateReportForExpiredRequestTimesOutWithoutApplying(t *testing.T) {
+	f := newScanFixture(t)
+	f.report(t, f.reserve(t, false), protocol.PatchScanNative, "", protocol.PatchItem{Identifier: "openssl", Classification: protocol.PatchSecurity})
+	before := f.inventory(t)
+	last := f.state(t)
+	id := f.reserve(t, true)
+	f.sql(t, `UPDATE agent_patch_scan_state SET deadline=now()-interval '1 second' WHERE agent_id=$1`, f.agent)
+	// No state read in between: GetPatchScanState would expire the request first.
+	f.report(t, id, protocol.PatchScanRefreshed, "")
+	state := f.state(t)
+	if state.Status != "timed_out" || state.ErrorCode != "timeout" || state.Deadline != nil || state.ConsecutiveFailures != 1 ||
+		!state.LastSuccess.Equal(*last.LastSuccess) || state.LastMetadataRefresh != nil || state.Freshness != "unverified" {
+		t.Fatalf("late report: %+v", state)
+	}
+	if !reflect.DeepEqual(before, f.inventory(t)) || f.compliance(t).Status != "critical" {
+		t.Fatal("late report changed inventory")
+	}
+	// The closed request stays closed.
+	f.report(t, id, protocol.PatchScanRefreshed, "")
+	if again := f.state(t); again.Status != "timed_out" || again.ConsecutiveFailures != 1 || !reflect.DeepEqual(before, f.inventory(t)) {
+		t.Fatalf("timed-out request reopened: %+v", again)
+	}
+}
+
+// Only the server decides that a scan refreshes the catalog. A refresh nobody
+// asked for is recorded as a cached scan: no verified freshness, no refresh
+// date, and no removal of known findings.
+func TestUnrequestedRefreshClaimIsRecordedAsCached(t *testing.T) {
+	f := newScanFixture(t)
+	f.report(t, f.reserve(t, false), protocol.PatchScanNative, "", protocol.PatchItem{Identifier: "openssl", Classification: protocol.PatchSecurity})
+	f.report(t, f.reserve(t, false), protocol.PatchScanRefreshed, "")
+	state := f.state(t)
+	if state.Status != "succeeded" || state.ScanMode != protocol.PatchScanCached || state.Freshness != "unverified" ||
+		state.LastMetadataRefresh != nil || state.ErrorCode != "" {
+		t.Fatalf("unrequested refresh claim: %+v", state)
+	}
+	if len(f.inventory(t)) != 1 || f.compliance(t).Status != "critical" {
+		t.Fatal("unrequested refresh claim erased a known finding")
+	}
+}
+
+// A device never asked to scan has no state row. Readers get an explicit
+// unknown legacy state, and compliance stays unknown with no scan state.
+func TestNeverScannedDeviceReportsUnknownState(t *testing.T) {
+	f := newScanFixture(t)
+	var rows int
+	if err := f.db.QueryRow(f.ctx, `SELECT count(*) FROM agent_patch_scan_state WHERE agent_id=$1`, f.agent).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("precondition: %d rows (%v)", rows, err)
+	}
+	state := f.state(t)
+	if state.Status != "unknown" || state.ScanMode != protocol.PatchScanLegacy || state.Freshness != "unknown" ||
+		state.RequestID != "" || state.LastAttempt != nil || state.LastSuccess != nil {
+		t.Fatalf("never scanned: %+v", state)
+	}
+	if row := f.compliance(t); row.Status != "unknown" || row.LastScan != nil || row.ScanState != nil {
+		t.Fatalf("never scanned compliance: %+v", row)
+	}
+}
+
 func TestCachedAfterFreshCannotInheritFreshnessOrEraseSecurity(t *testing.T) {
 	f := newScanFixture(t)
 	f.report(t, f.reserve(t, true), protocol.PatchScanRefreshed, "", protocol.PatchItem{Identifier: "openssl", Classification: protocol.PatchSecurity})

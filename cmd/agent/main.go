@@ -76,6 +76,10 @@ type agent struct {
 	checkMu         sync.Mutex
 	runningChecks   map[string]struct{} // execution_id -> running, prevents duplicate dispatch work
 
+	// patchScanner scans this host for patches; nil means scanPatches. Tests
+	// replace it so a scan request never runs the host's package manager.
+	patchScanner func(protocol.PatchScanMsg) (protocol.PatchReportMsg, error)
+
 	// outbox holds job results the server hasn't acked yet, keyed by job_id, and
 	// is persisted to disk. Results are re-sent on every (re)connect and on a
 	// timer until acked, so a dropped connection (or an agent restart) can't lose

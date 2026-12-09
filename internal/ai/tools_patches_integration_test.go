@@ -195,3 +195,28 @@ func TestInstallPatchesOnAnOfflineDeviceRequeuesTheClaimIntegration(t *testing.T
 		t.Errorf("the claim was not returned: status = %q, want approved", after[0].Status)
 	}
 }
+
+// list_patches gives the model the scan state the console shows, so a failed
+// or unverified scan cannot be presented as a fresh one.
+func TestListPatchesReportsScanStateIntegration(t *testing.T) {
+	f := newPatchFixture(t)
+	tc := f.tc()
+	tc.Permissions[models.PermPatchesView] = true
+	res := Execute(f.ctx, tc, "list_patches", json.RawMessage(`{"agent_id":"`+f.mineAgent+`"}`))
+	var out struct {
+		Patches   []models.AgentPatch    `json:"patches"`
+		ScanState *models.PatchScanState `json:"scan_state"`
+	}
+	if err := json.Unmarshal([]byte(res.Output), &out); err != nil {
+		t.Fatalf("%s: %v", res.Output, err)
+	}
+	// The fixture's report carries no request ID: a legacy, unverified scan.
+	if len(out.Patches) != 2 || out.ScanState == nil || out.ScanState.Status != "succeeded" ||
+		out.ScanState.ScanMode != protocol.PatchScanLegacy || out.ScanState.Freshness != "unverified" {
+		t.Fatalf("list_patches: %s", res.Output)
+	}
+	res = Execute(f.ctx, tc, "list_patches", json.RawMessage(`{"agent_id":"`+f.theirAgent+`"}`))
+	if !strings.Contains(res.Output, "outside your access scope") || strings.Contains(res.Output, "scan_state") {
+		t.Fatalf("list_patches reached an out-of-scope device: %s", res.Output)
+	}
+}

@@ -32,16 +32,11 @@ func scanPatches(options protocol.PatchScanMsg) (protocol.PatchReportMsg, error)
 		rep.Patches, err = scanWindowsPatches(ctx)
 		return rep, err
 	case "linux":
-		var err error
 		if hasCmd("apt-get") {
-			rep.ScanMode = protocol.PatchScanCached
-			rep.Patches, err = scanAptWithRunner(ctx, options.RefreshMetadata, runPatchCommand, "")
-			if err == nil && options.RefreshMetadata {
-				rep.ScanMode = protocol.PatchScanRefreshed
-			}
-		} else {
-			rep.Patches, err = scanLinuxPatches(ctx)
+			return scanAptHost(ctx, options, runPatchCommand)
 		}
+		var err error
+		rep.Patches, err = scanLinuxPatches(ctx)
 		return rep, err
 	case "darwin":
 		var err error
@@ -50,6 +45,19 @@ func scanPatches(options protocol.PatchScanMsg) (protocol.PatchReportMsg, error)
 	default:
 		return rep, fmt.Errorf("patch scanning is unsupported on %s", runtime.GOOS)
 	}
+}
+
+// scanAptHost scans an APT host. The report echoes the request and claims a
+// refreshed catalog only when one was asked for and the refresh succeeded; the
+// server checks that claim against its own request again.
+func scanAptHost(ctx context.Context, options protocol.PatchScanMsg, run patchCommandRunner) (protocol.PatchReportMsg, error) {
+	rep := protocol.PatchReportMsg{OS: "linux", RequestID: options.RequestID, ScanMode: protocol.PatchScanCached}
+	var err error
+	rep.Patches, err = scanAptWithRunner(ctx, options.RefreshMetadata, run, "")
+	if err == nil && options.RefreshMetadata {
+		rep.ScanMode = protocol.PatchScanRefreshed
+	}
+	return rep, err
 }
 
 const wuaScanPS = `$ErrorActionPreference='Stop'
@@ -483,7 +491,11 @@ func (a *agent) runPatchScan(options protocol.PatchScanMsg) {
 		return
 	}
 	defer a.patchMu.Unlock()
-	report, err := scanPatches(options)
+	scan := a.patchScanner
+	if scan == nil {
+		scan = scanPatches
+	}
+	report, err := scan(options)
 	if err != nil {
 		report.ErrorCode = protocol.SafePatchScanError(patchScanError(err, "scan_failed").Error())
 		report.Error = report.ErrorCode

@@ -240,3 +240,109 @@ func TestPatchScanDistinguishesOfflineFromBackpressure(t *testing.T) {
 		t.Fatalf("cached scan audit detail: %s (%v)", entry.Detail, err)
 	}
 }
+
+// Without agent_ids a fleet scan covers every device the caller can see in the
+// requested scope, and nothing outside it. API and MCP clients use this; the
+// console always sends the IDs it shows.
+func TestFleetPatchScanWithoutIDsCoversOnlyTheScope(t *testing.T) {
+	dsn := os.Getenv("RMM_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("RMM_TEST_DATABASE_URL is not set")
+	}
+	ctx := context.Background()
+	st := storetest.NewSchema(t, "scan_fleet", dsn)
+	h := hub.New()
+	server := &Server{cfg: &config.Config{APIRateLimit: 10000}, store: st, hub: h, patches: patches.New(st, h)}
+	admin, err := st.CreateUser(ctx, "fleet-admin", "hash", models.RoleAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := auth.NewToken()
+	if err = st.CreateSession(ctx, admin.ID, auth.Hash(token), time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	f := &policyAPIFixture{t: t, store: st, handler: server.Router(), admin: admin, token: token}
+	clientA, err := st.CreateClient(ctx, "client-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientB, err := st.CreateClient(ctx, "client-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	site := func(clientID, name string) string {
+		s, err := st.CreateSite(ctx, clientID, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.ID
+	}
+	siteA1, siteA2, siteB := site(clientA.ID, "a1"), site(clientA.ID, "a2"), site(clientB.ID, "b")
+	online := func(name, siteID string) (*models.Agent, <-chan []byte) {
+		a, err := st.CreateAgent(ctx, name, "linux", "amd64", "test", name, &siteID, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a, h.Add(a.ID, nil)
+	}
+	a1, a1Out := online("a1", siteA1)
+	_, a2Out := online("a2", siteA2)
+	b1, b1Out := online("b1", siteB)
+	scanned := func(out <-chan []byte) bool {
+		t.Helper()
+		select {
+		case raw := <-out:
+			var frame protocol.Envelope
+			var request protocol.PatchScanMsg
+			if err := json.Unmarshal(raw, &frame); err != nil || frame.Type != protocol.MsgPatchScan {
+				t.Fatalf("frame %s: %v", raw, err)
+			}
+			if err := json.Unmarshal(frame.Data, &request); err != nil || !request.RefreshMetadata || request.RequestID == "" {
+				t.Fatalf("request %s: %v", frame.Data, err)
+			}
+			return true
+		default:
+			return false
+		}
+	}
+	counts := func(target, body string, status int) map[string]int {
+		t.Helper()
+		rec := f.do(http.MethodPost, target, body)
+		if rec.Code != status {
+			t.Fatalf("%s: %d %s", target, rec.Code, rec.Body)
+		}
+		var out map[string]int
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out
+	}
+	counts("/api/patches/scan", `{"refresh_metadata":"yes"}`, http.StatusBadRequest)
+	if scanned(a1Out) || scanned(a2Out) || scanned(b1Out) {
+		t.Fatal("malformed options dispatched a scan")
+	}
+	if err = st.ReplaceUserScopes(ctx, admin.ID, []models.UserScope{{ScopeType: models.ScopeClient, ScopeID: clientA.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	counts("/api/patches/scan?scope=client&id="+clientB.ID, `{"refresh_metadata":true}`, http.StatusForbidden)
+	if scanned(b1Out) {
+		t.Fatal("a refused scope was scanned")
+	}
+	if got := counts("/api/patches/scan?scope=site&id="+siteA1, `{"refresh_metadata":true}`, http.StatusAccepted); got["dispatched"] != 1 || got["busy"] != 0 {
+		t.Fatalf("site scope: %v", got)
+	}
+	if !scanned(a1Out) || scanned(a2Out) || scanned(b1Out) {
+		t.Fatal("site scope scanned the wrong devices")
+	}
+	got := counts("/api/patches/scan", `{"refresh_metadata":true}`, http.StatusAccepted)
+	if got["dispatched"] != 1 || got["busy"] != 1 || got["offline"] != 0 || got["failed"] != 0 {
+		t.Fatalf("visible fleet: %v", got)
+	}
+	if scanned(a1Out) || !scanned(a2Out) || scanned(b1Out) {
+		t.Fatal("visible fleet scan reached the wrong devices")
+	}
+	if state, err := st.GetPatchScanState(ctx, b1.ID); err != nil || state.Status != "unknown" {
+		t.Fatalf("out-of-scope device state: %+v %v", state, err)
+	}
+	if state, err := st.GetPatchScanState(ctx, a1.ID); err != nil || state.Status != "pending" {
+		t.Fatalf("busy device lost its request: %+v %v", state, err)
+	}
+}
