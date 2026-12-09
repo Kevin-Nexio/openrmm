@@ -53,6 +53,10 @@ tag.
   shows one line per device; a row, or **Expand details** for all rows, opens
   the full scan provenance. The assistant's `list_patches` now returns the
   device's reboot status, marked as last known when the device is not reporting.
+- **Patches > Catalog is paged.** A catalog of thousands of updates is drawn a
+  page at a time (50, 100, 250 or 500 rows, remembered per browser), as Reports
+  is; each list (All, Pending, Approved, Declined) and each search starts at its
+  first page.
 
 ### Changed
 

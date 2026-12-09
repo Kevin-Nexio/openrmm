@@ -197,7 +197,10 @@ Each catalog row counts the in-scope devices in every state (`pending_count`,
 
 `?approval=` lists the patches with at least one device in that state, so a
 partial patch appears in each list it has devices in. The console's Catalog tab
-shows the same lists (All, Pending, Approved, Declined).
+shows the same lists (All, Pending, Approved, Declined), a page at a time as
+Reports does: 50, 100 (default), 250 or 500 rows per page, remembered in the
+browser. Each list and each new search starts at its first page, and the
+counts on the list buttons always cover the whole catalog.
 
 All device operations are access-scope checked. A restricted principal cannot
 approve globally. Patch policy definitions are global: restricted principals can

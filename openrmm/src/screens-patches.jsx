@@ -292,15 +292,40 @@ function ComplianceTab() {
   );
 }
 
+// A fleet's catalog can hold thousands of updates, so it is drawn a page at a
+// time, as Reports is. The page size is the user's choice and outlives the
+// page; every list and every new search starts again at its first page.
+const CATALOG_PAGE_SIZES = [50, 100, 250, 500];
+const CATALOG_PAGE_SIZE_KEY = 'rmm-patch-catalog-page-size';
+function readCatalogPageSize() {
+  try { const n = Number(localStorage.getItem(CATALOG_PAGE_SIZE_KEY)); return CATALOG_PAGE_SIZES.includes(n) ? n : 100; } catch (e) { return 100; }
+}
+
 function CatalogTab() {
   const { can } = useAuth();
   const toast = useToast();
   const q = useQuery(['catalog'], () => api.patchCatalog(), { invalidateOn: ['patches'] });
   const [search, setSearch] = useState('');
   const [list, setList] = useState('all');
+  const [pageSize, setPageSize] = useState(readCatalogPageSize);
+  const [page, setPage] = useState(0);
   const all = q.data?.patches || [];
   const inList = (p) => (PATCH_LISTS[list] || PATCH_LISTS.all)(p);
   const rows = all.filter((p) => inList(p) && (!search || (p.title || '').toLowerCase().includes(search.toLowerCase()) || (p.identifier || '').toLowerCase().includes(search.toLowerCase())));
+  const chooseList = (key) => { setList(key); setPage(0); };
+  const changeSearch = (value) => { setSearch(value); setPage(0); };
+  const changePageSize = (n) => {
+    const size = CATALOG_PAGE_SIZES.includes(n) ? n : 100;
+    setPageSize(size); setPage(0);
+    try { localStorage.setItem(CATALOG_PAGE_SIZE_KEY, String(size)); } catch (e) {}
+  };
+  // An approval can move rows out of the list on screen; the page then shrinks
+  // to the last one that still exists rather than showing an empty table.
+  const pageCount = Math.max(1, Math.ceil(rows.length / pageSize));
+  const current = Math.min(page, pageCount - 1);
+  const pageRows = rows.slice(current * pageSize, (current + 1) * pageSize);
+  const firstShown = rows.length ? current * pageSize + 1 : 0;
+  const lastShown = Math.min(rows.length, (current + 1) * pageSize);
   const decide = async (p, decision) => {
     try { await api.approvePatch(p.id, { scope_type: '', scope_id: '', decision }); toast.success(decision === 'approve' ? t('patches.approved') : t('patches.declined'), decision === 'approve' ? t('patches.approvedHint') : undefined); window.dataBus.emit('patches'); }
     catch (e) { toast.error(t('common.failed'), e.message); }
@@ -314,11 +339,11 @@ function CatalogTab() {
       <div className="flex flex-wrap items-center gap-2 px-4 py-2 border-b border-line">
         <div className="relative flex-1 min-w-[200px] max-w-xs">
           <Icon name="search" size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-faint" />
-          <Input value={search} onChange={(e) => setSearch(e.target.value)} placeholder={t('patches.filterPatches')} className="pl-9 h-8" />
+          <Input value={search} onChange={(e) => changeSearch(e.target.value)} placeholder={t('patches.filterPatches')} className="pl-9 h-8" />
         </div>
         <div className="flex flex-wrap gap-1.5" role="group" aria-label={t('patches.listLabel')}>
           {Object.keys(PATCH_LISTS).map((key) => (
-            <button key={key} type="button" aria-pressed={list === key} onClick={() => setList(key)}
+            <button key={key} type="button" aria-pressed={list === key} onClick={() => chooseList(key)}
               className={cx('h-8 px-2.5 rounded-lg border text-[12px] transition inline-flex items-center gap-1.5', list === key ? 'border-brand bg-brandsoft text-ink' : 'border-line2 text-muted hover:text-ink')}>
               {t('patches.list.' + key)}<span className="tabular text-faint">{all.filter(PATCH_LISTS[key]).length}</span>
             </button>
@@ -328,14 +353,14 @@ function CatalogTab() {
       {q.loading ? <div className="p-4 space-y-2">{Array.from({ length: 6 }).map((_, i) => <Skeleton key={i} className="h-7 w-full" />)}</div>
         : !all.length ? <EmptyState icon="shield" title={t('patches.none')} msg={t('patches.noneMsg')} />
           : !rows.length ? <EmptyState icon="shield" title={t('patches.noneInList')} />
-          : (
+          : (<>
             <div className="overflow-auto scroll-area max-h-[calc(100vh-260px)]">
               <table className="w-full text-[12.5px] border-collapse">
                 <thead className="sticky top-0 bg-elevated/95 backdrop-blur-sm text-left text-faint">
                   <tr>{[t('patches.col.class'), t('patches.col.title'), t('devices.col.os'), 'KB', t('patches.col.devices'), t('patches.col.approval'), t('patches.col.reboot'), ''].map((h, i) => <th key={i} className="font-medium px-4 py-2.5 whitespace-nowrap border-b border-line">{h}</th>)}</tr>
                 </thead>
                 <tbody>
-                  {rows.map((p) => (
+                  {pageRows.map((p) => (
                     <tr key={p.id} className="border-b border-line/60 hover:bg-white/[0.02]">
                       <td className="px-4 py-2"><ClassBadge c={p.classification} /></td>
                       <td className="px-4 py-2 text-ink max-w-[420px] truncate" title={p.title}>{p.title || p.identifier}</td>
@@ -363,7 +388,22 @@ function CatalogTab() {
                 </tbody>
               </table>
             </div>
-          )}
+            <div data-catalog-pager className="flex flex-wrap items-center justify-between gap-3 px-4 min-h-11 py-1.5 border-t border-line">
+              <div className="flex items-center gap-2 text-[12px] text-muted">
+                <span>{t('rep.rowsPerPage')}</span>
+                {/* Select hands over the change event, not the value. */}
+                <Select value={String(pageSize)} onChange={(e) => changePageSize(Number(e.target.value))} className="h-7 w-[84px] text-[12px]">
+                  {CATALOG_PAGE_SIZES.map((n) => <option key={n} value={String(n)}>{n}</option>)}
+                </Select>
+                <span className="text-faint tabular">{t('rep.showing', { range: `${firstShown}–${lastShown}`, total: rows.length })}</span>
+              </div>
+              <div className="flex items-center gap-1.5 text-[12px] text-muted">
+                <Button size="icon" variant="ghost" icon="chevleft" disabled={current === 0} onClick={() => setPage(current - 1)} title={t('rep.prevPage')} />
+                <span className="tabular px-1">{t('audit.pageOf', { page: current + 1, pages: pageCount })}</span>
+                <Button size="icon" variant="ghost" icon="chevright" disabled={current >= pageCount - 1} onClick={() => setPage(current + 1)} title={t('rep.nextPage')} />
+              </div>
+            </div>
+          </>)}
     </Card>
   );
 }
