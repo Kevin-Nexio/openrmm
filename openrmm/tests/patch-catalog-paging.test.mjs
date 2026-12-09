@@ -36,7 +36,7 @@ function harness({ patches = [], stored = null } = {}) {
   const find = (node, predicate, results = []) => { if (!node || typeof node !== 'object') return results; if (predicate(node)) results.push(node); (node.children || []).flat(Infinity).forEach((child) => find(child, predicate, results)); return results; };
   const text = (node) => typeof node === 'string' || typeof node === 'number' ? String(node) : (node?.children || []).flat(Infinity).map(text).join(' ');
   const shown = () => find(tree, (n) => n.type === 'tr' && n.props.key).map((n) => n.props.key);
-  const pager = () => find(tree, (n) => n.props?.['data-catalog-pager'])[0];
+  const pager = () => find(tree, (n) => n.props?.['data-pager'] === 'catalog')[0];
   const pagerText = () => text(pager());
   const nav = (title) => find(tree, (n) => n.type === 'Button' && n.props.title === title)[0];
   const select = () => find(tree, (n) => n.type === 'Select')[0];

@@ -53,10 +53,13 @@ tag.
   shows one line per device; a row, or **Expand details** for all rows, opens
   the full scan provenance. The assistant's `list_patches` now returns the
   device's reboot status, marked as last known when the device is not reporting.
-- **Patches > Catalog is paged.** A catalog of thousands of updates is drawn a
-  page at a time (50, 100, 250 or 500 rows, remembered per browser), as Reports
-  is; each list (All, Pending, Approved, Declined) and each search starts at its
-  first page.
+- **Patches > Catalog and Compliance are paged.** Thousands of updates or
+  devices are drawn a page at a time (50, 100, 250 or 500 rows, remembered per
+  browser and per table), as Reports is. Each Catalog list (All, Pending,
+  Approved, Declined) and each search starts at its first page. In the
+  Compliance tree a page still holds that many devices, under repeated Client,
+  Site and Department rows; **Scan all** and **Download report** still cover
+  every device, not only the page.
 
 ### Changed
 

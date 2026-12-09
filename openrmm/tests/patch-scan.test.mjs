@@ -19,7 +19,7 @@ function harness({ state, patches = [], rows = [], failure = false, outcomes = {
     t: (key, values) => key + (values ? JSON.stringify(values) : ''), tn: (key) => key, tEnum: (key, value) => key + '.' + value,
     cx: (...args) => args.filter(Boolean).join(' '), timeAgo: (v) => v, Date,
     window: { dataBus: { emit() {} } },
-    ...Object.fromEntries(['Card', 'Button', 'Icon', 'Input', 'Skeleton', 'EmptyState', 'OsIcon', 'ConfirmDialog'].map((name) => [name, name])),
+    ...Object.fromEntries(['Card', 'Button', 'Icon', 'Input', 'Select', 'Skeleton', 'EmptyState', 'OsIcon', 'ConfirmDialog'].map((name) => [name, name])),
   };
   vm.createContext(sandbox);
   vm.runInContext(transformSync(treeSource, { loader: 'jsx' }).code, sandbox);

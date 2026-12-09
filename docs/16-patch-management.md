@@ -305,6 +305,15 @@ and last verified catalog refresh. **Expand details** opens every row and
 **Collapse details** closes them; the choice is stored per signed-in user in
 this browser. The device's own Patches tab always shows the full details.
 
+The table is drawn a page of devices at a time, as Reports does: 50, 100
+(default), 250 or 500 devices per page, remembered in the browser. In the tree
+view a page still holds that many devices: each page repeats the Client, Site
+and Department rows above its devices (their counts stay the whole branch's),
+and a collapsed branch stays on the page where its devices would have been. A
+new search, sort, view or page size starts at the first page; opening or
+closing a branch keeps it. **Scan all** and **Download report** still cover
+every device, not only the page on screen.
+
 **Download report** saves `patch-status-YYYY-MM-DD.csv` from
 `GET /api/reports/compliance/csv`: one row per device the caller may see, not
 only the rows the search leaves on screen. The server builds it from the same

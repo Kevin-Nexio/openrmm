@@ -167,6 +167,42 @@ function complianceRows(data, search, sort) {
 function scanDetailsKey(user) { return 'rmm-scan-details:' + (user?.id || user?.username || 'anonymous'); }
 function readScanDetailsPref(key) { try { return localStorage.getItem(key) === 'open'; } catch (e) { return false; } }
 function saveScanDetailsPref(key, open) { try { localStorage.setItem(key, open ? 'open' : 'closed'); } catch (e) {} }
+
+// Patches tables can hold thousands of devices or updates, so they are drawn
+// a page at a time, as Reports is. The page size is the user's choice per
+// table and outlives the page; only these sizes are taken, from the select or
+// from storage.
+const PATCH_PAGE_SIZES = [50, 100, 250, 500];
+function readPageSize(key) {
+  try { const n = Number(localStorage.getItem(key)); return PATCH_PAGE_SIZES.includes(n) ? n : 100; } catch (e) { return 100; }
+}
+function savePageSize(key, n) {
+  const size = PATCH_PAGE_SIZES.includes(n) ? n : 100;
+  try { localStorage.setItem(key, String(size)); } catch (e) {}
+  return size;
+}
+// info: { total, first, last, current, pageCount }, current counted from 0.
+function PatchPager({ name, pageSize, onPageSize, info, onPage }) {
+  return (
+    <div data-pager={name} className="flex flex-wrap items-center justify-between gap-3 px-4 min-h-11 py-1.5 border-t border-line">
+      <div className="flex items-center gap-2 text-[12px] text-muted">
+        <span>{t('rep.rowsPerPage')}</span>
+        {/* Select hands over the change event, not the value. */}
+        <Select value={String(pageSize)} onChange={(e) => onPageSize(Number(e.target.value))} className="h-7 w-[84px] text-[12px]">
+          {PATCH_PAGE_SIZES.map((n) => <option key={n} value={String(n)}>{n}</option>)}
+        </Select>
+        {info.total > 0 && <span className="text-faint tabular">{t('rep.showing', { range: `${info.first}–${info.last}`, total: info.total })}</span>}
+      </div>
+      <div className="flex items-center gap-1.5 text-[12px] text-muted">
+        <Button size="icon" variant="ghost" icon="chevleft" disabled={info.current === 0} onClick={() => onPage(info.current - 1)} title={t('rep.prevPage')} />
+        <span className="tabular px-1">{t('audit.pageOf', { page: info.current + 1, pages: info.pageCount })}</span>
+        <Button size="icon" variant="ghost" icon="chevright" disabled={info.current >= info.pageCount - 1} onClick={() => onPage(info.current + 1)} title={t('rep.nextPage')} />
+      </div>
+    </div>
+  );
+}
+
+const COMPLIANCE_PAGE_SIZE_KEY = 'rmm-patch-compliance-page-size';
 function ComplianceTab() {
   const toast = useToast();
   const { can, user } = useAuth();
@@ -197,7 +233,19 @@ function ComplianceTab() {
   };
   const rows = complianceRows(q.data?.rows || [], search, sort);
   const tree = window.FleetTree.use('compliance', (q.data?.rows || []).some((r) => r.client_id || r.site_id || r.group_id), search);
-  const entries = tree.mode === 'tree' ? window.FleetTree.project(rows, (r) => r, (r) => r.agent_id, tree.closed) : rows.map((row) => ({ kind: 'agent', key: 'agent:' + row.agent_id, row }));
+  // A page holds pageSize devices in either view. A new search, sort, view or
+  // page size starts at the first page; opening or closing a branch keeps it.
+  const [pageSize, setPageSize] = useState(() => readPageSize(COMPLIANCE_PAGE_SIZE_KEY));
+  const pagingKey = [search, sort.key, sort.dir, tree.mode, pageSize].join('\n');
+  const [paging, setPaging] = useState({ key: pagingKey, page: 0 });
+  // Forget the old page as soon as the listing changes, so going back to an
+  // earlier search or size starts at page 1 too (the useFleetTree pattern).
+  if (paging.key !== pagingKey) setPaging({ key: pagingKey, page: 0 });
+  const setPage = (page) => setPaging({ key: pagingKey, page });
+  const changePageSize = (n) => setPageSize(savePageSize(COMPLIANCE_PAGE_SIZE_KEY, n));
+  const projected = tree.mode === 'tree' ? window.FleetTree.project(rows, (r) => r, (r) => r.agent_id, tree.closed) : rows.map((row) => ({ kind: 'agent', key: 'agent:' + row.agent_id, row }));
+  const paged = window.FleetTree.page(projected, paging.key === pagingKey ? paging.page : 0, pageSize);
+  const entries = paged.entries;
   const sortBy = (key) => setSort((s) => ({ key, dir: s.key === key && s.dir === 'asc' ? 'desc' : 'asc' }));
   const sortTh = (key, label) => (
     <th key={key} className="font-medium px-4 py-2.5 whitespace-nowrap border-b border-line" aria-sort={sort.key === key ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}>
@@ -239,7 +287,7 @@ function ComplianceTab() {
       </div>
       {q.loading ? <div className="p-4 space-y-2">{Array.from({ length: 6 }).map((_, i) => <Skeleton key={i} className="h-7 w-full" />)}</div>
         : !rows.length ? <EmptyState icon="shield" title={t('patches.noDevices')} msg={t('patches.noDevicesMsg')} />
-          : (
+          : (<>
             <div className="overflow-auto scroll-area max-h-[calc(100vh-260px)]">
               <table className="w-full text-[12.5px] border-collapse">
                 <thead className="sticky top-0 bg-elevated/95 backdrop-blur-sm text-left text-faint">
@@ -284,7 +332,8 @@ function ComplianceTab() {
                 </tbody>
               </table>
             </div>
-          )}
+            <PatchPager name="compliance" pageSize={pageSize} onPageSize={changePageSize} info={paged} onPage={setPage} />
+          </>)}
       <ConfirmDialog open={!!rebootRow} onClose={() => setRebootRow(null)} danger
         title={t('reboot.title', { host: rebootRow?.hostname || '' })} body={t('reboot.body')}
         confirmLabel={t('reboot.confirm')} onConfirm={() => reboot(rebootRow)} />
@@ -292,33 +341,21 @@ function ComplianceTab() {
   );
 }
 
-// A fleet's catalog can hold thousands of updates, so it is drawn a page at a
-// time, as Reports is. The page size is the user's choice and outlives the
-// page; every list and every new search starts again at its first page.
-const CATALOG_PAGE_SIZES = [50, 100, 250, 500];
 const CATALOG_PAGE_SIZE_KEY = 'rmm-patch-catalog-page-size';
-function readCatalogPageSize() {
-  try { const n = Number(localStorage.getItem(CATALOG_PAGE_SIZE_KEY)); return CATALOG_PAGE_SIZES.includes(n) ? n : 100; } catch (e) { return 100; }
-}
-
 function CatalogTab() {
   const { can } = useAuth();
   const toast = useToast();
   const q = useQuery(['catalog'], () => api.patchCatalog(), { invalidateOn: ['patches'] });
   const [search, setSearch] = useState('');
   const [list, setList] = useState('all');
-  const [pageSize, setPageSize] = useState(readCatalogPageSize);
+  const [pageSize, setPageSize] = useState(() => readPageSize(CATALOG_PAGE_SIZE_KEY));
   const [page, setPage] = useState(0);
   const all = q.data?.patches || [];
   const inList = (p) => (PATCH_LISTS[list] || PATCH_LISTS.all)(p);
   const rows = all.filter((p) => inList(p) && (!search || (p.title || '').toLowerCase().includes(search.toLowerCase()) || (p.identifier || '').toLowerCase().includes(search.toLowerCase())));
   const chooseList = (key) => { setList(key); setPage(0); };
   const changeSearch = (value) => { setSearch(value); setPage(0); };
-  const changePageSize = (n) => {
-    const size = CATALOG_PAGE_SIZES.includes(n) ? n : 100;
-    setPageSize(size); setPage(0);
-    try { localStorage.setItem(CATALOG_PAGE_SIZE_KEY, String(size)); } catch (e) {}
-  };
+  const changePageSize = (n) => { setPageSize(savePageSize(CATALOG_PAGE_SIZE_KEY, n)); setPage(0); };
   // An approval can move rows out of the list on screen; the page then shrinks
   // to the last one that still exists rather than showing an empty table.
   const pageCount = Math.max(1, Math.ceil(rows.length / pageSize));
@@ -388,21 +425,7 @@ function CatalogTab() {
                 </tbody>
               </table>
             </div>
-            <div data-catalog-pager className="flex flex-wrap items-center justify-between gap-3 px-4 min-h-11 py-1.5 border-t border-line">
-              <div className="flex items-center gap-2 text-[12px] text-muted">
-                <span>{t('rep.rowsPerPage')}</span>
-                {/* Select hands over the change event, not the value. */}
-                <Select value={String(pageSize)} onChange={(e) => changePageSize(Number(e.target.value))} className="h-7 w-[84px] text-[12px]">
-                  {CATALOG_PAGE_SIZES.map((n) => <option key={n} value={String(n)}>{n}</option>)}
-                </Select>
-                <span className="text-faint tabular">{t('rep.showing', { range: `${firstShown}–${lastShown}`, total: rows.length })}</span>
-              </div>
-              <div className="flex items-center gap-1.5 text-[12px] text-muted">
-                <Button size="icon" variant="ghost" icon="chevleft" disabled={current === 0} onClick={() => setPage(current - 1)} title={t('rep.prevPage')} />
-                <span className="tabular px-1">{t('audit.pageOf', { page: current + 1, pages: pageCount })}</span>
-                <Button size="icon" variant="ghost" icon="chevright" disabled={current >= pageCount - 1} onClick={() => setPage(current + 1)} title={t('rep.nextPage')} />
-              </div>
-            </div>
+            <PatchPager name="catalog" pageSize={pageSize} onPageSize={changePageSize} info={{ total: rows.length, first: firstShown, last: lastShown, current, pageCount }} onPage={setPage} />
           </>)}
     </Card>
   );

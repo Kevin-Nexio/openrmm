@@ -21,7 +21,7 @@ function harness(rows) {
       calls.push({ name, args });
       return { dispatched: 1 };
     }])),
-    ...Object.fromEntries(['Card', 'Icon', 'Input', 'Button', 'Skeleton', 'EmptyState', 'OsIcon', 'ComplianceBadge', 'ConfirmDialog'].map((v) => [v, v])),
+    ...Object.fromEntries(['Card', 'Icon', 'Input', 'Button', 'Select', 'Skeleton', 'EmptyState', 'OsIcon', 'ComplianceBadge', 'ConfirmDialog'].map((v) => [v, v])),
   };
   vm.createContext(sandbox);
   vm.runInContext(transformSync(treeSource, { loader: 'jsx' }).code, sandbox);
