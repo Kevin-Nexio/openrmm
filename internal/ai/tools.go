@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/p1ngu/rmm/internal/config"
 	"github.com/p1ngu/rmm/internal/jobs"
@@ -103,7 +104,7 @@ func Tools() []Tool {
 		}},
 		{Type: "function", Function: FunctionDef{
 			Name:        "list_patches",
-			Description: "List the OS patches/updates currently missing on a device (Windows KBs, Linux advisories) with their classification (security/critical/...), status, reboot requirement and scan_state freshness/last attempt/error. Cached, legacy, failed or stale scans do not prove compliance; OS packages exclude Docker images and locally installed applications. Read-only — installing patches is a human/policy action.",
+			Description: "List the OS patches/updates currently missing on a device (Windows KBs, Linux advisories) with their classification (security/critical/...), status, reboot requirement and scan_state freshness/last attempt/error, plus the device's reboot status (required/not_required/unknown; observation_fresh=false means it is the last known state, not a current one). Cached, legacy, failed or stale scans do not prove compliance; OS packages exclude Docker images and locally installed applications. Read-only — installing patches is a human/policy action.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"agent_id":{"type":"string","description":"target device id"}},"required":["agent_id"],"additionalProperties":false}`),
 		}},
 		{Type: "function", Function: FunctionDef{
@@ -563,7 +564,38 @@ func listPatches(ctx context.Context, tc ToolContext, args json.RawMessage) (any
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"patches": ps, "scan_state": state}, nil
+	agent, err := tc.Store.GetAgent(ctx, in.AgentID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"patches": ps, "scan_state": state, "reboot": deviceRebootStatus(agent)}, nil
+}
+
+// rebootStatus is the device's last operating-system reboot observation, the
+// same fields the console's reboot badge reads. observation_fresh is false when
+// the device is offline or has not reported recently, so a stale "not_required"
+// is never presented as a current fact.
+type rebootStatus struct {
+	Status           string     `json:"status"`
+	Reason           string     `json:"reason,omitempty"`
+	CheckedAt        *time.Time `json:"checked_at,omitempty"`
+	ObservationFresh bool       `json:"observation_fresh"`
+	Pending          bool       `json:"pending"`
+	PendingSince     *time.Time `json:"pending_since,omitempty"`
+	RequestedAt      *time.Time `json:"requested_at,omitempty"`
+	ObservedAt       *time.Time `json:"observed_at,omitempty"`
+}
+
+func deviceRebootStatus(a *models.Agent) rebootStatus {
+	out := rebootStatus{Status: a.RebootStatus, Reason: a.RebootReason, CheckedAt: a.RebootCheckedAt,
+		Pending: a.RebootPending, PendingSince: a.RebootPendingSince, RequestedAt: a.RebootRequestedAt, ObservedAt: a.RebootObservedAt}
+	if out.Status == "" {
+		out.Status = "unknown"
+	}
+	if a.RebootObservationFresh != nil {
+		out.ObservationFresh = *a.RebootObservationFresh
+	}
+	return out
 }
 
 func proposeScript(ctx context.Context, tc ToolContext, args json.RawMessage) ToolResult {

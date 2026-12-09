@@ -72,19 +72,34 @@ function patchScanVerified(state) {
   if (!Number.isFinite(age) || age < 0 || age > 24 * 3600000) return false;
   return state.scan_mode === 'native' || (state.scan_mode === 'refreshed' && state.last_metadata_refresh === state.last_success);
 }
-function PatchScanSummary({ state, lastScan }) {
+// compact: a fleet table shows one line per device (short freshness and the
+// last successful scan) and the full provenance only when the row is expanded,
+// so a large fleet or tree is not five lines per device. The device page has
+// room for one device and always shows everything.
+function PatchScanSummary({ state, lastScan, compact = false, expanded = false, onToggle }) {
   const mode = ['cached', 'refreshed', 'native'].includes(state?.scan_mode) ? state.scan_mode : 'legacy';
   const pending = state?.status === 'pending' && (!state.deadline || Date.parse(state.deadline) > Date.now());
   const failed = ['failed', 'offline', 'timed_out'].includes(state?.status) || (state?.status === 'pending' && !pending);
   const freshness = pending ? 'pending' : failed ? 'failed' : patchScanVerified(state) ? 'verified' : state?.last_success && Date.now() - Date.parse(state.last_success) > 24 * 3600000 ? 'stale' : 'unverified';
   const scanError = ['busy', 'timeout', 'permission', 'output_limit', 'refresh_failed', 'scan_failed', 'unsupported', 'offline', 'refresh_unverified'].includes(state?.error_code) ? state.error_code : failed ? 'scan_failed' : '';
   const date = (v) => v ? timeAgo(v) : t('patches.never');
-  return <div className="text-[11.5px] space-y-0.5" data-patch-freshness={freshness}>
-    <div className={freshness === 'verified' ? 'text-ok' : failed ? 'text-bad' : 'text-warn'}>{t('pscan.' + freshness)} · {t('pscan.mode.' + mode)}</div>
+  const tone = freshness === 'verified' ? 'text-ok' : failed ? 'text-bad' : 'text-warn';
+  const details = <>
+    <div className={tone}>{t('pscan.' + freshness)} · {t('pscan.mode.' + mode)}</div>
     {scanError && <div className="text-bad">{t('pscan.error.' + scanError)}</div>}
     <div>{t('pscan.attempt')}: {date(state?.last_attempt)}</div>
     <div>{t('pscan.success')}: {date(state?.last_success || lastScan)}</div>
     <div>{t('pscan.catalog')}: {date(state?.last_metadata_refresh)}</div>
+  </>;
+  if (!compact) return <div className="text-[11.5px] space-y-0.5" data-patch-freshness={freshness}>{details}</div>;
+  return <div className="text-[11.5px] space-y-0.5" data-patch-freshness={freshness} data-scan-details={expanded ? 'open' : 'closed'}>
+    <button type="button" onClick={onToggle} aria-expanded={expanded} title={t(expanded ? 'pscan.details.hide' : 'pscan.details.show')}
+      className="inline-flex items-center gap-1 hover:text-ink">
+      <Icon name={expanded ? 'chevdown' : 'chevright'} size={11} />
+      <span className={tone}>{t('pscan.short.' + freshness)}</span>
+      <span>· {date(state?.last_success || lastScan)}</span>
+    </button>
+    {expanded && <div className="ps-4 space-y-0.5">{details}</div>}
   </div>;
 }
 window.PatchScanSummary = PatchScanSummary;
@@ -147,14 +162,39 @@ function complianceRows(data, search, sort) {
     });
 }
 
+// The fleet table's expand-all choice outlives the page and, like the
+// tree/flat choice, belongs to the signed-in user in this browser.
+function scanDetailsKey(user) { return 'rmm-scan-details:' + (user?.id || user?.username || 'anonymous'); }
+function readScanDetailsPref(key) { try { return localStorage.getItem(key) === 'open'; } catch (e) { return false; } }
+function saveScanDetailsPref(key, open) { try { localStorage.setItem(key, open ? 'open' : 'closed'); } catch (e) {} }
 function ComplianceTab() {
   const toast = useToast();
-  const { can } = useAuth();
+  const { can, user } = useAuth();
+  const detailsKey = scanDetailsKey(user);
   const q = useQuery(['compliance'], () => api.compliance(), { invalidateOn: ['devices', 'patches'], poll: 15000 });
   const [search, setSearch] = useState('');
   const [refreshMetadata, setRefreshMetadata] = useState(false);
   const [dispatching, setDispatching] = useState(false);
   const [sort, setSort] = useState({ key: 'hostname', dir: 'asc' });
+  // Scan provenance is one line per device until asked for. The toolbar toggle
+  // sets every row; a row's own toggle overrides it until the next global one.
+  const [allDetails, setAllDetails] = useState(() => readScanDetailsPref(detailsKey));
+  const [openRows, setOpenRows] = useState({});
+  const [downloading, setDownloading] = useState(false);
+  const rowOpen = (id) => openRows[id] ?? allDetails;
+  const toggleRow = (id) => setOpenRows((open) => ({ ...open, [id]: !(open[id] ?? allDetails) }));
+  const toggleAll = () => { const next = !allDetails; setAllDetails(next); setOpenRows({}); saveScanDetailsPref(detailsKey, next); };
+  // The server builds the file from the caller's own access, so it holds every
+  // device they may see (not only the rows the search leaves on screen).
+  const downloadReport = async () => {
+    setDownloading(true);
+    try {
+      const res = await api.downloadComplianceReport();
+      downloadText(res.filename || 'patch-status.csv', res.text, 'text/csv');
+      toast.success?.(t('patches.reportDownloaded'));
+    } catch (e) { toast.error(t('patches.reportFailed'), e.message); }
+    finally { setDownloading(false); }
+  };
   const rows = complianceRows(q.data?.rows || [], search, sort);
   const tree = window.FleetTree.use('compliance', (q.data?.rows || []).some((r) => r.client_id || r.site_id || r.group_id), search);
   const entries = tree.mode === 'tree' ? window.FleetTree.project(rows, (r) => r, (r) => r.agent_id, tree.closed) : rows.map((row) => ({ kind: 'agent', key: 'agent:' + row.agent_id, row }));
@@ -191,9 +231,11 @@ function ComplianceTab() {
           <Input value={search} onChange={(e) => setSearch(e.target.value)} placeholder={t('patches.filterDevices')} className="pl-9 h-8" />
         </div>
         <div className="flex-1" />
+        <Button size="sm" variant="ghost" icon={allDetails ? 'chevdown' : 'chevright'} aria-pressed={allDetails} onClick={toggleAll}>{t(allDetails ? 'pscan.details.collapseAll' : 'pscan.details.expandAll')}</Button>
         <window.FleetTree.Choice tree={tree} />
         {can('patches.manage') && <label className="text-[12px] text-muted flex items-center gap-1.5"><input type="checkbox" checked={refreshMetadata} onChange={(e) => setRefreshMetadata(e.target.checked)} />{t('pscan.refresh')}</label>}
         {can('patches.manage') && <Button disabled={dispatching || !rows.length} size="sm" variant="secondary" icon="refresh" onClick={scanAll}>{t('patches.scanAll')}</Button>}
+        <Button disabled={downloading || q.loading || !(q.data?.rows || []).length} size="sm" variant="secondary" icon="download" title={t('patches.downloadReportHint')} onClick={downloadReport}>{t('patches.downloadReport')}</Button>
       </div>
       {q.loading ? <div className="p-4 space-y-2">{Array.from({ length: 6 }).map((_, i) => <Skeleton key={i} className="h-7 w-full" />)}</div>
         : !rows.length ? <EmptyState icon="shield" title={t('patches.noDevices')} msg={t('patches.noDevicesMsg')} />
@@ -229,7 +271,7 @@ function ComplianceTab() {
                       <td className={cx('px-4 py-2 tabular', r.approved > 0 && 'text-ok font-semibold')}>{r.approved || '—'}</td>
                       <td className={cx('px-4 py-2 tabular', r.failed > 0 && 'text-bad')}>{r.failed}</td>
                       <td className="px-4 py-2"><window.RebootStatusBadge device={r} /></td>
-                      <td className="px-4 py-2 text-faint whitespace-nowrap"><PatchScanSummary state={r.scan_state} lastScan={r.last_scan} /></td>
+                      <td className="px-4 py-2 text-faint whitespace-nowrap"><PatchScanSummary state={r.scan_state} lastScan={r.last_scan} compact expanded={rowOpen(r.agent_id)} onToggle={() => toggleRow(r.agent_id)} /></td>
                       <td className="px-4 py-2 text-right whitespace-nowrap">{can('patches.manage') && (
                         <span className="inline-flex gap-1.5 justify-end">
                           <Button size="sm" variant="ghost" icon="refresh" disabled={r.scan_state?.status === 'pending'} onClick={() => scan(r.agent_id)}>{t('dpatch.scan')}</Button>

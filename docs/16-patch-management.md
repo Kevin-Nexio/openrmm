@@ -178,6 +178,7 @@ POST /api/devices/{id}/reboot            { force?: false }
 GET  /api/patches[?approval=pending|approved|declined]
 POST /api/patches/{id}/approve           { scope_type, scope_id, decision }
 GET  /api/reports/compliance
+GET  /api/reports/compliance/csv[?scope=client|site|group&id=]
 GET/POST/PUT/DELETE /api/patch-policies...
 GET  /api/patch-policies/{id}/review
 POST /api/patch-policies/{id}/activate   { fingerprint }
@@ -206,7 +207,11 @@ reboots.
 
 The AI/MCP catalog provides `list_patches` (read) and `install_patches`.
 `list_patches` retains its `patches` array and also returns `scan_state`, so a
-read-only consumer can distinguish findings from unverified or failed scans. The
+read-only consumer can distinguish findings from unverified or failed scans, and
+`reboot` (`status`, `reason`, `checked_at`, `observation_fresh`, `pending`,
+`pending_since`, `requested_at`, `observed_at`): the device's reboot status,
+where `observation_fresh: false` marks the last known state of a device that is
+not reporting. The
 second one acts, and is bounded by the approval step rather than by the tool:
 `DispatchInstall` claims through `ClaimApprovedPatches`, so it can only install
 identifiers a person **already approved**, and an unapproved one installs nothing.
@@ -289,6 +294,35 @@ click it again to reverse the order. Counts sort numerically and last scans
 chronologically; empty values stay last in either direction. Row actions stay
 attached to the displayed device. The report API adds `description` to each
 row without changing existing fields or the caller’s access scope.
+
+The last-scan column shows one line per device: the short freshness (Verified,
+Pending, Failed, Stale or Unverified) and the time of the last successful scan.
+Click it to show that device's scan source, error, last attempt, last success
+and last verified catalog refresh. **Expand details** opens every row and
+**Collapse details** closes them; the choice is stored per signed-in user in
+this browser. The device's own Patches tab always shows the full details.
+
+**Download report** saves `patch-status-YYYY-MM-DD.csv` from
+`GET /api/reports/compliance/csv`: one row per device the caller may see, not
+only the rows the search leaves on screen. The server builds it from the same
+rows and access scope as the compliance report, and `?scope=&id=` narrows it to
+one client, site or department the caller can see (403 otherwise). Columns, in
+this order (new ones are only ever added at the end):
+
+`hostname`, `description`, `os`, `client`, `site`, `department`,
+`agent_status`, `compliance`, `missing_total`, `missing_security`, `approved`,
+`failed`, `reboot_status`, `reboot_reason`, `reboot_observation_fresh`,
+`reboot_checked_at`, `reboot_pending_since`, `last_scan`, `scan_status`,
+`scan_freshness`, `scan_mode`, `scan_error`, `scan_last_attempt`,
+`scan_last_success`, `scan_last_metadata_refresh`,
+`scan_consecutive_failures`, `agent_id`.
+
+Times are RFC 3339 in UTC, empty when unknown. A device that was never asked to
+scan reads `unknown` / `unknown` / `legacy` in the scan columns. `scan_freshness`
+is the server's value (`verified`, `native`, `unverified`, `stale`, `pending` or
+`unknown`). Device-reported text such as hostnames and reboot reasons is
+written as spreadsheet text, never as a formula. Each account can download the
+report 10 times a minute; beyond that the server answers 429.
 
 The Organization view groups devices by their existing Client, Site and
 Department IDs. Sites show a Department level when at least one device in that

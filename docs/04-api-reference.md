@@ -570,6 +570,7 @@ Two profiles; details in [20-email-notifications](20-email-notifications.md).
 | GET | `/api/reports/hardware?scope=&id=` | `reports.view` | Scope-filtered hardware inventory; each row has `last_logged_in_user` and `last_logged_in_user_at` |
 | GET | `/api/reports/machines?scope=&id=` | `reports.view` | Scope-filtered machine inventory |
 | GET | `/api/reports/compliance` | `reports.view` or `patches.view` | Patch compliance rows in caller scope |
+| GET | `/api/reports/compliance/csv?scope=&id=` | `reports.view` or `patches.view` | The same rows as a CSV download: patch counts, reboot status and scan freshness per device. 10 downloads a minute per account (429 beyond) |
 
 Report `scope` is `client`, `site`, or `group`; an explicitly requested scope
 must be visible to the caller.

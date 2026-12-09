@@ -45,6 +45,14 @@ tag.
   `refresh_metadata`. Migration 049 adds `agent_patch_scan_state`. Thanks to
   Kevin-Nexio for the contribution in
   [#327](https://github.com/openrmm-project/openrmm/pull/327).
+- **Patches > Compliance downloads a patch status report and keeps scan
+  details folded.** **Download report** saves a CSV with each device's patch
+  counts, reboot status and scan freshness, built by the server from the
+  caller's own access (`GET /api/reports/compliance/csv`, `reports.view` or
+  `patches.view`, 10 downloads a minute per account). The last-scan column
+  shows one line per device; a row, or **Expand details** for all rows, opens
+  the full scan provenance. The assistant's `list_patches` now returns the
+  device's reboot status, marked as last known when the device is not reporting.
 
 ### Changed
 

@@ -220,3 +220,42 @@ func TestListPatchesReportsScanStateIntegration(t *testing.T) {
 		t.Fatalf("list_patches reached an out-of-scope device: %s", res.Output)
 	}
 }
+
+// The model reads the device's reboot status with its patches, and an offline
+// device's status is marked as the last known one, never as current.
+func TestListPatchesReportsRebootStatusIntegration(t *testing.T) {
+	f := newPatchFixture(t)
+	tc := f.tc()
+	tc.Permissions[models.PermPatchesView] = true
+	read := func() rebootStatus {
+		t.Helper()
+		res := Execute(f.ctx, tc, "list_patches", json.RawMessage(`{"agent_id":"`+f.mineAgent+`"}`))
+		var out struct {
+			Reboot *rebootStatus `json:"reboot"`
+		}
+		if err := json.Unmarshal([]byte(res.Output), &out); err != nil || out.Reboot == nil {
+			t.Fatalf("list_patches: %s (%v)", res.Output, err)
+		}
+		return *out.Reboot
+	}
+	if got := read(); got.Status != "unknown" || got.ObservationFresh || got.Pending || got.CheckedAt != nil {
+		t.Fatalf("never reported: %+v", got)
+	}
+	if err := f.st.SetAgentStatus(f.ctx, f.mineAgent, models.AgentOnline); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.ObserveReboot(f.ctx, f.mineAgent, &protocol.RebootStatus{Status: "required", Reason: "linux-image-test", BootID: "boot-1"}); err != nil {
+		t.Fatal(err)
+	}
+	got := read()
+	if got.Status != "required" || got.Reason != "linux-image-test" || !got.ObservationFresh || !got.Pending ||
+		got.CheckedAt == nil || got.PendingSince == nil {
+		t.Fatalf("online and required: %+v", got)
+	}
+	if err := f.st.SetAgentStatus(f.ctx, f.mineAgent, models.AgentOffline); err != nil {
+		t.Fatal(err)
+	}
+	if got = read(); got.Status != "required" || got.ObservationFresh {
+		t.Fatalf("offline device presented a current observation: %+v", got)
+	}
+}

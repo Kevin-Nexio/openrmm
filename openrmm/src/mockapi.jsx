@@ -596,6 +596,9 @@ const api = {
   patchCatalog() { return GET('/api/patches'); },
   approvePatch(id, body) { return POST('/api/patches/' + id + '/approve', body); },
   compliance() { return GET('/api/reports/compliance'); },
+  // The same rows as a CSV the server builds, filtered by the caller's access
+  // and budgeted per account; saved with the caller's credentials.
+  downloadComplianceReport() { return api.downloadExport('/api/reports/compliance/csv'); },
   listPatchPolicies() { return GET('/api/patch-policies'); },
   createPatchPolicy(b) { return POST('/api/patch-policies', b); },
   updatePatchPolicy(id, b) { return PUT('/api/patch-policies/' + id, b); },
