@@ -90,9 +90,17 @@ fi
 # and checks every update with it in-process, which needs no OpenSSL at all.
 # With PATH limited to the system's directories, that is every Mac: Homebrew's
 # OpenSSL 3 lives in a directory an ordinary account owns.
+# OpenSSL 3 or later, read from the version line. A case rather than a pipe
+# into "grep -q", the form shellcheck asks for under pipefail (SC2337).
+openssl_is_3_or_later() {
+  case "$(openssl version)" in
+    "OpenSSL "[3-9].* | "OpenSSL "[1-9][0-9].*) return 0 ;;
+  esac
+  return 1
+}
 VERIFY_WITH=""
 if [ -n "$UPDATE_PUBLIC_KEY" ]; then
-  if openssl version | grep -qE '^OpenSSL ([3-9]|[1-9][0-9])\.'; then
+  if openssl_is_3_or_later; then
     VERIFY_WITH=ed25519
   elif [ "$MANIFEST_KEY_COUNT" -gt 0 ]; then
     VERIFY_WITH=p256
