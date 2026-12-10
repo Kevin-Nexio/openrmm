@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for check-workflow-policy.py rules 6 and 7, run by CI next to it."""
+"""Tests for check-workflow-policy.py rules 6, 7 and 8, run by CI next to it."""
 import importlib.util
 import pathlib
 import tempfile
@@ -114,11 +114,60 @@ class ArtifactsByID(unittest.TestCase):
         self.assertEqual(problems(job('report', download(name='coverage'))), [])
 
 
+DIGEST = '@sha256:' + 'ab' * 32
+
+
+def run_step(script):
+    body = ''.join(f'          {line}\n' for line in textwrap.dedent(script).strip().splitlines())
+    return f'      - name: Run\n        run: |\n{body}'
+
+
+class DockerRunImages(unittest.TestCase):
+    def test_tag_without_digest(self):
+        cases = {
+            'literal': 'docker run --rm aquasec/trivy:0.58.1 image x',
+            'variable': "trivy='aquasec/trivy:0.58.1'\ndocker run --rm \"$trivy\" image x",
+            'braced variable': 'img=nginx:1.27\ndocker run --rm ${img} nginx -t',
+            'after a continuation': 'docker run --rm \\\n  -v "$HOME/c:/c" \\\n  aquasec/trivy:0.58.1 image x',
+            'variable the step does not set': 'docker run --rm "$IMAGE"',
+            'name with variables': 'docker run --rm "ghcr.io/$OWNER/tool:1"',
+        }
+        for label, script in cases.items():
+            with self.subTest(label):
+                found = problems(job('scan', run_step(script)))
+                self.assertEqual(len(found), 1, found)
+                self.assertIn('scan runs', found[0])
+                self.assertIn('pin it by digest', found[0])
+
+    def test_pinned_or_read_from_a_pinned_file(self):
+        cases = {
+            'literal': f'docker run --rm aquasec/trivy:0.77.0{DIGEST} image x',
+            'variable': f"image='nginx:1.27.5-alpine{DIGEST}'\ndocker run --rm \"$image\" nginx -t",
+            'command output': 'trivy=$(sed -n "s/^FROM //p" .github/trivy/Dockerfile)\ndocker run "$trivy" image x',
+            'option values are not the image': (
+                f"image='nginx:1{DIGEST}'\n"
+                'docker run --rm --add-host server:127.0.0.1 -e A=b -v "$PWD/a:/b:ro" --name=web "$image" nginx -t'
+            ),
+            'no docker run': 'docker build -t rmm-server:ci .\ndocker save -o a.tar rmm-server:ci',
+        }
+        for label, script in cases.items():
+            with self.subTest(label):
+                self.assertEqual(problems(job('scan', run_step(script))), [])
+
+
 class RepositoryWorkflows(unittest.TestCase):
     def test_every_rule_holds(self):
         workflows = HERE.parent / 'workflows'
         found = [problem for path in sorted(workflows.glob('*.yml')) for problem in policy.check(path)]
         self.assertEqual(found, [])
+
+    def test_trivy_image_pinned_by_digest(self):
+        # ci.yml and images.yml run the image this file names, and refuse it
+        # without a digest; Dependabot updates tag and digest together.
+        lines = (HERE.parent / 'trivy' / 'Dockerfile').read_text().splitlines()
+        refs = [line.split()[1] for line in lines if line.startswith('FROM ')]
+        self.assertEqual(len(refs), 1)
+        self.assertRegex(refs[0], r'^aquasec/trivy:[0-9][0-9.]*@sha256:[0-9a-f]{64}$')
 
 
 if __name__ == '__main__':

@@ -22,7 +22,9 @@ FROM ${NODE_IMAGE} AS frontend-build
 ARG OPENRMM_BASE_PATH=/
 WORKDIR /src/openrmm
 COPY openrmm/package.json openrmm/package-lock.json ./
-RUN npm ci
+# No package's install script runs: the build needs none (esbuild takes its
+# binary from the platform package npm installs beside it).
+RUN npm ci --ignore-scripts
 COPY openrmm/index.html openrmm/config.js ./
 COPY openrmm/scripts ./scripts
 COPY openrmm/src ./src

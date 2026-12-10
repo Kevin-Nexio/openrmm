@@ -8,7 +8,16 @@ are strict; compatibility modes are explicit rollout/lab choices.
 Normal CI verifies module checksums, builds/cross-builds release targets, tests
 Go code, validates installers and nginx/Compose configuration, and runs frontend
 tests/build. `make security-check` runs `go mod verify` plus blocking
-`govulncheck`; Dependabot covers Go modules, Docker images and GitHub Actions.
+`govulncheck`. CI and the release gates also run
+`npm audit --omit=dev --audit-level=high` on the console: its runtime packages
+ship inside the built bundle, where the Trivy scan of the frontend image cannot
+see them. CI, the release gates and the image build install npm packages with
+`--ignore-scripts`, so no package's install script runs there. Trivy runs from
+the image `.github/trivy/Dockerfile` pins by digest, and the workflow policy
+check (`.github/scripts/check-workflow-policy.py`) refuses any `docker run`
+image without a digest. Dependabot covers Go modules, Docker images (the Trivy
+image included), GitHub Actions, and the npm packages of the console and the
+docs site.
 
 The release workflow triggers on a semantic `v*` tag. It requires the tagged
 commit to be on `main`, runs race/vet/test/migration/installer/deployment/frontend
