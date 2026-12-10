@@ -26,6 +26,13 @@ func TestNotificationRouteUpdateValidate(t *testing.T) {
 		t.Fatalf("expected empty user_ids for inherit, got %v", inherit.UserIDs)
 	}
 
+	// A restricted editor may submit no visible picks and keep only accounts
+	// outside its view; the store refuses a selection that would be stored empty.
+	keepHidden := NotificationRouteUpdate{Mode: "selected"}
+	if err := keepHidden.Validate(); err != nil || keepHidden.UserIDs == nil || len(keepHidden.UserIDs) != 0 {
+		t.Fatalf("empty selected request = %v %#v, want valid with empty user_ids", err, keepHidden.UserIDs)
+	}
+
 	maxIDs := make([]string, MaxNotificationRouteRecipients)
 	for i := range maxIDs {
 		maxIDs[i] = uuid.NewString()
@@ -39,7 +46,6 @@ func TestNotificationRouteUpdateValidate(t *testing.T) {
 	for name, bad := range map[string]NotificationRouteUpdate{
 		"empty_mode":     {Mode: ""},
 		"unknown_mode":   {Mode: "automatic"},
-		"empty_selected": {Mode: "selected"},
 		"inherit_users":  {Mode: "inherit", UserIDs: []string{u1}},
 		"invalid_uuid":   {Mode: "selected", UserIDs: []string{"not-a-uuid"}},
 		"over_limit":     {Mode: "selected", UserIDs: overLimit},

@@ -196,15 +196,24 @@ without an OpenRMM account are not accepted.
 
 The editor requires `clients.manage` and `alerts.manage`, plus control of the
 complete target Client or Site. Its recipient search is scoped and limited to
-200 results per query. Restricted callers can view and select only accounts
+200 results per query. Account email addresses are shown, and matched by the
+search, only for editors who also hold `users.manage`; other editors see and
+search usernames only. Restricted callers can view and select only accounts
 whose scopes are contained within their own access scope (or themselves):
 unrestricted accounts, parent-Client accounts, multi-tenant accounts and
-sibling-Site accounts are never returned to a Site-limited editor. Only an
-unavailable count is shown. Unavailable selections are explicitly removed when
-an editor saves the remaining valid accounts. At most 200 unique accounts can be
-selected; a selected mode cannot be saved empty. Removing the last account later
-leaves an empty explicit selection; it does **not** restore automatic delivery.
-Choose inheritance or select another account to resume notifications deliberately.
+sibling-Site accounts are never returned to a Site-limited editor.
+
+Selected accounts outside a restricted editor's access scope are shown only as
+a count. They still receive the alerts, and they stay selected when that
+editor saves: a restricted editor changes only the accounts it can see. It may
+clear all of them while the others remain. Selections that can no longer
+receive the alerts (disabled, without an address or `alerts.view`, or with no
+scope in the target) are counted separately as unavailable and are removed when
+any editor saves. Switching to inheritance stores no accounts, whoever saves it.
+At most 200 unique accounts can be selected, counting the kept ones; a selected
+mode is never stored empty. Removing the last account later leaves an empty
+explicit selection; it does **not** restore automatic delivery. Choose
+inheritance or select another account to resume notifications deliberately.
 
 Changes apply to **new incidents**. Opening an incident captures the effective
 route, origin, version and recipient IDs. Recovery messages keep that original
@@ -227,8 +236,13 @@ another Client/Site creates a separate editor. Access errors clear recipient dat
 | GET/PUT | `/api/sites/{id}/notification-routing` | `clients.manage` + `alerts.manage`, complete Site scope |
 | GET | Either path plus `/recipients?q=...` | Same target access, caller-contained scoped account options |
 
-PUT accepts only `expected_version`, `mode` (`inherit` or `selected`) and `user_ids`.
-GET returns local configuration, effective origin and authorized recipient labels.
+PUT accepts only `expected_version`, `mode` (`inherit` or `selected`) and `user_ids`;
+`selected` always carries `user_ids`, which lists the editor's visible picks and
+may be empty only while accounts outside its scope remain selected.
+GET returns local configuration, effective origin and authorized recipient labels,
+with `hidden_count` (selected accounts outside the caller's scope) and
+`unavailable_count` (selected accounts that cannot receive the alerts) for both
+the local and the effective selection. `email` is present only with `users.manage`.
 Recipient searches accept up to 200 Unicode characters (no NUL bytes). No route
 changes are available to AI tools in this feature.
 

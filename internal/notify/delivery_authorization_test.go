@@ -235,7 +235,7 @@ func TestClientSiteRoutingActualSMTPAndNonincidentCompatibilityIntegration(t *te
 			bob := newRecipient(t, ctx, st, "bob@example.test", true)
 			save := func(version int64, ids ...string) {
 				t.Helper()
-				if _, err := st.UpdateNotificationRouting(ctx, "client", client.ID, "", "operator", version, models.NotificationRouteUpdate{Mode: "selected", UserIDs: ids}); err != nil {
+				if _, err := st.UpdateNotificationRouting(ctx, "client", client.ID, models.NotificationRouteViewer{}, "operator", version, models.NotificationRouteUpdate{Mode: "selected", UserIDs: ids}); err != nil {
 					t.Fatal(err)
 				}
 			}

@@ -8,7 +8,7 @@ const source = await readFile(new URL('../src/notification-routing.jsx', import.
 const screens = await readFile(new URL('../src/screens-rmm2.jsx', import.meta.url), 'utf8');
 const users = [{ id: 'a', username: 'Alice', email: 'alice@example.test' }, { id: 'b', username: 'Bob', email: 'bob@example.test' }];
 const initial = () => ({ local: { version: 0, mode: 'inherit', user_ids: [], recipients: [], unavailable_count: 0 }, effective: { mode: 'selected', source_name: 'Client A', recipients: [users[0]], unavailable_count: 1 } });
-function harness({ canManage = true, canAlerts = true, initialGetError } = {}) {
+function harness({ canManage = true, canAlerts = true, initialGetError, optionUsers = users } = {}) {
   const states = [], effects = [], calls = [];
   const timers = new Map();
   let nextTimer = 1;
@@ -24,7 +24,7 @@ function harness({ canManage = true, canAlerts = true, initialGetError } = {}) {
     t: (key, args) => key + (args ? JSON.stringify(args) : ''), formatList: (a) => a.join(', '), window: { dataBus: { emit() {} } },
     api: {
       async getNotificationRouting(...args) { calls.push(['get', ...args]); if (getError) throw getError; return structuredClone(server); },
-      async notificationRouteRecipients(...args) { calls.push(['options', ...args]); if (optionsError) throw optionsError; return { recipients: users.filter((u) => u.username.toLowerCase().includes(args[2].toLowerCase())), has_more: false }; },
+      async notificationRouteRecipients(...args) { calls.push(['options', ...args]); if (optionsError) throw optionsError; return { recipients: optionUsers.filter((u) => u.username.toLowerCase().includes(args[2].toLowerCase())), has_more: false }; },
       async updateNotificationRouting(...args) { calls.push(['put', ...JSON.parse(JSON.stringify(args))]); if (updateError) throw updateError; const body = args[2]; server.local = { ...server.local, ...body, version: server.local.version + 1, recipients: users.filter((u) => body.user_ids.includes(u.id)) }; return structuredClone(server); },
     },
     ...Object.fromEntries(['Button', 'Skeleton', 'Field', 'Select', 'Input'].map((s) => [s, s])),
@@ -101,4 +101,34 @@ test('missing permission makes no requests, 403 on load avoids options fetch, an
   const ui = harness(); await ui.flush(); ui.mode('selected'); await ui.flush(); ui.pick(0, true); ui.errors(undefined, { status: 403 }); ui.search('denied'); await ui.flush();
   assert.match(ui.text(), /routing.denied/); assert.doesNotMatch(ui.text(), /alice@example.test|bob@example.test|Client A/); assert.equal(ui.button('action.save'), undefined);
   assert.match(screens, /key=\{'client:' \+ client.id\}/); assert.match(screens, /key=\{'site:' \+ site.id\}/);
+});
+
+test('selected accounts outside the editor scope are reported apart from unavailable ones and kept on save', async () => {
+  const ui = harness(); const data = initial();
+  data.local = { version: 2, mode: 'selected', user_ids: ['a'], recipients: [users[0]], hidden_count: 1, unavailable_count: 0 };
+  data.effective = { mode: 'selected', source_name: 'Site A', recipients: [users[0]], hidden_count: 1, unavailable_count: 0 };
+  ui.setServer(data); await ui.flush();
+  ui.button('routing.reload').props.onClick(); await ui.flush();
+  const shows = (s) => ui.find((n) => (n.children || []).flat(Infinity).includes(s)).length > 0;
+  assert.ok(shows('routing.hidden{"n":1}'), 'effective recipients outside the scope are counted as still receiving');
+  assert.ok(shows('routing.keepHidden{"n":1}'), 'the selection says those accounts stay selected');
+  assert.ok(shows('routing.limit{"n":2}'), 'kept accounts count toward the limit');
+  assert.doesNotMatch(ui.text(), /routing\.removeUnavailable|routing\.noEffective|routing\.unavailable/);
+  assert.equal(ui.button('action.save').props.disabled, true, 'kept accounts alone are not a change');
+  ui.pick(0, false);
+  assert.ok(shows('routing.limit{"n":1}'));
+  assert.equal(ui.button('action.save').props.disabled, false, 'an editor may keep only the accounts outside its view');
+  await ui.button('action.save').props.onClick(); await ui.flush();
+  assert.deepEqual(ui.calls.filter((c) => c[0] === 'put').at(-1)[3], { expected_version: 2, mode: 'selected', user_ids: [] });
+});
+
+test('accounts without a visible address show the username only', async () => {
+  const names = [{ id: 'a', username: 'Alice' }, { id: 'b', username: 'Bob' }];
+  const ui = harness({ optionUsers: names }); const data = initial();
+  data.effective = { mode: 'selected', source_name: 'Client A', recipients: [names[0]], hidden_count: 0, unavailable_count: 0 };
+  ui.setServer(data); await ui.flush();
+  ui.button('routing.reload').props.onClick(); await ui.flush();
+  ui.mode('selected'); await ui.flush();
+  assert.match(ui.text(), /Alice/); assert.match(ui.text(), /Bob/);
+  assert.doesNotMatch(ui.text(), /undefined|\(\)|@/);
 });

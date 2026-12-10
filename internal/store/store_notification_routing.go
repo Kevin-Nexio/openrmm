@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -16,7 +17,14 @@ import (
 	"github.com/p1ngu/rmm/internal/models"
 )
 
-var ErrNotificationRecipients = errors.New("some recipients are unavailable for this scope")
+var (
+	ErrNotificationRecipients = errors.New("some recipients are unavailable for this scope")
+	// ErrNotificationRouteEmpty refuses a selected route that would store no account.
+	ErrNotificationRouteEmpty = errors.New("selected mode requires recipients")
+	// ErrNotificationRouteTooLarge refuses a save whose picks, plus the accounts
+	// kept for a restricted editor, exceed the recipient limit.
+	ErrNotificationRouteTooLarge = fmt.Errorf("at most %d recipients", models.MaxNotificationRouteRecipients)
+)
 
 func canonicalRoutingUUID(id string) (string, error) {
 	u, err := uuid.Parse(id)
@@ -24,6 +32,18 @@ func canonicalRoutingUUID(id string) (string, error) {
 		return "", fmt.Errorf("invalid scope ID")
 	}
 	return u.String(), nil
+}
+
+func canonicalRouteViewer(viewer models.NotificationRouteViewer) (models.NotificationRouteViewer, error) {
+	if viewer.ScopeUserID == "" {
+		return viewer, nil
+	}
+	id, err := canonicalRoutingUUID(viewer.ScopeUserID)
+	if err != nil {
+		return viewer, err
+	}
+	viewer.ScopeUserID = id
+	return viewer, nil
 }
 
 func routingTarget(ctx context.Context, q dbQuerier, scopeType, scopeID string, lock bool) (clientID, siteID, name string, err error) {
@@ -104,18 +124,21 @@ const routeRecipientCallerVisible = `($6::uuid IS NULL
    )
   ))))`
 
-func routeRecipients(ctx context.Context, q dbQuerier, clientID, siteID, callerScopeUserID, search string, ids []string, onlyIDs bool) ([]models.NotificationRouteRecipient, error) {
+// routeRecipients returns the eligible accounts the viewer may see. Addresses
+// are returned, and matched by the search, only when viewer.Emails is set: a
+// viewer without users.manage can neither read nor probe them.
+func routeRecipients(ctx context.Context, q dbQuerier, clientID, siteID string, viewer models.NotificationRouteViewer, search string, ids []string, onlyIDs bool) ([]models.NotificationRouteRecipient, error) {
 	if ids == nil {
 		ids = []string{}
 	}
-	rows, err := q.Query(ctx, `SELECT u.id,u.username,u.email FROM users u
+	rows, err := q.Query(ctx, `SELECT u.id,u.username,CASE WHEN $7::boolean THEN u.email ELSE '' END FROM users u
  WHERE u.disabled_at IS NULL AND u.email IS NOT NULL AND u.email<>''
  AND EXISTS(SELECT 1 FROM role_permissions rp WHERE rp.role_key=u.role AND rp.permission='alerts.view')
  AND `+routeRecipientIntersection+`
  AND `+routeRecipientCallerVisible+`
  AND (NOT $3 OR u.id=ANY($4::uuid[]))
- AND ($5='' OR strpos(lower(u.username),lower($5))>0 OR strpos(lower(u.email),lower($5))>0)
- ORDER BY lower(u.username),u.id LIMIT 201`, notificationUUID(clientID), notificationUUID(siteID), onlyIDs, ids, search, notificationUUID(callerScopeUserID))
+ AND ($5='' OR strpos(lower(u.username),lower($5))>0 OR ($7::boolean AND strpos(lower(u.email),lower($5))>0))
+ ORDER BY lower(u.username),u.id LIMIT 201`, notificationUUID(clientID), notificationUUID(siteID), onlyIDs, ids, search, notificationUUID(viewer.ScopeUserID), viewer.Emails)
 	if err != nil {
 		return nil, err
 	}
@@ -131,7 +154,7 @@ func routeRecipients(ctx context.Context, q dbQuerier, clientID, siteID, callerS
 	return out, rows.Err()
 }
 
-func (s *Store) NotificationRouteRecipientOptions(ctx context.Context, scopeType, scopeID, callerScopeUserID, search string) ([]models.NotificationRouteRecipient, bool, error) {
+func (s *Store) NotificationRouteRecipientOptions(ctx context.Context, scopeType, scopeID string, viewer models.NotificationRouteViewer, search string) ([]models.NotificationRouteRecipient, bool, error) {
 	if !utf8.ValidString(search) || strings.ContainsRune(search, 0) || utf8.RuneCountInString(search) > 200 {
 		return nil, false, fmt.Errorf("invalid recipient search")
 	}
@@ -139,17 +162,14 @@ func (s *Store) NotificationRouteRecipientOptions(ctx context.Context, scopeType
 	if err != nil {
 		return nil, false, err
 	}
-	if callerScopeUserID != "" {
-		callerScopeUserID, err = canonicalRoutingUUID(callerScopeUserID)
-		if err != nil {
-			return nil, false, err
-		}
+	if viewer, err = canonicalRouteViewer(viewer); err != nil {
+		return nil, false, err
 	}
 	clientID, siteID, _, err := routingTarget(ctx, s.pool, scopeType, scopeID, false)
 	if err != nil {
 		return nil, false, err
 	}
-	users, err := routeRecipients(ctx, s.pool, clientID, siteID, callerScopeUserID, strings.TrimSpace(search), nil, false)
+	users, err := routeRecipients(ctx, s.pool, clientID, siteID, viewer, strings.TrimSpace(search), nil, false)
 	more := len(users) > 200
 	if more {
 		users = users[:200]
@@ -157,7 +177,33 @@ func (s *Store) NotificationRouteRecipientOptions(ctx context.Context, scopeType
 	return users, more, err
 }
 
-func notificationRoutingView(ctx context.Context, q dbQuerier, scopeType, scopeID, callerScopeUserID string) (*models.NotificationRoutingView, error) {
+// routeAudience splits a stored selection for one viewer: the accounts it may
+// see, the eligible accounts outside its view (they still receive alerts), and
+// how many accounts can no longer receive these alerts for the target.
+func routeAudience(ctx context.Context, q dbQuerier, clientID, siteID string, viewer models.NotificationRouteViewer, ids []string) (visible []models.NotificationRouteRecipient, hidden []string, unavailable int, err error) {
+	if visible, err = routeRecipients(ctx, q, clientID, siteID, viewer, "", ids, true); err != nil {
+		return nil, nil, 0, err
+	}
+	eligible := visible
+	if viewer.ScopeUserID != "" && len(visible) < len(ids) {
+		// Unrestricted eligibility read; only IDs and a count leave this function.
+		if eligible, err = routeRecipients(ctx, q, clientID, siteID, models.NotificationRouteViewer{}, "", ids, true); err != nil {
+			return nil, nil, 0, err
+		}
+	}
+	shown := make(map[string]bool, len(visible))
+	for _, u := range visible {
+		shown[u.ID] = true
+	}
+	for _, u := range eligible {
+		if !shown[u.ID] {
+			hidden = append(hidden, u.ID)
+		}
+	}
+	return visible, hidden, len(ids) - len(eligible), nil
+}
+
+func notificationRoutingView(ctx context.Context, q dbQuerier, scopeType, scopeID string, viewer models.NotificationRouteViewer) (*models.NotificationRoutingView, error) {
 	clientID, siteID, _, err := routingTarget(ctx, q, scopeType, scopeID, false)
 	if err != nil {
 		return nil, err
@@ -169,7 +215,7 @@ func notificationRoutingView(ctx context.Context, q dbQuerier, scopeType, scopeI
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
 	}
-	users, err := routeRecipients(ctx, q, clientID, siteID, callerScopeUserID, "", ids, true)
+	users, hidden, unavailable, err := routeAudience(ctx, q, clientID, siteID, viewer, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -177,29 +223,27 @@ func notificationRoutingView(ctx context.Context, q dbQuerier, scopeType, scopeI
 	for _, u := range users {
 		result.Local.UserIDs = append(result.Local.UserIDs, u.ID)
 	}
-	result.Local.UnavailableCount = len(ids) - len(users)
+	result.Local.HiddenCount = len(hidden)
+	result.Local.UnavailableCount = unavailable
 	effective, name, err := effectiveNotificationRoute(ctx, q, clientID, siteID)
 	if err != nil {
 		return nil, err
 	}
-	users, err = routeRecipients(ctx, q, clientID, siteID, callerScopeUserID, "", effective.UserIDs, true)
+	users, hidden, unavailable, err = routeAudience(ctx, q, clientID, siteID, viewer, effective.UserIDs)
 	if err != nil {
 		return nil, err
 	}
-	result.Effective = models.EffectiveNotificationRouteView{Mode: effective.Mode, ScopeType: effective.ScopeType, ScopeID: effective.ScopeID, SourceName: name, Version: effective.Version, Recipients: users, UnavailableCount: len(effective.UserIDs) - len(users)}
+	result.Effective = models.EffectiveNotificationRouteView{Mode: effective.Mode, ScopeType: effective.ScopeType, ScopeID: effective.ScopeID, SourceName: name, Version: effective.Version, Recipients: users, HiddenCount: len(hidden), UnavailableCount: unavailable}
 	return result, nil
 }
 
-func (s *Store) GetNotificationRouting(ctx context.Context, scopeType, scopeID, callerScopeUserID string) (*models.NotificationRoutingView, error) {
+func (s *Store) GetNotificationRouting(ctx context.Context, scopeType, scopeID string, viewer models.NotificationRouteViewer) (*models.NotificationRoutingView, error) {
 	scopeID, err := canonicalRoutingUUID(scopeID)
 	if err != nil {
 		return nil, err
 	}
-	if callerScopeUserID != "" {
-		callerScopeUserID, err = canonicalRoutingUUID(callerScopeUserID)
-		if err != nil {
-			return nil, err
-		}
+	if viewer, err = canonicalRouteViewer(viewer); err != nil {
+		return nil, err
 	}
 	// Configuration, inherited origin and visible labels belong to one read snapshot.
 	tx, err := s.connections.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
@@ -207,7 +251,7 @@ func (s *Store) GetNotificationRouting(ctx context.Context, scopeType, scopeID, 
 		return nil, err
 	}
 	defer rollbackTx(ctx, tx)
-	result, err := notificationRoutingView(ctx, tx, scopeType, scopeID, callerScopeUserID)
+	result, err := notificationRoutingView(ctx, tx, scopeType, scopeID, viewer)
 	if err != nil {
 		return nil, err
 	}
@@ -217,7 +261,26 @@ func (s *Store) GetNotificationRouting(ctx context.Context, scopeType, scopeID, 
 	return result, nil
 }
 
-func (s *Store) UpdateNotificationRouting(ctx context.Context, scopeType, scopeID, callerScopeUserID, actor string, expected int64, update models.NotificationRouteUpdate) (*models.NotificationRoutingView, error) {
+// routeSelection is the account set a save stores: the editor's picks plus the
+// eligible selected accounts outside its view, which it can neither see nor
+// remove. Switching to inherit stores none.
+func routeSelection(update models.NotificationRouteUpdate, kept []string) ([]string, error) {
+	if update.Mode != "selected" {
+		return []string{}, nil
+	}
+	ids := append(append([]string{}, update.UserIDs...), kept...)
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	if len(ids) == 0 {
+		return nil, ErrNotificationRouteEmpty
+	}
+	if len(ids) > models.MaxNotificationRouteRecipients {
+		return nil, ErrNotificationRouteTooLarge
+	}
+	return ids, nil
+}
+
+func (s *Store) UpdateNotificationRouting(ctx context.Context, scopeType, scopeID string, viewer models.NotificationRouteViewer, actor string, expected int64, update models.NotificationRouteUpdate) (*models.NotificationRoutingView, error) {
 	if expected < 0 {
 		return nil, fmt.Errorf("expected_version must be nonnegative")
 	}
@@ -225,11 +288,8 @@ func (s *Store) UpdateNotificationRouting(ctx context.Context, scopeType, scopeI
 	if err != nil {
 		return nil, err
 	}
-	if callerScopeUserID != "" {
-		callerScopeUserID, err = canonicalRoutingUUID(callerScopeUserID)
-		if err != nil {
-			return nil, err
-		}
+	if viewer, err = canonicalRouteViewer(viewer); err != nil {
+		return nil, err
 	}
 	if err := update.Validate(); err != nil {
 		return nil, err
@@ -245,28 +305,47 @@ func (s *Store) UpdateNotificationRouting(ctx context.Context, scopeType, scopeI
 	}
 	var routeID, prevMode string
 	var version int64
-	err = tx.QueryRow(ctx, `SELECT id,mode,version FROM notification_routes WHERE ($1='client' AND client_id=$2) OR ($1='site' AND site_id=$2)`, scopeType, scopeID).Scan(&routeID, &prevMode, &version)
+	var stored []string
+	err = tx.QueryRow(ctx, `SELECT id,mode,version,ARRAY(SELECT user_id::text FROM notification_route_users WHERE route_id=nr.id ORDER BY user_id)
+ FROM notification_routes nr WHERE ($1='client' AND client_id=$2) OR ($1='site' AND site_id=$2)`, scopeType, scopeID).Scan(&routeID, &prevMode, &version, &stored)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
 	}
 	if version != expected {
 		return nil, ErrConflict
 	}
+	// A restricted editor changes only the part of a selection it can see. The
+	// stored accounts outside its view are re-read below and kept while eligible.
+	keepHidden := update.Mode == "selected" && prevMode == "selected" && viewer.ScopeUserID != "" && len(stored) > 0
+	locked := update.UserIDs
+	if keepHidden {
+		locked = append(append([]string{}, update.UserIDs...), stored...)
+	}
 	// Lock candidate users in sorted UUID order before reading eligibility or
 	// mutating notification_route_users: matches DeleteUser's users -> child lock
 	// order (preventing AB-BA deadlocks) and closes READ COMMITTED TOCTOU races
 	// against concurrent disable, role, email, or scope changes.
-	if len(update.UserIDs) > 0 {
-		if _, err = tx.Exec(ctx, `SELECT id FROM users WHERE id=ANY($1::uuid[]) ORDER BY id FOR SHARE`, update.UserIDs); err != nil {
+	if len(locked) > 0 {
+		if _, err = tx.Exec(ctx, `SELECT id FROM users WHERE id=ANY($1::uuid[]) ORDER BY id FOR SHARE`, locked); err != nil {
 			return nil, err
 		}
 	}
-	users, err := routeRecipients(ctx, tx, clientID, siteID, callerScopeUserID, "", update.UserIDs, true)
+	users, err := routeRecipients(ctx, tx, clientID, siteID, viewer, "", update.UserIDs, true)
 	if err != nil {
 		return nil, err
 	}
 	if len(users) != len(update.UserIDs) {
 		return nil, ErrNotificationRecipients
+	}
+	var kept []string
+	if keepHidden {
+		if _, kept, _, err = routeAudience(ctx, tx, clientID, siteID, viewer, stored); err != nil {
+			return nil, err
+		}
+	}
+	selection, err := routeSelection(update, kept)
+	if err != nil {
+		return nil, err
 	}
 	if routeID == "" {
 		routeID = newID()
@@ -286,7 +365,7 @@ func (s *Store) UpdateNotificationRouting(ctx context.Context, scopeType, scopeI
 	if _, err = tx.Exec(ctx, `DELETE FROM notification_route_users WHERE route_id=$1`, routeID); err != nil {
 		return nil, err
 	}
-	for _, id := range update.UserIDs {
+	for _, id := range selection {
 		if _, err = tx.Exec(ctx, `INSERT INTO notification_route_users(route_id,user_id) VALUES($1,$2)`, routeID, id); err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "23503" {
@@ -297,19 +376,20 @@ func (s *Store) UpdateNotificationRouting(ctx context.Context, scopeType, scopeI
 	}
 	// Build the response before taking the global audit_log_chain advisory lock
 	// so audit writing stays strictly the final statement before commit.
-	result, err := notificationRoutingView(ctx, tx, scopeType, scopeID, callerScopeUserID)
+	result, err := notificationRoutingView(ctx, tx, scopeType, scopeID, viewer)
 	if err != nil {
 		return nil, err
 	}
 	detail, _ := json.Marshal(map[string]any{
-		"scope_type":      scopeType,
-		"name":            targetName,
-		"version":         version + 1,
-		"previous_mode":   prevMode,
-		"changed_fields":  []string{"mode", "recipients"},
-		"mode":            update.Mode,
-		"recipient_count": len(update.UserIDs),
-		"user_ids":        update.UserIDs,
+		"scope_type":        scopeType,
+		"name":              targetName,
+		"version":           version + 1,
+		"previous_mode":     prevMode,
+		"changed_fields":    []string{"mode", "recipients"},
+		"mode":              update.Mode,
+		"recipient_count":   len(selection),
+		"kept_hidden_count": len(kept),
+		"user_ids":          selection,
 	})
 	if err = s.addAuditTx(ctx, tx, actor, "notification.routing.update", scopeID, detail); err != nil {
 		return nil, err

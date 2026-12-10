@@ -31,7 +31,10 @@ tag.
     timeout. `task.approve` and `job.autonomous` record the timeout too.
 - Client/Site alert email recipient settings with explicit inheritance or
   replacement, scoped existing-account selection and conflict-safe audited saves.
-  New incidents capture their route for consistent recovery notifications; current
+  Account email addresses are shown only to editors who also hold `users.manage`.
+  A restricted editor's save keeps the selected accounts outside its access scope,
+  which the editor sees counted apart from selections that can no longer receive
+  alerts. New incidents capture their route for consistent recovery notifications; current
   recipient rights are still enforced before delivery. Migration 048 preserves
   automatic behavior for existing incidents. Upgrade all server/worker instances
   together before configuring routes.

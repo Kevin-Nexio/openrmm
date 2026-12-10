@@ -2,6 +2,8 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -80,5 +82,50 @@ func TestCanonicalRoutingUUID(t *testing.T) {
 		if _, err := canonicalRoutingUUID(bad); err == nil {
 			t.Errorf("canonicalRoutingUUID(%q) succeeded, want error", bad)
 		}
+	}
+}
+
+func TestCanonicalRouteViewer(t *testing.T) {
+	id := uuid.NewString()
+	got, err := canonicalRouteViewer(models.NotificationRouteViewer{ScopeUserID: strings.ToUpper(id), Emails: true})
+	if err != nil || got.ScopeUserID != id || !got.Emails {
+		t.Fatalf("canonical viewer = %+v %v", got, err)
+	}
+	if got, err = canonicalRouteViewer(models.NotificationRouteViewer{}); err != nil || got.ScopeUserID != "" || got.Emails {
+		t.Fatalf("unrestricted viewer = %+v %v", got, err)
+	}
+	if _, err = canonicalRouteViewer(models.NotificationRouteViewer{ScopeUserID: "urn:uuid:" + id}); err == nil {
+		t.Fatal("non-canonical viewer accepted")
+	}
+}
+
+// A restricted editor's save stores its picks plus the selected accounts outside
+// its view; the stored set is never empty in selected mode nor over the limit.
+func TestRouteSelectionKeepsHiddenRecipients(t *testing.T) {
+	a, b, hidden := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	got, err := routeSelection(models.NotificationRouteUpdate{Mode: "selected", UserIDs: []string{b, a}}, []string{hidden, a})
+	want := []string{a, b, hidden}
+	slices.Sort(want)
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("merged selection = %v %v, want %v", got, err, want)
+	}
+	if got, err = routeSelection(models.NotificationRouteUpdate{Mode: "selected", UserIDs: []string{}}, []string{hidden}); err != nil || !slices.Equal(got, []string{hidden}) {
+		t.Fatalf("only hidden kept = %v %v", got, err)
+	}
+	if got, err = routeSelection(models.NotificationRouteUpdate{Mode: "inherit"}, []string{hidden}); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("inherit stores accounts: %v %v", got, err)
+	}
+	if _, err = routeSelection(models.NotificationRouteUpdate{Mode: "selected", UserIDs: []string{}}, nil); !errors.Is(err, ErrNotificationRouteEmpty) {
+		t.Fatalf("empty selection = %v, want ErrNotificationRouteEmpty", err)
+	}
+	picks := make([]string, models.MaxNotificationRouteRecipients)
+	for i := range picks {
+		picks[i] = uuid.NewString()
+	}
+	if got, err = routeSelection(models.NotificationRouteUpdate{Mode: "selected", UserIDs: picks}, picks[:5]); err != nil || len(got) != models.MaxNotificationRouteRecipients {
+		t.Fatalf("overlap counted twice: %d %v", len(got), err)
+	}
+	if _, err = routeSelection(models.NotificationRouteUpdate{Mode: "selected", UserIDs: picks}, []string{hidden}); !errors.Is(err, ErrNotificationRouteTooLarge) {
+		t.Fatalf("over the limit with kept accounts = %v, want ErrNotificationRouteTooLarge", err)
 	}
 }

@@ -32,13 +32,20 @@ func (s *Server) requireRoutingScope(w http.ResponseWriter, r *http.Request, sco
 	return id, s.requireScope(w, r, scope, id)
 }
 
+// routeViewer describes the caller to the routing store. Routing needs
+// clients.manage + alerts.manage; account e-mail addresses also need
+// users.manage, the permission that lists users with their addresses.
+func (s *Server) routeViewer(r *http.Request) models.NotificationRouteViewer {
+	return models.NotificationRouteViewer{ScopeUserID: s.scopeUserID(r), Emails: hasPermission(r, models.PermUsersManage)}
+}
+
 func (s *Server) getNotificationRouting(scope string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id, ok := s.requireRoutingScope(w, r, scope)
 		if !ok {
 			return
 		}
-		result, err := s.store.GetNotificationRouting(r.Context(), scope, id, s.scopeUserID(r))
+		result, err := s.store.GetNotificationRouting(r.Context(), scope, id, s.routeViewer(r))
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeErr(w, http.StatusNotFound, "scope not found")
@@ -62,7 +69,7 @@ func (s *Server) notificationRouteRecipientOptions(scope string) http.HandlerFun
 			writeErr(w, http.StatusBadRequest, "invalid recipient search")
 			return
 		}
-		users, more, err := s.store.NotificationRouteRecipientOptions(r.Context(), scope, id, s.scopeUserID(r), query)
+		users, more, err := s.store.NotificationRouteRecipientOptions(r.Context(), scope, id, s.routeViewer(r), query)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeErr(w, http.StatusNotFound, "scope not found")
@@ -120,6 +127,10 @@ func decodeNotificationRouting(r io.Reader) (models.NotificationRouteUpdate, int
 	if in.ExpectedVersion == nil || *in.ExpectedVersion < 0 {
 		return in.NotificationRouteUpdate, 0, bad
 	}
+	// A selection is always explicit, even when it lists no visible account.
+	if in.Mode == "selected" && !seen["user_ids"] {
+		return in.NotificationRouteUpdate, 0, bad
+	}
 	if err = in.Validate(); err != nil {
 		return in.NotificationRouteUpdate, 0, err
 	}
@@ -137,13 +148,17 @@ func (s *Server) putNotificationRouting(scope string) http.HandlerFunc {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		result, err := s.store.UpdateNotificationRouting(r.Context(), scope, id, s.scopeUserID(r), actorOf(r), version, update)
+		result, err := s.store.UpdateNotificationRouting(r.Context(), scope, id, s.routeViewer(r), actorOf(r), version, update)
 		if errors.Is(err, store.ErrConflict) {
 			writeErr(w, http.StatusConflict, "notification routing changed; reload before saving")
 			return
 		}
 		if errors.Is(err, store.ErrNotificationRecipients) {
 			writeErr(w, http.StatusBadRequest, "some recipients are unavailable for this scope")
+			return
+		}
+		if errors.Is(err, store.ErrNotificationRouteEmpty) || errors.Is(err, store.ErrNotificationRouteTooLarge) {
+			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		if errors.Is(err, store.ErrNotFound) {

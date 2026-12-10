@@ -81,6 +81,45 @@ func TestNotificationRoutingScopeAndPrivacyE2E(t *testing.T) {
 			}
 		}
 	}
+	// The Site manager sees the inherited Client selection split: its own-Site
+	// account, three accounts outside its view that still receive the alerts,
+	// and the sibling-Site account that cannot receive them.
+	var managerView models.NotificationRoutingView
+	if r := f.do(token, http.MethodGet, sitePath, nil); r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &managerView) != nil {
+		t.Fatalf("manager view=%d %s", r.Code, r.Body)
+	}
+	if e := managerView.Effective; len(e.Recipients) != 1 || e.Recipients[0].ID != own.ID || e.HiddenCount != 3 || e.UnavailableCount != 1 {
+		t.Fatalf("manager effective split=%+v", e)
+	}
+	// Addresses need users.manage: a routing editor without it sees and
+	// searches usernames only, while an administrator sees the address.
+	if _, err = f.st.CreateRole(f.ctx, &models.Role{Key: "route_editor", Name: "Route Editor", Permissions: []string{models.PermClientsView, models.PermClientsManage, models.PermAlertsView, models.PermAlertsManage}}); err != nil {
+		t.Fatal(err)
+	}
+	editor, err := f.st.CreateUserWithScopes(f.ctx, "route-editor", "hash", "route_editor", []models.UserScope{{ScopeType: models.ScopeSite, ScopeID: f.siteA1.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	editorToken := auth.NewToken()
+	if err = f.st.CreateSession(f.ctx, editor.ID, auth.Hash(editorToken), time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.do(editorToken, http.MethodGet, "/api/users", nil); r.Code != 403 {
+		t.Fatalf("route editor listed users=%d", r.Code)
+	}
+	for _, path := range []string{sitePath, sitePath + "/recipients", sitePath + "/recipients?q=" + url.QueryEscape(own.Username)} {
+		r := f.do(editorToken, http.MethodGet, path, nil)
+		if r.Code != 200 || !strings.Contains(r.Body.String(), own.ID) || strings.Contains(r.Body.String(), "@example.test") || strings.Contains(r.Body.String(), `"email"`) {
+			t.Fatalf("route editor read %s=%d %s", path, r.Code, r.Body)
+		}
+	}
+	addressQuery := sitePath + "/recipients?q=" + url.QueryEscape(own.Username+"@example.test")
+	if r := f.do(editorToken, http.MethodGet, addressQuery, nil); r.Code != 200 || strings.Contains(r.Body.String(), own.ID) {
+		t.Fatalf("route editor probed an address=%d %s", r.Code, r.Body)
+	}
+	if r := f.do(f.admin, http.MethodGet, addressQuery, nil); r.Code != 200 || !strings.Contains(r.Body.String(), own.Username+"@example.test") {
+		t.Fatalf("administrator address search=%d %s", r.Code, r.Body)
+	}
 	for _, test := range []struct{ token, path string }{
 		{token, clientPath},
 		{token, "/api/sites/" + f.siteB.ID + "/notification-routing"},
@@ -123,6 +162,27 @@ func TestNotificationRoutingScopeAndPrivacyE2E(t *testing.T) {
 	if r = f.do(token, http.MethodPut, sitePath, body); r.Code != 200 {
 		t.Fatalf("inherit=%d %s", r.Code, r.Body)
 	}
+	// A restricted save keeps the selected accounts outside the editor's view.
+	if r = f.do(f.admin, http.MethodPut, sitePath, map[string]any{"expected_version": 2, "mode": "selected", "user_ids": []string{own.ID, globalAdmin.ID}}); r.Code != 200 {
+		t.Fatalf("administrator site save=%d %s", r.Code, r.Body)
+	}
+	managerView = models.NotificationRoutingView{}
+	if r = f.do(token, http.MethodGet, sitePath, nil); r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &managerView) != nil || len(managerView.Local.UserIDs) != 1 || managerView.Local.HiddenCount != 1 || managerView.Local.UnavailableCount != 0 {
+		t.Fatalf("manager local split=%d %s", r.Code, r.Body)
+	}
+	if r = f.do(token, http.MethodPut, sitePath, map[string]any{"expected_version": 3, "mode": "selected", "user_ids": []string{}}); r.Code != 200 {
+		t.Fatalf("manager hidden-only save=%d %s", r.Code, r.Body)
+	}
+	var adminView models.NotificationRoutingView
+	if r = f.do(f.admin, http.MethodGet, sitePath, nil); r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &adminView) != nil || len(adminView.Local.UserIDs) != 1 || adminView.Local.UserIDs[0] != globalAdmin.ID {
+		t.Fatalf("hidden account dropped by restricted save=%d %s", r.Code, r.Body)
+	}
+	// An empty selection is never stored, and a selection is always explicit.
+	for _, empty := range []map[string]any{{"expected_version": 4, "mode": "selected", "user_ids": []string{}}, {"expected_version": 4, "mode": "selected"}} {
+		if r = f.do(f.admin, http.MethodPut, sitePath, empty); r.Code != 400 {
+			t.Fatalf("empty selection %v=%d %s", empty, r.Code, r.Body)
+		}
+	}
 	if r = f.do(token, http.MethodGet, sitePath+"/recipients?q="+url.QueryEscape(strings.Repeat("界", 200)), nil); r.Code != 200 {
 		t.Fatalf("multibyte query rejected=%d %s", r.Code, r.Body)
 	}
@@ -143,7 +203,12 @@ func TestNotificationRoutingScopeAndPrivacyE2E(t *testing.T) {
 }
 
 func TestNotificationRoutingStrictPayload(t *testing.T) {
-	for _, raw := range []string{`{}`, `{"expected_version":0,"mode":"silent"}`, `{"expected_version":0,"mode":"selected","user_ids":[]}`, `{"expected_version":0,"expected_version":1,"mode":"inherit"}`, `{"expected_version":0,"mode":"inherit","scope_id":"injected"}`, `{"expected_version":null,"mode":"inherit"}`, `{"expected_version":0,"mode":"inherit","user_ids":null}`, `{"expected_version":-1,"mode":"inherit"}`, `{"expected_version":0,"mode":"inherit"} {}`, strings.Repeat(" ", 20001)} {
+	// No visible picks is valid input: a restricted editor may keep only the
+	// accounts outside its view. The store refuses a selection stored empty.
+	if update, _, err := decodeNotificationRouting(strings.NewReader(`{"expected_version":0,"mode":"selected","user_ids":[]}`)); err != nil || update.Mode != "selected" || len(update.UserIDs) != 0 {
+		t.Fatalf("empty selected request = %+v %v", update, err)
+	}
+	for _, raw := range []string{`{}`, `{"expected_version":0,"mode":"silent"}`, `{"expected_version":0,"mode":"selected"}`, `{"expected_version":0,"expected_version":1,"mode":"inherit"}`, `{"expected_version":0,"mode":"inherit","scope_id":"injected"}`, `{"expected_version":null,"mode":"inherit"}`, `{"expected_version":0,"mode":"inherit","user_ids":null}`, `{"expected_version":-1,"mode":"inherit"}`, `{"expected_version":0,"mode":"inherit"} {}`, strings.Repeat(" ", 20001)} {
 		if _, _, err := decodeNotificationRouting(strings.NewReader(raw)); err == nil {
 			t.Fatalf("accepted %s", raw)
 		}
