@@ -6,7 +6,7 @@ toolchain go1.26.11
 
 require (
 	github.com/UserExistsError/conpty v0.1.4
-	github.com/coreos/go-oidc/v3 v3.21.0
+	github.com/coreos/go-oidc/v3 v3.22.0
 	github.com/creack/pty v1.1.24
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/go-chi/httprate v0.16.1
