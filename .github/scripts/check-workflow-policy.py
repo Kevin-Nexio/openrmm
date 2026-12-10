@@ -21,6 +21,12 @@
    artifacts by ID (`artifact-ids:`), never by name or pattern. Every job of a
    run can delete an artifact of that run and upload another under its name;
    the replacement has another ID.
+8. Every image a workflow starts with `docker run` is pinned by digest
+   (name:tag@sha256:...): a tag alone is a name its registry can point at
+   other code tomorrow. The reference is written in the command, or in a shell
+   variable the same step sets, with its digest. A variable may instead take
+   a command's output, when that command reads the reference from a file kept
+   pinned in turn (a Compose file, .github/trivy/Dockerfile).
 
 The parsing is line-based on purpose. The runner's Python has no YAML parser,
 and these workflows keep one layout: jobs at two spaces, steps at six.
@@ -29,6 +35,7 @@ Usage: check-workflow-policy.py [workflows-dir]
 """
 import pathlib
 import re
+import shlex
 import sys
 
 KEY_MATERIAL = {
@@ -56,6 +63,17 @@ PERMISSIONS_KEY = re.compile(r'^    permissions:')
 WITH_BLOCK = re.compile(r'^(\s*)(?:-\s+)?with:\s*(.*)$')
 WITH_KV = re.compile(r'^([A-Za-z0-9_-]+):\s*(.*)$')
 TAG_GUARD = "startsWith(github.ref, 'refs/tags/')"
+DOCKER_RUN = re.compile(r'(?:^|[\s;&|(])docker\s+(?:container\s+)?run\s+(.*)$')
+DIGEST = re.compile(r'@sha256:[0-9a-f]{64}$')
+SHELL_VAR = re.compile(r'^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))$')
+ASSIGNMENT = re.compile(r'^(?:export\s+|local\s+|readonly\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$')
+COMMAND_OUTPUT = re.compile(r'^"?\$\(')
+# The `docker run` options that take no value. Any other option takes the next
+# word as its value, unless it is written --option=value.
+RUN_FLAGS = {
+    '--rm', '-d', '--detach', '-i', '--interactive', '-t', '--tty', '-it', '-ti',
+    '--init', '--privileged', '--read-only', '--no-healthcheck', '-P', '--publish-all',
+}
 
 
 def parse(path):
@@ -118,6 +136,63 @@ def commands(step):
                 block_indent = len(match.group(1))
             elif rest:
                 yield n, rest
+
+
+def shell_commands(step):
+    """A step's shell commands, each with its `\\` continuation lines joined,
+    numbered by the line it starts on."""
+    start, parts = None, []
+    for n, line in commands(step):
+        if start is None:
+            start = n
+        if line.endswith('\\'):
+            parts.append(line[:-1].strip())
+            continue
+        parts.append(line)
+        yield start, ' '.join(parts)
+        start, parts = None, []
+    if parts:
+        yield start, ' '.join(parts)
+
+
+def run_image(command):
+    """The image a `docker run` command starts, '' if none can be told apart,
+    None if the command is no `docker run`."""
+    match = DOCKER_RUN.search(command)
+    if not match:
+        return None
+    try:
+        words = shlex.split(match.group(1))
+    except ValueError:
+        return ''
+    takes_value = False
+    for word in words:
+        if takes_value:
+            takes_value = False
+        elif word.startswith('-'):
+            takes_value = '=' not in word and word not in RUN_FLAGS
+        else:
+            return word
+    return ''
+
+
+def unpinned_image(image, values):
+    """Why a `docker run` image is not pinned by digest; '' when it is. values
+    holds the shell variables the step sets, as written."""
+    var = SHELL_VAR.match(image)
+    if var:
+        name = var.group(1) or var.group(2)
+        value = values.get(name)
+        if value is None:
+            return f'an image from ${name}, which the step does not set'
+        if COMMAND_OUTPUT.match(value):
+            return ''
+        image = clean_yaml_scalar(value)
+    elif '$' in image:
+        return f'an image named with variables ({image})'
+    if DIGEST.search(image):
+        return ''
+    return f'image {image}' if image else 'an image the check cannot find'
 
 
 def clean_yaml_scalar(raw):
@@ -221,6 +296,17 @@ def check(path):
                 inputs = with_inputs(step)
                 if not inputs.get('artifact-ids') or inputs.keys() & {'name', 'pattern'}:
                     report(first, f'{job_name} takes an artifact by name or pattern; take it by its ID (artifact-ids)')
+            # 8. docker run images pinned by digest.
+            values = {}
+            for n, command in shell_commands(step):
+                match = ASSIGNMENT.match(command)
+                if match:
+                    values[match.group(1)] = match.group(2).strip()
+                image = run_image(command)
+                if image is not None:
+                    problem = unpinned_image(image, values)
+                    if problem:
+                        report(n, f'{job_name} runs {problem}; pin it by digest (name:tag@sha256:...)')
 
     for job_name, job in jobs.items():
         saves_go_cache = False

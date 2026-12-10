@@ -67,6 +67,25 @@ tag.
   `[the agent stopped while this job was running…]`, was taken for cut-off JSON
   and hidden from the assistant as "incomplete structured data".
 
+### Security
+
+- **CI scans images with a Trivy image pinned by digest.** The container scans
+  in CI and in the image workflow ran `aquasec/trivy:0.58.1` by tag, which
+  Dependabot did not track. They now run Trivy 0.77.0, named by tag and digest
+  in `.github/trivy/Dockerfile`, which Dependabot keeps current, and the CI
+  scan reads each image from a saved archive instead of through the Docker
+  socket. The workflow policy check now requires a digest on every image a
+  workflow starts with `docker run`
+  ([#360](https://github.com/openrmm-project/openrmm/pull/360)).
+- **The console's runtime npm packages are audited in CI and release gates.**
+  Their code ships inside the console bundle, which the image scan cannot see
+  into. CI and the release gates now run `npm audit --omit=dev
+  --audit-level=high` on the console and install its packages without running
+  install scripts, as the frontend image build now does too. Dependabot now
+  proposes npm updates for the console and the docs site. `ws`, used only by
+  the console's tests, is updated to 8.23.0
+  ([#360](https://github.com/openrmm-project/openrmm/pull/360)).
+
 ## [0.13.2] - 2026-12-03
 
 ### Added

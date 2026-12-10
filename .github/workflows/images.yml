@@ -144,9 +144,14 @@ jobs:
       # locally built lookalike. A finding here fails the run loudly, and the
       # tag can be withdrawn.
       #
-      # Runs the trivy image directly rather than the action, matching how
-      # ci.yml already does it — same pinning policy, and Dependabot's docker
-      # ecosystem tracks the tag.
+      # Runs the trivy image directly rather than the action, as ci.yml does:
+      # the image .github/trivy/Dockerfile pins by digest, which Dependabot's
+      # docker ecosystem keeps current. Only that file is checked out.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/trivy/Dockerfile
+          sparse-checkout-cone-mode: false
       # The name as it was pushed: registry paths are lower case, whatever the
       # owner's spelling, and a release tag v1.2.3 is published as 1.2.3 (the semver
       # pattern above). Either mismatch made trivy refuse the reference before
@@ -157,11 +162,15 @@ jobs:
           NAME: ${{ matrix.image }}
           REF: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
+          trivy=$(sed -n 's/^FROM \([^[:space:]]*\).*$/\1/p' .github/trivy/Dockerfile)
+          [[ $trivy =~ ^aquasec/trivy:[0-9][0-9.]*@sha256:[0-9a-f]{64}$ ]] \
+            || { echo "::error::.github/trivy/Dockerfile must name aquasec/trivy by tag and digest"; exit 1; }
           image="ghcr.io/${OWNER,,}/$NAME:${REF#v}"
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           docker run --rm \
             -v "$HOME/.docker/config.json:/root/.docker/config.json:ro" \
             -v "$HOME/.cache/trivy:/root/.cache/trivy" \
-            aquasec/trivy:0.58.1 image \
+            "$trivy" image \
               --exit-code 1 --severity CRITICAL,HIGH --ignore-unfixed --no-progress \
               "$image"
