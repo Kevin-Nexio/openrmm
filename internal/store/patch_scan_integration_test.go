@@ -131,6 +131,40 @@ func TestPatchScanFirstFailureAndRecovery(t *testing.T) {
 	}
 }
 
+// A scan asked for during an installation is refused by the agent (busy)
+// without scanning. The findings on record stay, and so does their source: the
+// console must not relabel a native inventory as a legacy one.
+func TestFailedScanKeepsTheSourceOfRetainedFindings(t *testing.T) {
+	f := newScanFixture(t)
+	f.report(t, f.reserve(t, false), protocol.PatchScanNative, "", protocol.PatchItem{Identifier: "KB890830", Classification: protocol.PatchOther})
+	last := f.state(t)
+	before := f.inventory(t)
+	// Exactly what the agent sends when another patch operation holds its lock.
+	busy := f.reserve(t, false)
+	if err := f.st.UpsertPatchReport(f.ctx, f.agent, &protocol.PatchReportMsg{OS: "windows", RequestID: busy, Error: "busy", ErrorCode: "busy"}); err != nil {
+		t.Fatal(err)
+	}
+	state := f.state(t)
+	if state.Status != "failed" || state.ErrorCode != "busy" || state.ScanMode != protocol.PatchScanNative ||
+		state.ConsecutiveFailures != 1 || !state.LastSuccess.Equal(*last.LastSuccess) {
+		t.Fatalf("busy refusal: %+v", state)
+	}
+	if after := f.inventory(t); !reflect.DeepEqual(after, before) {
+		t.Fatalf("busy refusal changed inventory: before=%+v after=%+v", before, after)
+	}
+	// A failed refresh names its own attempt's mode; that report is not applied
+	// either, so the retained findings keep their source too.
+	f.report(t, f.reserve(t, true), protocol.PatchScanCached, "refresh_failed")
+	if state = f.state(t); state.ErrorCode != "refresh_failed" || state.ScanMode != protocol.PatchScanNative || state.ConsecutiveFailures != 2 {
+		t.Fatalf("refresh failure: %+v", state)
+	}
+	// The next successful scan sets the source from its own report.
+	f.report(t, f.reserve(t, false), protocol.PatchScanCached, "")
+	if state = f.state(t); state.Status != "succeeded" || state.ScanMode != protocol.PatchScanCached || state.ConsecutiveFailures != 0 {
+		t.Fatalf("recovery: %+v", state)
+	}
+}
+
 func TestPatchFailurePreservesEveryRowAndApproval(t *testing.T) {
 	f := newScanFixture(t)
 	statuses := []string{"missing", "approved", "excluded", "installing", "failed"}

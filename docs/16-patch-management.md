@@ -76,7 +76,10 @@ verified APT catalog refresh.
 
 A matching successful report reconciles inventory and attempt state in one
 transaction. Failed scans preserve every prior missing, approved, excluded,
-installing and failed row, including installation diagnostics and approvals.
+installing and failed row, including installation diagnostics and approvals,
+and the scan source shown stays that of the retained findings. A scan
+requested while an installation runs on the device is refused as busy
+without scanning.
 Cached and legacy reports merge findings conservatively: omission alone cannot
 remove a known missing package or downgrade a known security classification.
 Only successful explicitly refreshed/native reports reconcile absent findings;

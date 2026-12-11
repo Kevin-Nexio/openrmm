@@ -49,10 +49,11 @@ tag.
 - **Patch scans report their freshness, and APT can refresh its catalog in
   isolation.** Each scan request is tracked per device (pending, succeeded,
   failed, timed out or offline) separately from the last good inventory, so a
-  failed or cached scan no longer erases known findings or approvals. The
-  compliance table and device patches show the last attempt, last success,
-  scan source (cached, refreshed, native or legacy) and whether the result is
-  verified. Freshness is informational: a clean device stays `compliant`.
+  failed or cached scan no longer erases known findings or approvals; a failed
+  attempt keeps the scan source of the findings it retains. The compliance
+  table and device patches show the last attempt, last success, scan source
+  (cached, refreshed, native or legacy) and whether the result is verified.
+  Freshness is informational: a clean device stays `compliant`.
   **Refresh package metadata** runs `apt-get update` into a private catalog
   with APT hooks cleared, without touching the host's catalog. **Scan all**
   uses the new `POST /api/patches/scan`, which reports how many scans were

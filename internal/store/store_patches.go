@@ -113,8 +113,11 @@ func (s *Store) UpsertPatchReport(ctx context.Context, agentID string, rep *prot
 		mode = protocol.PatchScanCached
 	}
 	if code != "" {
-		if _, err = tx.Exec(ctx, `UPDATE agent_patch_scan_state SET status='failed',deadline=NULL,error_code=$2,scan_mode=$3,
-   last_attempt=CASE WHEN $4 THEN last_attempt ELSE now() END,consecutive_failures=consecutive_failures+1 WHERE agent_id=$1`, agentID, code, mode, answersPending); err != nil {
+		// A failed attempt applies nothing, so scan_mode stays the source of the
+		// findings still on record. A busy agent's refusal never scanned at all;
+		// it must not relabel a native or refreshed inventory as legacy.
+		if _, err = tx.Exec(ctx, `UPDATE agent_patch_scan_state SET status='failed',deadline=NULL,error_code=$2,
+   last_attempt=CASE WHEN $3 THEN last_attempt ELSE now() END,consecutive_failures=consecutive_failures+1 WHERE agent_id=$1`, agentID, code, answersPending); err != nil {
 			return err
 		}
 		return tx.Commit(ctx)
