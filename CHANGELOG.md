@@ -66,6 +66,13 @@ tag.
   beginning with `[t`, `[f` or `[n`, such as `[timed out after 10m0s]` or
   `[the agent stopped while this job was running…]`, was taken for cut-off JSON
   and hidden from the assistant as "incomplete structured data".
+- **The theme button's label no longer widens the page on a phone.** The hidden
+  "Light mode"/"Dark mode" label sat centred above the button at the top right,
+  8 pixels past a 375-pixel screen, so the page could scroll sideways; on a
+  desktop it opened above the window and was cut off. It now opens below the
+  button, aligned to its right edge. The phone check in the browser tests now
+  measures the screen's layout width, so an overflow fails it every time instead
+  of only when the page rendered late.
 
 ### Security
 

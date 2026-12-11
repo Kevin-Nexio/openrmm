@@ -401,11 +401,16 @@ function EmptyState({ icon = 'info', title, msg, action }) {
   );
 }
 
-function Tip({ children, label }) {
+// Tip labels its child on hover, centred above it. The hidden label still takes
+// up room, so a control at the top right of the screen uses place="bottom-end":
+// centred above, the label would leave the window at the top and widen a phone's
+// page past its right edge.
+function Tip({ children, label, place = 'top' }) {
   return (
     <span className="relative group inline-flex">
       {children}
-      <span className="pointer-events-none absolute bottom-full left-1/2 -translate-x-1/2 mb-1.5 whitespace-nowrap rounded-md bg-elevated border border-line2 px-2 py-1 text-[11px] text-ink opacity-0 group-hover:opacity-100 transition-opacity z-50 shadow-lg">{label}</span>
+      <span className={cx('pointer-events-none absolute whitespace-nowrap rounded-md bg-elevated border border-line2 px-2 py-1 text-[11px] text-ink opacity-0 group-hover:opacity-100 transition-opacity z-50 shadow-lg',
+        place === 'bottom-end' ? 'top-full right-0 mt-1.5' : 'bottom-full left-1/2 -translate-x-1/2 mb-1.5')}>{label}</span>
     </span>
   );
 }
