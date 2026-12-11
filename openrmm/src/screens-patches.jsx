@@ -202,11 +202,27 @@ function PatchPager({ name, pageSize, onPageSize, info, onPage }) {
   );
 }
 
+// A device's hostname opens its full panel here too, as it does in Devices and
+// in Clients & Sites. Mounted only while open, so the organization lists the
+// panel needs are not fetched for every visit to Patches.
+function PatchDevicePanel({ id, onClose, navigate }) {
+  const { can } = useAuth();
+  const canSeeOrg = can('clients.view');
+  const sitesQ = useQuery(['sites-all'], () => canSeeOrg ? api.listSites() : Promise.resolve({ sites: [] }), { invalidateOn: ['org'] });
+  const clientsQ = useQuery(['clients-all'], () => canSeeOrg ? api.listClients() : Promise.resolve({ clients: [] }), { invalidateOn: ['org'] });
+  const Detail = window.DeviceDetail;
+  return <Detail id={id} onClose={onClose} navigate={navigate}
+    sites={canSeeOrg ? sitesQ.data?.sites || [] : []} clients={canSeeOrg ? clientsQ.data?.clients || [] : []} />;
+}
+
 const COMPLIANCE_PAGE_SIZE_KEY = 'rmm-patch-compliance-page-size';
-function ComplianceTab() {
+function ComplianceTab({ navigate } = {}) {
   const toast = useToast();
   const { can, user } = useAuth();
   const detailsKey = scanDetailsKey(user);
+  // The panel reads the device itself, so the link needs devices.view as well.
+  const canOpenDevice = can('devices.view');
+  const [openDevice, setOpenDevice] = useState(null);
   const q = useQuery(['compliance'], () => api.compliance(), { invalidateOn: ['devices', 'patches'], poll: 15000 });
   const [search, setSearch] = useState('');
   const [refreshMetadata, setRefreshMetadata] = useState(false);
@@ -270,7 +286,7 @@ function ComplianceTab() {
   // for, not fired on the first click.
   const [rebootRow, setRebootRow] = useState(null);
   const reboot = async (r) => { try { await api.rebootDevice(r.agent_id); toast.info(t('reboot.requested'), t('reboot.requestedOn', { host: r.hostname })); window.dataBus.emit('patches'); } catch (e) { toast.error(t('reboot.failed'), e.message); } };
-  return (
+  return (<>
     <Card className="overflow-hidden">
       <div className="px-4 py-2 text-[12px] text-muted border-b border-line">{t('pscan.scope')}</div>
       <div className="flex flex-wrap items-center gap-2 px-4 py-2 border-b border-line">
@@ -310,7 +326,12 @@ function ComplianceTab() {
                     if (entry.kind !== 'agent') return <window.FleetTree.GroupRow key={entry.key} node={entry} colSpan={11} onToggle={tree.toggle} />;
                     const r = entry.row;
                     return <tr key={entry.key} data-agent-id={r.agent_id} className="border-b border-line/60 hover:bg-white/[0.02]">
-                      <td className={cx('py-2 text-ink font-medium', tree.mode === 'tree' ? (entry.depth === 3 ? 'ps-16 pe-4' : 'ps-12 pe-4') : 'px-4')}>{r.hostname}</td>
+                      <td className={cx('py-2 text-ink font-medium', tree.mode === 'tree' ? (entry.depth === 3 ? 'ps-16 pe-4' : 'ps-12 pe-4') : 'px-4')}>
+                        {canOpenDevice
+                          ? <button type="button" data-open-device={r.agent_id} title={t('site.openDevice')} onClick={() => setOpenDevice(r.agent_id)}
+                              className="text-left hover:text-brandhi hover:underline focus-visible:underline underline-offset-2">{r.hostname}</button>
+                          : r.hostname}
+                      </td>
                       <td className="px-4 py-2 truncate max-w-[220px]" title={r.description || undefined}>{r.description?.trim() ? <span className="text-ink">{r.description}</span> : <span className="text-faint">—</span>}</td>
                       <td className="px-4 py-2"><span className="inline-flex items-center gap-1.5"><OsIcon os={r.os} />{r.os}</span></td>
                       <td className="px-4 py-2"><ComplianceBadge s={r.status} /></td>
@@ -338,22 +359,30 @@ function ComplianceTab() {
         title={t('reboot.title', { host: rebootRow?.hostname || '' })} body={t('reboot.body')}
         confirmLabel={t('reboot.confirm')} onConfirm={() => reboot(rebootRow)} />
     </Card>
-  );
+    {/* Beside the Card, as Clients & Sites mounts its device panel. */}
+    {canOpenDevice && openDevice && <PatchDevicePanel id={openDevice} onClose={() => setOpenDevice(null)} navigate={navigate} />}
+  </>);
 }
 
 const CATALOG_PAGE_SIZE_KEY = 'rmm-patch-catalog-page-size';
+// The Catalog's operating-system filter offers the same families as Devices.
+const CATALOG_OS_FAMILIES = ['Windows', 'macOS', 'Linux'];
 function CatalogTab() {
   const { can } = useAuth();
   const toast = useToast();
   const q = useQuery(['catalog'], () => api.patchCatalog(), { invalidateOn: ['patches'] });
   const [search, setSearch] = useState('');
   const [list, setList] = useState('all');
+  const [osFamily, setOsFamily] = useState('all');
   const [pageSize, setPageSize] = useState(() => readPageSize(CATALOG_PAGE_SIZE_KEY));
   const [page, setPage] = useState(0);
   const all = q.data?.patches || [];
   const inList = (p) => (PATCH_LISTS[list] || PATCH_LISTS.all)(p);
-  const rows = all.filter((p) => inList(p) && (!search || (p.title || '').toLowerCase().includes(search.toLowerCase()) || (p.identifier || '').toLowerCase().includes(search.toLowerCase())));
+  // The list counts follow the chosen system, so they add up to what it shows.
+  const inOs = (p) => osFamily === 'all' || window.osFamily(p.os) === osFamily;
+  const rows = all.filter((p) => inOs(p) && inList(p) && (!search || (p.title || '').toLowerCase().includes(search.toLowerCase()) || (p.identifier || '').toLowerCase().includes(search.toLowerCase())));
   const chooseList = (key) => { setList(key); setPage(0); };
+  const chooseOs = (value) => { setOsFamily(CATALOG_OS_FAMILIES.includes(value) ? value : 'all'); setPage(0); };
   const changeSearch = (value) => { setSearch(value); setPage(0); };
   const changePageSize = (n) => { setPageSize(savePageSize(CATALOG_PAGE_SIZE_KEY, n)); setPage(0); };
   // An approval can move rows out of the list on screen; the page then shrinks
@@ -378,11 +407,15 @@ function CatalogTab() {
           <Icon name="search" size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-faint" />
           <Input value={search} onChange={(e) => changeSearch(e.target.value)} placeholder={t('patches.filterPatches')} className="pl-9 h-8" />
         </div>
+        <Select aria-label={t('devices.col.os')} data-filter="os" value={osFamily} onChange={(e) => chooseOs(e.target.value)} className="h-8 w-auto min-w-[120px] text-[12px]">
+          <option value="all">{t('devices.filter.allOs')}</option>
+          {CATALOG_OS_FAMILIES.map((family) => <option key={family} value={family}>{family}</option>)}
+        </Select>
         <div className="flex flex-wrap gap-1.5" role="group" aria-label={t('patches.listLabel')}>
           {Object.keys(PATCH_LISTS).map((key) => (
             <button key={key} type="button" aria-pressed={list === key} onClick={() => chooseList(key)}
               className={cx('h-8 px-2.5 rounded-lg border text-[12px] transition inline-flex items-center gap-1.5', list === key ? 'border-brand bg-brandsoft text-ink' : 'border-line2 text-muted hover:text-ink')}>
-              {t('patches.list.' + key)}<span className="tabular text-faint">{all.filter(PATCH_LISTS[key]).length}</span>
+              {t('patches.list.' + key)}<span className="tabular text-faint">{all.filter((p) => inOs(p) && PATCH_LISTS[key](p)).length}</span>
             </button>
           ))}
         </div>

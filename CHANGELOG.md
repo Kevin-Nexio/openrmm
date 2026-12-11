@@ -77,6 +77,11 @@ tag.
   Compliance tree a page still holds that many devices, under repeated Client,
   Site and Department rows; **Scan all** and **Download report** still cover
   every device, not only the page.
+- **Patches opens devices and filters the Catalog by system.** A hostname in
+  Patches > Compliance opens the device's full panel, as in Devices and Clients
+  & Sites (with `devices.view`). Patches > Catalog has an operating-system
+  filter (Windows, macOS, Linux) that combines with the lists and the search;
+  the list counts follow the chosen system.
 
 ### Changed
 

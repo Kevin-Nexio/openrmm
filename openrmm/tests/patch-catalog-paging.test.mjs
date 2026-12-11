@@ -8,6 +8,9 @@ import { transformSync } from 'esbuild';
 // so a catalog of thousands is not thousands of table rows.
 
 const source = await readFile(new URL('../src/screens-patches.jsx', import.meta.url), 'utf8');
+// The real OS-family rule from icons.jsx, so the filter is tested against what Devices uses.
+const icons = await readFile(new URL('../src/icons.jsx', import.meta.url), 'utf8');
+const osFamilySource = icons.slice(icons.indexOf('function osFamily('), icons.indexOf('function osLabel('));
 
 const patch = (i, extra = {}) => ({ id: 'p-' + i, title: 'Update ' + String(i).padStart(4, '0'), identifier: 'pkg-' + i, os: 'linux', classification: 'security', approval: 'pending', pending_count: 1, ...extra });
 const catalog = (n, extra) => Array.from({ length: n }, (_, i) => patch(i + 1, typeof extra === 'function' ? extra(i + 1) : extra));
@@ -30,6 +33,7 @@ function harness({ patches = [], stored = null } = {}) {
     ...Object.fromEntries(['Card', 'Button', 'Icon', 'Input', 'Select', 'Skeleton', 'EmptyState', 'OsIcon', 'ConfirmDialog', 'Badge', 'Pill'].map((name) => [name, name])),
   };
   vm.createContext(sandbox);
+  vm.runInContext(osFamilySource + '\nwindow.osFamily = osFamily;', sandbox);
   vm.runInContext(transformSync(source.slice(0, source.indexOf('function PoliciesTab(')), { loader: 'jsx' }).code, sandbox);
   let tree;
   const render = () => { cursor = 0; tree = sandbox.CatalogTab(); return tree; };
@@ -39,10 +43,11 @@ function harness({ patches = [], stored = null } = {}) {
   const pager = () => find(tree, (n) => n.props?.['data-pager'] === 'catalog')[0];
   const pagerText = () => text(pager());
   const nav = (title) => find(tree, (n) => n.type === 'Button' && n.props.title === title)[0];
-  const select = () => find(tree, (n) => n.type === 'Select')[0];
+  const select = () => find(pager(), (n) => n.type === 'Select')[0];
+  const osSelect = () => find(tree, (n) => n.type === 'Select' && n.props['data-filter'] === 'os')[0];
   const listButton = (key) => find(tree, (n) => n.type === 'button' && n.children.flat(Infinity).includes('patches.list.' + key))[0];
   const search = () => find(tree, (n) => n.type === 'Input')[0];
-  return { data, calls, storage, render, shown, pager, pagerText, nav, select, listButton, search, find: (p) => find(tree, p), text: (n) => text(n) };
+  return { data, calls, storage, render, shown, pager, pagerText, nav, select, osSelect, listButton, search, find: (p) => find(tree, p), text: (n) => text(n) };
 }
 
 test('a large catalog is drawn a page at a time', () => {
@@ -73,7 +78,7 @@ test('a large catalog is drawn a page at a time', () => {
 test('the page size is the user choice, remembered, and only the offered sizes are taken', () => {
   const ui = harness({ patches: catalog(600) });
   ui.render();
-  assert.deepEqual(ui.find((n) => n.type === 'option').map((n) => n.props.value), ['50', '100', '250', '500']);
+  assert.deepEqual(ui.select().children.flat(Infinity).map((n) => n.props.value), ['50', '100', '250', '500']);
   ui.nav('rep.nextPage').props.onClick();
   ui.render();
   ui.select().props.onChange({ target: { value: '250' } });
@@ -165,4 +170,65 @@ test('an empty or one-page catalog has no pager surprises', () => {
   assert.match(few.pagerText(), /"range":"1–3","total":3/);
   assert.equal(few.nav('rep.prevPage').props.disabled, true);
   assert.equal(few.nav('rep.nextPage').props.disabled, true);
+});
+
+test('the operating-system filter narrows the rows and the list counts, and starts at page 1', () => {
+  const linux = catalog(150);
+  const windows = Array.from({ length: 30 }, (_, i) => patch(1001 + i, i % 2 ? { os: 'windows', approval: 'approved', pending_count: 0, approved_count: 1 } : { os: 'windows' }));
+  const mac = [patch(2001, { os: 'darwin' })];
+  const ui = harness({ patches: [...linux, ...windows, ...mac] });
+  ui.render();
+  const options = ui.osSelect().children.flat(Infinity);
+  assert.deepEqual(options.map((n) => n.props.value), ['all', 'Windows', 'macOS', 'Linux'], 'the same families as Devices');
+  assert.equal(options[0].children.flat(Infinity)[0], 'devices.filter.allOs');
+  assert.equal(ui.osSelect().props['aria-label'], 'devices.col.os');
+  assert.equal(ui.osSelect().props.value, 'all');
+  assert.match(ui.pagerText(), /"total":181/);
+  ui.nav('rep.nextPage').props.onClick();
+  ui.render();
+
+  ui.osSelect().props.onChange({ target: { value: 'Windows' } });
+  ui.render();
+  assert.equal(ui.osSelect().props.value, 'Windows');
+  assert.equal(ui.shown().length, 30);
+  assert.ok(ui.shown().every((id) => Number(id.slice(2)) > 1000 && Number(id.slice(2)) < 2000));
+  assert.match(ui.pagerText(), /"page":1,"pages":1/, 'a new system starts at the first page');
+  assert.match(ui.text(ui.listButton('all')), /\b30\b/, 'the list counts follow the chosen system');
+  assert.match(ui.text(ui.listButton('approved')), /\b15\b/);
+
+  // The filter combines with the list and the search.
+  ui.listButton('approved').props.onClick();
+  ui.render();
+  assert.equal(ui.shown().length, 15);
+  ui.search().props.onChange({ target: { value: 'Update 1002' } });
+  ui.render();
+  assert.deepEqual(ui.shown(), ['p-1002']);
+  ui.search().props.onChange({ target: { value: '' } });
+  ui.listButton('all').props.onClick();
+
+  // darwin is macOS, as everywhere else in the console.
+  ui.osSelect().props.onChange({ target: { value: 'macOS' } });
+  ui.render();
+  assert.deepEqual(ui.shown(), ['p-2001']);
+
+  ui.osSelect().props.onChange({ target: { value: 'Linux' } });
+  ui.render();
+  assert.match(ui.pagerText(), /"total":150/);
+
+  // A tampered value shows everything rather than nothing.
+  ui.osSelect().props.onChange({ target: { value: 'Plan9' } });
+  ui.render();
+  assert.equal(ui.osSelect().props.value, 'all');
+  assert.match(ui.pagerText(), /"total":181/);
+});
+
+test('a system with no updates in the list says so instead of drawing an empty table', () => {
+  const ui = harness({ patches: catalog(5) });
+  ui.render();
+  ui.osSelect().props.onChange({ target: { value: 'Windows' } });
+  ui.render();
+  assert.equal(ui.shown().length, 0);
+  assert.equal(ui.find((n) => n.type === 'EmptyState' && n.props.title === 'patches.noneInList').length, 1);
+  assert.ok(ui.osSelect(), 'the filter stays on screen to change it back');
+  assert.equal(ui.pager(), undefined);
 });

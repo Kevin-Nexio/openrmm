@@ -199,8 +199,10 @@ Each catalog row counts the in-scope devices in every state (`pending_count`,
 partial patch appears in each list it has devices in. The console's Catalog tab
 shows the same lists (All, Pending, Approved, Declined), a page at a time as
 Reports does: 50, 100 (default), 250 or 500 rows per page, remembered in the
-browser. Each list and each new search starts at its first page, and the
-counts on the list buttons always cover the whole catalog.
+browser. An operating-system filter (All systems, Windows, macOS, Linux, the
+same families as Devices) narrows the rows; it combines with the list and the
+search. Each list, each new search and each system starts at its first page.
+The counts on the list buttons cover the whole catalog for the chosen system.
 
 All device operations are access-scope checked. A restricted principal cannot
 approve globally. Patch policy definitions are global: restricted principals can
@@ -296,7 +298,9 @@ filters hostnames and descriptions. Click any data column heading to sort, then
 click it again to reverse the order. Counts sort numerically and last scans
 chronologically; empty values stay last in either direction. Row actions stay
 attached to the displayed device. The report API adds `description` to each
-row without changing existing fields or the caller’s access scope.
+row without changing existing fields or the caller’s access scope. Click a
+hostname to open the device's full panel, the same one Devices and Clients &
+Sites open; the link needs `devices.view`, because the panel reads the device.
 
 The last-scan column shows one line per device: the short freshness (Verified,
 Pending, Failed, Stale or Unverified) and the time of the last successful scan.
