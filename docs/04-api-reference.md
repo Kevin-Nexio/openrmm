@@ -287,13 +287,13 @@ endpoint) — see [06-ai-chat](06-ai-chat.md).
 | POST | `/api/auth/verify-email` | none, rate limited | `{token}` — confirm an address from its link. Unknown, used, expired and outdated links get one answer |
 | GET | `/api/me` | any | Current user/principal with `role` and `permissions` |
 | GET | `/api/users` | `users.manage` | List users |
-| POST | `/api/users` | `users.manage` | `{username,password,role,scopes?}` (`scopes`: array of `{scope_type,scope_id}`; `scope_type` = `client`/`site`/`group`/`agent`). An optional `email` additionally requires `users.email.manage` |
+| POST | `/api/users` | `users.manage` | `{username,password,role,scopes?}` (`scopes`: array of `{scope_type,scope_id}`; `scope_type` = `client`/`site`/`group`/`agent`). An optional `email` additionally requires `users.email.manage`. Audited as `user.create` (role, scope count, `full_access`) |
 | PUT | `/api/users/{id}/email` | `users.manage` + `users.email.manage` | `{email}` — where their alerts go, and where a password reset link is sent (unique; blank clears) |
 | POST | `/api/users/{id}/email/verify` | `users.manage` + `users.email.manage` | Send that user a new confirmation link → **202** `{status:"sent"}`, or `{status:"already_confirmed"}` |
 | PATCH | `/api/users/{id}` | `users.manage` | `{role}` update a user's role |
 | POST | `/api/users/{id}/disable` | `users.manage` | Withdraw access without deleting: sessions end immediately, bound API tokens stop, alert mail stops, no password reset is issued. Cannot target yourself or the built-in admin |
 | POST | `/api/users/{id}/enable` | `users.manage` | Restore access |
-| DELETE | `/api/users/{id}` | `users.manage` | Remove a user (cascades; prefer disable for a person who left) |
+| DELETE | `/api/users/{id}` | `users.manage` | Remove a user (cascades; prefer disable for a person who left). Audited as `user.delete` with the username |
 | GET | `/api/users/{id}/scopes` | `users.manage` | List a user's access-scope assignments |
 | PUT | `/api/users/{id}/meshcentral` | `users.manage` + `settings.manage`, unrestricted principals only | `{user}` — the MeshCentral account this user's sessions sign in as when the server mints login tokens (`""` clears; stored lowercase; letters, digits and `. _ @ ~ : + -`, up to 128). Audited as `user.meshcentral_account`. `GET /api/users` lists it as `meshcentral_user` |
 | PUT | `/api/users/{id}/scopes` | `users.manage` | Replace scope assignments (`[]` = unrestricted; supports `client`/`site`/`group`/`agent`). Audited as `user.scopes.update`, flagging the `[]` case as `full_access` — it is the widest grant this endpoint makes |
@@ -570,6 +570,7 @@ Two profiles; details in [20-email-notifications](20-email-notifications.md).
 | GET | `/api/reports/hardware?scope=&id=` | `reports.view` | Scope-filtered hardware inventory; each row has `last_logged_in_user` and `last_logged_in_user_at` |
 | GET | `/api/reports/machines?scope=&id=` | `reports.view` | Scope-filtered machine inventory |
 | GET | `/api/reports/compliance` | `reports.view` or `patches.view` | Patch compliance rows in caller scope |
+| GET | `/api/reports/compliance/csv?scope=&id=` | `reports.view` or `patches.view` | The same rows as a CSV download: patch counts, reboot status and scan freshness per device. 10 downloads a minute per account (429 beyond) |
 
 Report `scope` is `client`, `site`, or `group`; an explicitly requested scope
 must be visible to the caller.
@@ -578,8 +579,9 @@ must be visible to the caller.
 
 | Method | Path | Permission | Description |
 |--------|------|------------|-------------|
-| GET | `/api/devices/{id}/patches` | `patches.view` | Missing/current patch state for a device |
-| POST | `/api/devices/{id}/patches/scan` | `patches.manage` | Ask an online agent to scan; offline returns `503` |
+| GET | `/api/devices/{id}/patches` | `patches.view` | Missing/current patch state for a device, with `scan_state` (last attempt, last success, scan source and `freshness`) |
+| POST | `/api/devices/{id}/patches/scan` | `patches.manage` | `{refresh_metadata?:false}`. Ask an online agent to scan; returns `202` with `request_id`. A scan already pending returns `409`, offline `503`. Audited as `patch.scan` with `refresh_metadata` |
+| POST | `/api/patches/scan` | `patches.manage` | `{agent_ids?:[...], refresh_metadata?:false}`. Scan the listed devices (all in caller scope when omitted); any device outside the caller's scope refuses the whole request (`403`). Returns `202` with `dispatched`, `busy`, `offline` and `failed` counts |
 | POST | `/api/devices/{id}/patches/install` | `patches.manage` | `{identifiers:[...]}`; dispatch only explicitly approved identifiers |
 | POST | `/api/devices/{id}/reboot` | `patches.manage` | `{force?:false}`; default rejects an active native relay session |
 | GET | `/api/patches` | `patches.view` | Scope-filtered fleet catalog. Each patch carries per-state device counts and an `approval` of `pending`, `approved`, `declined` or `partial`; `?approval=pending\|approved\|declined` lists the patches with at least one device in that state |

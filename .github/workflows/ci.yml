@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  GO_VERSION: '1.26.11'
+  GO_VERSION: '1.26.12'
 
 jobs:
   changes:
@@ -474,7 +474,15 @@ jobs:
         working-directory: openrmm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: npm ci
+        with:
+          persist-credentials: false
+      # No package needs its install script: esbuild finds its binary in the
+      # platform package npm installs beside it.
+      - run: npm ci --ignore-scripts
+      # The packages the console bundle ships. Trivy cannot see them: the
+      # frontend image holds the built bundle, not node_modules.
+      - name: npm audit (runtime dependencies)
+        run: npm audit --omit=dev --audit-level=high
       - run: npm test
       - run: npm run build
       - name: Browser E2E (alert rules and email preferences)
@@ -573,22 +581,33 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Build server and frontend images
         run: |
           docker build --target server   -t rmm-server:ci .
           docker build --target frontend -t rmm-frontend:ci .
+      # The Trivy image is the one .github/trivy/Dockerfile pins by digest, which
+      # Dependabot's docker ecosystem keeps current. Trivy reads each image from
+      # a `docker save` archive, not through the Docker socket: the socket would
+      # make the scanner root on the runner.
       - name: Scan images with Trivy (blocks on fixable HIGH/CRITICAL)
         run: |
-          # NOTE: pin aquasec/trivy by @sha256 digest to match the repo's
-          # action/image pinning policy (Dependabot's docker ecosystem tracks it).
-          trivy='aquasec/trivy:0.58.1'
+          set -euo pipefail
+          trivy=$(sed -n 's/^FROM \([^[:space:]]*\).*$/\1/p' .github/trivy/Dockerfile)
+          [[ $trivy =~ ^aquasec/trivy:[0-9][0-9.]*@sha256:[0-9a-f]{64}$ ]] \
+            || { echo "::error::.github/trivy/Dockerfile must name aquasec/trivy by tag and digest"; exit 1; }
+          scan="$RUNNER_TEMP/scan"
+          mkdir -p "$scan"
           for img in rmm-server:ci rmm-frontend:ci; do
             echo "::group::Trivy $img"
+            archive="${img%%:*}.tar"
+            docker save -o "$scan/$archive" "$img"
             docker run --rm \
-              -v /var/run/docker.sock:/var/run/docker.sock \
+              -v "$scan:/scan:ro" \
               -v "$HOME/.cache/trivy:/root/.cache/trivy" \
               "$trivy" image \
                 --exit-code 1 --severity CRITICAL,HIGH --ignore-unfixed --no-progress \
-                "$img"
+                --input "/scan/$archive"
             echo "::endgroup::"
           done

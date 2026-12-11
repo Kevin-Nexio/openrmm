@@ -8,6 +8,23 @@ tag.
 
 ### Added
 
+- **Devices report whether the operating system needs a restart.** Updated
+  agents add a reboot observation to their 20-second heartbeat: `required`,
+  `not_required` or `unknown`, with a reason. Debian and Ubuntu read
+  `/var/run/reboot-required`; Windows reads the Component Based Servicing and
+  Windows Update restart markers; other systems, macOS included, report
+  `unknown`. Devices has a sortable restart-status column with filters,
+  Patches > Compliance shows the same status, and the device detail shows the
+  reason, first detection, last check, the last reboot request and an observed
+  boot change (Linux and macOS report a boot identity; Windows does not). An
+  observation older than two minutes, or from an offline device, is never shown
+  as healthy, and a retained requirement shows as last known. Sending a reboot
+  records a request and does not clear the requirement; repeated manual
+  requests are refused for 15 minutes (HTTP 409). Automatic policy reboots need
+  a fresh positive observation or a patch installation that requires one, and
+  run once per pending episode. Migration 048 adds the reboot state. Thanks to
+  Kevin-Nexio for the contribution in
+  [#328](https://github.com/openrmm-project/openrmm/pull/328).
 - **Configurable execution timeout for scheduled tasks and jobs.** Scheduled
   tasks, ad-hoc script runs, library script runs, and bulk deployments now
   accept an optional `timeout_sec` (`5`–`86400` seconds, default `600`s / 10m),
@@ -29,15 +46,55 @@ tag.
     rounded to whole minutes, including where a job or task is approved.
   - **Run now** on a task is audited as `task.start`, with who ran it and the
     timeout. `task.approve` and `job.autonomous` record the timeout too.
-- Client/Site alert email recipient settings with explicit inheritance or
-  replacement, scoped existing-account selection and conflict-safe audited saves.
-  Account email addresses are shown only to editors who also hold `users.manage`.
-  A restricted editor's save keeps the selected accounts outside its access scope,
+- **Patch scans report their freshness, and APT can refresh its catalog in
+  isolation.** Each scan request is tracked per device (pending, succeeded,
+  failed, timed out or offline) separately from the last good inventory, so a
+  failed or cached scan no longer erases known findings or approvals; a failed
+  attempt keeps the scan source of the findings it retains. The compliance
+  table and device patches show the last attempt, last success, scan source
+  (cached, refreshed, native or legacy) and whether the result is verified.
+  Freshness is informational: a clean device stays `compliant`.
+  **Refresh package metadata** runs `apt-get update` into a private catalog
+  with APT hooks cleared, without touching the host's catalog. **Scan all**
+  uses the new `POST /api/patches/scan`, which reports how many scans were
+  dispatched, busy, offline or failed. Failed scans retry with backoff, from
+  15 minutes up to six hours. Agents older than this release keep reporting as
+  before, as legacy scans. `patch.scan` audit entries record
+  `refresh_metadata`. Migration 049 adds `agent_patch_scan_state`. Thanks to
+  Kevin-Nexio for the contribution in
+  [#327](https://github.com/openrmm-project/openrmm/pull/327).
+- **Patches > Compliance downloads a patch status report and keeps scan
+  details folded.** **Download report** saves a CSV with each device's patch
+  counts, reboot status and scan freshness, built by the server from the
+  caller's own access (`GET /api/reports/compliance/csv`, `reports.view` or
+  `patches.view`, 10 downloads a minute per account). The last-scan column
+  shows one line per device; a row, or **Expand details** for all rows, opens
+  the full scan provenance. The assistant's `list_patches` now returns the
+  device's reboot status, marked as last known when the device is not reporting.
+- **Patches > Catalog and Compliance are paged.** Thousands of updates or
+  devices are drawn a page at a time (50, 100, 250 or 500 rows, remembered per
+  browser and per table), as Reports is. Each Catalog list (All, Pending,
+  Approved, Declined) and each search starts at its first page. In the
+  Compliance tree a page still holds that many devices, under repeated Client,
+  Site and Department rows; **Scan all** and **Download report** still cover
+  every device, not only the page.
+- **Patches opens devices and filters the Catalog by system.** A hostname in
+  Patches > Compliance opens the device's full panel, as in Devices and Clients
+  & Sites (with `devices.view`). Patches > Catalog has an operating-system
+  filter (Windows, macOS, Linux) that combines with the lists and the search;
+  the list counts follow the chosen system.
+- **Client/Site alert email recipient routing.** Configure alert email
+  recipients per Client or Site with explicit inheritance or replacement,
+  scoped existing-account selection and conflict-safe audited saves. Account
+  email addresses are shown only to editors who also hold `users.manage`. A
+  restricted editor's save keeps the selected accounts outside its access scope,
   which the editor sees counted apart from selections that can no longer receive
-  alerts. New incidents capture their route for consistent recovery notifications; current
-  recipient rights are still enforced before delivery. Migration 048 preserves
-  automatic behavior for existing incidents. Upgrade all server/worker instances
-  together before configuring routes.
+  alerts. New incidents capture their route for consistent recovery
+  notifications; current recipient rights are still enforced before delivery.
+  Migration 050 preserves automatic behavior for existing incidents. Upgrade all
+  server/worker instances together before configuring routes. Thanks to
+  Kevin-Nexio for the contribution in
+  [#324](https://github.com/openrmm-project/openrmm/pull/324).
 
 ### Changed
 
@@ -54,6 +111,25 @@ tag.
 
 ### Fixed
 
+- **Creating and deleting a user account is audited.** `user.create` records
+  who created the account, its role, how many access scopes it starts with and
+  whether it starts with full fleet access (no scopes). `user.delete` records
+  who removed an account and its username. Role, scope, status, address and
+  two-factor changes were already recorded. The audit log now names account
+  entries by the account name they recorded, so entries about a deleted
+  account no longer show only its ID.
+- **MCP consumers behind one gateway no longer drain a shared rate limit.** The
+  MCP endpoint allowed a hard-coded 60 requests a minute per client address,
+  applied before authentication. Every consumer behind an aggregating gateway
+  (for example LiteLLM) arrives from the same address, and one proxied tool call
+  costs about three requests (`initialize`, `notifications/initialized`,
+  `tools/call`), so roughly 20 calls a minute across the whole fleet answered
+  `429` and the gateway reported a dropped MCP session. The budget now belongs to
+  the bearer token (`RMM_MCP_RATE_LIMIT`, default 300 a minute), applied after
+  authentication, with a per-address flood net in front of it
+  (`RMM_MCP_IP_RATE_LIMIT`, default 600 a minute). A gateway that carries many
+  consumers can raise the per-address net, ideally with `RMM_MCP_ALLOWED_IPS`
+  set to the gateway's address.
 - **Editing a task that carries its own script no longer empties it.** Saving
   such a task in the console (an AI proposal, or one created through the API)
   sent no script and reset its shell to bash. The editor now keeps both and
@@ -63,6 +139,43 @@ tag.
   beginning with `[t`, `[f` or `[n`, such as `[timed out after 10m0s]` or
   `[the agent stopped while this job was running…]`, was taken for cut-off JSON
   and hidden from the assistant as "incomplete structured data".
+- **The theme button's label no longer widens the page on a phone.** The hidden
+  "Light mode"/"Dark mode" label sat centred above the button at the top right,
+  8 pixels past a 375-pixel screen, so the page could scroll sideways; on a
+  desktop it opened above the window and was cut off. It now opens below the
+  button, aligned to its right edge. The phone check in the browser tests now
+  measures the screen's layout width, so an overflow fails it every time instead
+  of only when the page rendered late.
+
+### Security
+
+- **CI scans images with a Trivy image pinned by digest.** The container scans
+  in CI and in the image workflow ran `aquasec/trivy:0.58.1` by tag, which
+  Dependabot did not track. They now run Trivy 0.77.0, named by tag and digest
+  in `.github/trivy/Dockerfile`, which Dependabot keeps current, and the CI
+  scan reads each image from a saved archive instead of through the Docker
+  socket. The workflow policy check now requires a digest on every image a
+  workflow starts with `docker run`
+  ([#360](https://github.com/openrmm-project/openrmm/pull/360)).
+- **The console's runtime npm packages are audited in CI and release gates.**
+  Their code ships inside the console bundle, which the image scan cannot see
+  into. CI and the release gates now run `npm audit --omit=dev
+  --audit-level=high` on the console and install its packages without running
+  install scripts, as the frontend image build now does too. Dependabot now
+  proposes npm updates for the console and the docs site. `ws`, used only by
+  the console's tests, is updated to 8.23.0
+  ([#360](https://github.com/openrmm-project/openrmm/pull/360)).
+- **Built with Go 1.26.12.** Server, agents, the remote sidecar and the images
+  move from Go 1.26.11. It fixes five issues in `net/http` and
+  `mime/multipart` that govulncheck traced to the server's HTTP handlers and to
+  the agent's and AI client's outbound requests:
+  [GO-2026-7037](https://pkg.go.dev/vuln/GO-2026-7037),
+  [GO-2026-7039](https://pkg.go.dev/vuln/GO-2026-7039),
+  [GO-2026-7049](https://pkg.go.dev/vuln/GO-2026-7049),
+  [GO-2026-7051](https://pkg.go.dev/vuln/GO-2026-7051) and
+  [GO-2026-7052](https://pkg.go.dev/vuln/GO-2026-7052).
+  `golang.org/x/net`, which the agent reaches through `gorilla/websocket`'s
+  proxy support, moves to 0.64.0 with the matching fixes.
 
 ## [0.13.2] - 2026-12-03
 

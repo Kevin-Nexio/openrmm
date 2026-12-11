@@ -125,4 +125,32 @@ function FleetGroupRow({ node, colSpan, onToggle }) {
   </tr>;
 }
 
-window.FleetTree = { project: fleetTreeRows, use: useFleetTree, Choice: FleetViewChoice, GroupRow: FleetGroupRow };
+/* One page of a projection, counted in devices rather than lines, so a page
+   holds the same number of devices in the list and in the tree. Each page
+   repeats the Client, Site and Department rows above its devices, so no device
+   is shown without its branch (their counts stay the whole branch's), and a
+   collapsed branch stays on the page where its devices would have been, so it
+   can still be opened. A page past the end falls back to the last one. */
+const FLEET_GROUP_LEVEL = { client: 0, site: 1, department: 2 };
+function fleetTreePage(entries, page, pageSize) {
+  const size = Math.max(1, Math.floor(Number(pageSize)) || 1);
+  const total = entries.reduce((n, entry) => n + (entry.kind === 'agent' ? 1 : 0), 0);
+  const pageCount = Math.max(1, Math.ceil(total / size));
+  const current = Math.min(Math.max(0, Math.floor(Number(page)) || 0), pageCount - 1);
+  const out = [], shown = new Set(), branch = [];
+  let seen = 0;
+  const place = (entry, at) => {
+    if (at !== current) return;
+    for (const parent of branch) if (!shown.has(parent.key)) { shown.add(parent.key); out.push(parent); }
+    out.push(entry);
+  };
+  for (const entry of entries) {
+    if (entry.kind === 'agent') { place(entry, Math.floor(seen / size)); seen++; continue; }
+    branch.length = FLEET_GROUP_LEVEL[entry.kind] ?? 0;
+    if (entry.expanded) branch.push(entry);
+    else place(entry, Math.min(Math.floor(seen / size), pageCount - 1));
+  }
+  return { entries: out, total, pageCount, current, first: total ? current * size + 1 : 0, last: Math.min(total, (current + 1) * size) };
+}
+
+window.FleetTree = { project: fleetTreeRows, page: fleetTreePage, use: useFleetTree, Choice: FleetViewChoice, GroupRow: FleetGroupRow };

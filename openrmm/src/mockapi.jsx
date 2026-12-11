@@ -592,12 +592,16 @@ const api = {
 
   /* ---- patch management ---- */
   devicePatches(id) { return GET('/api/devices/' + id + '/patches'); },
-  scanDevicePatches(id) { return POST('/api/devices/' + id + '/patches/scan'); },
+  scanDevicePatches(id, options = {}) { return POST('/api/devices/' + id + '/patches/scan', options); },
+  scanFleetPatches(agentIDs, options = {}) { return POST('/api/patches/scan', { agent_ids: agentIDs, ...options }); },
   installDevicePatches(id, identifiers) { return POST('/api/devices/' + id + '/patches/install', { identifiers: identifiers || [] }); },
   rebootDevice(id) { return POST('/api/devices/' + id + '/reboot'); },
   patchCatalog() { return GET('/api/patches'); },
   approvePatch(id, body) { return POST('/api/patches/' + id + '/approve', body); },
   compliance() { return GET('/api/reports/compliance'); },
+  // The same rows as a CSV the server builds, filtered by the caller's access
+  // and budgeted per account; saved with the caller's credentials.
+  downloadComplianceReport() { return api.downloadExport('/api/reports/compliance/csv'); },
   listPatchPolicies() { return GET('/api/patch-policies'); },
   createPatchPolicy(b) { return POST('/api/patch-policies', b); },
   updatePatchPolicy(id, b) { return PUT('/api/patch-policies/' + id, b); },

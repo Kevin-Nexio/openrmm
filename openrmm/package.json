@@ -10,19 +10,19 @@
     "smoke": "npm run build && node scripts/smoke.mjs"
   },
   "dependencies": {
-    "@fontsource-variable/inter": "5.2.8",
-    "@fontsource-variable/jetbrains-mono": "5.2.8",
+    "@fontsource-variable/inter": "5.3.1",
+    "@fontsource-variable/jetbrains-mono": "5.3.1",
     "@xterm/addon-fit": "0.11.0",
     "@xterm/xterm": "6.0.0",
     "qrcode-generator": "2.0.4",
-    "react": "18.3.1",
-    "react-dom": "18.3.1"
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "4.3.5",
-    "esbuild": "0.28.1",
-    "postcss": "8.5.32",
+    "esbuild": "0.28.2",
+    "postcss": "8.5.34",
     "tailwindcss": "4.3.5",
-    "ws": "8.21.1"
+    "ws": "8.23.1"
   }
 }

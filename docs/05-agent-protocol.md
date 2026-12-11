@@ -51,7 +51,7 @@ available only through explicit lab mode.
 | `heartbeat` | `{ logged_in_user? }` | refresh `last_seen`, mark online; agent 0.11+ sends the interactive user (`DOMAIN\user` on Windows, `""` when no one is logged in), which the server cleans (control and invisible characters removed, 256 characters at most) and stores. A non-empty user is also kept as the last logged-in user, which `""` does not clear. An agent that omits the field (older agents send `{}`) leaves the stored user alone |
 | `inventory` | `{ "data": {...} }` | upsert the inventory snapshot |
 | `job_result` | `{ job_id, exit_code, stdout, stderr, success }` | finalize the job (server replies `job_result_ack`) |
-| `patch_report` | `{ os, patches:[{identifier,title,classification,kb,reboot_required,...}] }` | upsert the device's missing patches ([16](16-patch-management.md)) |
+| `patch_report` | `{ os, request_id?, scan_mode?, error_code?, error?, patches:[{identifier,title,classification,kb,reboot_required,...}] }` | answer a `patch_scan`: echo its `request_id`; `scan_mode` is `cached`, `refreshed` or `native`; a failed scan sends a fixed `error_code`, and its findings are ignored. Older agents send no ID and are taken as `legacy` ([16](16-patch-management.md)) |
 | `patch_result` | `{ request_id, results:[{identifier,success,reboot_required,error}], reboot_required }` | record an install run |
 | `check_result` | `{ check_id, execution_id, value, output, success, timed_out }` | record one check run; the server replies `check_result_ack`. `value` carries the number for threshold checks (free %, load %, exit code), `success` the verdict for boolean ones (reachable / running / exit == 0). `timed_out` (agent 0.12.0) says the agent stopped the run at the check's timeout, so the check's timeout policy applies |
 | `remote_status` | (reserved) | native remote-session state |
@@ -122,7 +122,7 @@ normally necessary.
 | `credential_rotation_canceled_ack` | `{ rotation_id }` | server recorded restoration; drop the persisted confirmation retry |
 | `job_cancel` | `{ job_id }` | stop a job: reject it if it has not started, or kill the running process |
 | `run_check` | `{ check_id, execution_id, type, config, timeout_sec }` | run one monitoring check now, reply with `check_result`. `execution_id` identifies this run, so a retry is recognised as the same observation rather than a new one ([10](10-monitoring-policies.md)) |
-| `patch_scan` | `{}` | scan for missing OS patches, reply with `patch_report` |
+| `patch_scan` | `{ request_id?, refresh_metadata? }` | scan for missing OS patches, reply with `patch_report` carrying the same `request_id`. `refresh_metadata` asks for an isolated APT catalog refresh first ([16](16-patch-management.md)) |
 | `patch_install` | `{ request_id, identifiers }` | install only the explicit approved identifiers; an empty list is rejected, reply with `patch_result` |
 | `reboot` | `{ delay_seconds }` | reboot the host |
 

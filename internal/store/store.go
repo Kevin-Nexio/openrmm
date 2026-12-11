@@ -104,23 +104,27 @@ func (s *Store) SetAgentSite(ctx context.Context, id string, siteID *string) err
 
 func scanAgent(row pgx.Row) (*models.Agent, error) {
 	var a models.Agent
+	var rebootFresh bool
 	err := row.Scan(&a.ID, &a.Hostname, &a.Description, &a.Note, &a.OS, &a.Arch, &a.Version, &a.Status,
 		&a.SiteID, &a.GroupID, &a.Tags, &a.MeshID, &a.LastSeen, &a.RevokedAt, &a.CreatedAt, &a.EnrollTokenID, &a.MonitoringScopeSince,
 		&a.OSRole, &a.RoleOverride, &a.LoggedInUser, &a.LoggedInUserSince, &a.LastLoggedInUser, &a.LastLoggedInUserAt, &a.LastBootAt,
 		&a.DevicePublicKey, &a.DeviceKeyIssue, &a.PendingDevicePublicKey, &a.DeviceKeyIssueSince, &a.DeviceKeyIssueSeenAt,
 		&a.DeviceKeyIssueIP, &a.DeviceKeyIssueVersion, &a.DeviceKeyIssueCount, &a.DeviceKeyChangedAt, &a.DeviceKeyChangedBy,
-		&a.ReportedHostname, &a.ComputerName)
+		&a.ReportedHostname, &a.ComputerName,
+		&a.RebootPending, &a.RebootStatus, &a.RebootReason, &a.RebootCheckedAt, &a.RebootPendingSince,
+		&a.RebootRequestedAt, &a.RebootObservedAt, &rebootFresh)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
+	a.RebootObservationFresh = &rebootFresh
 	a.Role = models.EffectiveRole(a.OSRole, a.RoleOverride)
 	return &a, nil
 }
 
-const agentCols = `id, hostname, description, note, os, arch, version, status, site_id, group_id, tags, mesh_id, last_seen, revoked_at, created_at, enroll_token_id, monitoring_scope_since, os_role, role_override, logged_in_user, logged_in_user_since, last_logged_in_user, last_logged_in_user_at, last_boot_at, device_public_key, device_key_issue, pending_device_public_key, device_key_issue_since, device_key_issue_seen_at, device_key_issue_ip, device_key_issue_version, device_key_issue_count, device_key_changed_at, device_key_changed_by, reported_hostname, computer_name`
+const agentCols = `id, hostname, description, note, os, arch, version, status, site_id, group_id, tags, mesh_id, last_seen, revoked_at, created_at, enroll_token_id, monitoring_scope_since, os_role, role_override, logged_in_user, logged_in_user_since, last_logged_in_user, last_logged_in_user_at, last_boot_at, device_public_key, device_key_issue, pending_device_public_key, device_key_issue_since, device_key_issue_seen_at, device_key_issue_ip, device_key_issue_version, device_key_issue_count, device_key_changed_at, device_key_changed_by, reported_hostname, computer_name, reboot_pending, reboot_status, reboot_reason, reboot_checked_at, reboot_pending_since, reboot_requested_at, reboot_observed_at, (status = 'online' AND reboot_checked_at IS NOT NULL AND reboot_checked_at > now() - interval '2 minutes')`
 
 // SetAgentMeta updates the operator-editable identification fields: description
 // (shown in the device list) and note (a private observation, detail-only).

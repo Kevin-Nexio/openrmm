@@ -65,6 +65,46 @@ function ComplianceBadge({ s }) {
   return <span className={cx('inline-flex items-center gap-1.5 rounded-full border px-2 py-[3px] text-[11.5px] font-medium', COMPLIANCE_STYLE[key])}>{t('comp.' + key)}</span>;
 }
 
+// Freshness belongs to this successful report, never to an earlier catalog.
+function patchScanVerified(state) {
+  if (state?.status !== 'succeeded' || !state.last_success) return false;
+  const age = Date.now() - Date.parse(state.last_success);
+  if (!Number.isFinite(age) || age < 0 || age > 24 * 3600000) return false;
+  return state.scan_mode === 'native' || (state.scan_mode === 'refreshed' && state.last_metadata_refresh === state.last_success);
+}
+// compact: a fleet table shows one line per device (short freshness and the
+// last successful scan) and the full provenance only when the row is expanded,
+// so a large fleet or tree is not five lines per device. The device page has
+// room for one device and always shows everything.
+function PatchScanSummary({ state, lastScan, compact = false, expanded = false, onToggle }) {
+  const mode = ['cached', 'refreshed', 'native'].includes(state?.scan_mode) ? state.scan_mode : 'legacy';
+  const pending = state?.status === 'pending' && (!state.deadline || Date.parse(state.deadline) > Date.now());
+  const failed = ['failed', 'offline', 'timed_out'].includes(state?.status) || (state?.status === 'pending' && !pending);
+  const freshness = pending ? 'pending' : failed ? 'failed' : patchScanVerified(state) ? 'verified' : state?.last_success && Date.now() - Date.parse(state.last_success) > 24 * 3600000 ? 'stale' : 'unverified';
+  const scanError = ['busy', 'timeout', 'permission', 'output_limit', 'refresh_failed', 'scan_failed', 'unsupported', 'offline', 'refresh_unverified'].includes(state?.error_code) ? state.error_code : failed ? 'scan_failed' : '';
+  const date = (v) => v ? timeAgo(v) : t('patches.never');
+  const tone = freshness === 'verified' ? 'text-ok' : failed ? 'text-bad' : 'text-warn';
+  const details = <>
+    <div className={tone}>{t('pscan.' + freshness)} · {t('pscan.mode.' + mode)}</div>
+    {scanError && <div className="text-bad">{t('pscan.error.' + scanError)}</div>}
+    <div>{t('pscan.attempt')}: {date(state?.last_attempt)}</div>
+    <div>{t('pscan.success')}: {date(state?.last_success || lastScan)}</div>
+    <div>{t('pscan.catalog')}: {date(state?.last_metadata_refresh)}</div>
+  </>;
+  if (!compact) return <div className="text-[11.5px] space-y-0.5" data-patch-freshness={freshness}>{details}</div>;
+  return <div className="text-[11.5px] space-y-0.5" data-patch-freshness={freshness} data-scan-details={expanded ? 'open' : 'closed'}>
+    <button type="button" onClick={onToggle} aria-expanded={expanded} title={t(expanded ? 'pscan.details.hide' : 'pscan.details.show')}
+      className="inline-flex items-center gap-1 hover:text-ink">
+      <Icon name={expanded ? 'chevdown' : 'chevright'} size={11} />
+      <span className={tone}>{t('pscan.short.' + freshness)}</span>
+      <span>· {date(state?.last_success || lastScan)}</span>
+    </button>
+    {expanded && <div className="ps-4 space-y-0.5">{details}</div>}
+  </div>;
+}
+window.PatchScanSummary = PatchScanSummary;
+window.patchScanVerified = patchScanVerified;
+
 const PATCH_CLASSES = ['security', 'critical', 'important', 'moderate', 'optional', 'other'];
 // Sunday first, the index the server stores; names come from weekdayShort().
 const WEEKDAY_INDEXES = [0, 1, 2, 3, 4, 5, 6];
@@ -94,13 +134,21 @@ function PatchesScreen({ navigate }) {
 // Keep the API order for ties and missing values last in either direction.
 // Sort actual counts and timestamps, never their formatted display strings.
 function complianceRows(data, search, sort) {
+  const now = Date.now();
   const needle = search.trim().toLowerCase();
   const values = {
     hostname: (r) => r.hostname, description: (r) => r.description, os: (r) => r.os,
     status: (r) => r.status ? t('comp.' + r.status) : null,
     missing_total: (r) => r.missing_total, missing_security: (r) => r.missing_security,
     approved: (r) => r.approved, failed: (r) => r.failed,
-    reboot_pending: (r) => r.reboot_pending == null ? null : Number(r.reboot_pending),
+    reboot_pending: (r) => {
+      if (r.reboot_pending == null && !r.reboot_status) return null;
+      if (r.reboot_status && typeof window !== 'undefined' && typeof window.rebootPresentation === 'function') {
+        const state = window.rebootPresentation(r, now).state;
+        return state === 'required' ? 2 : state === 'unknown' ? 1 : 0;
+      }
+      return r.reboot_pending ? 2 : 0;
+    },
     last_scan: (r) => r.last_scan ? Date.parse(r.last_scan) : null,
   };
   const value = values[sort.key] || values.hostname;
@@ -114,15 +162,106 @@ function complianceRows(data, search, sort) {
     });
 }
 
-function ComplianceTab() {
-  const toast = useToast();
+// The fleet table's expand-all choice outlives the page and, like the
+// tree/flat choice, belongs to the signed-in user in this browser.
+function scanDetailsKey(user) { return 'rmm-scan-details:' + (user?.id || user?.username || 'anonymous'); }
+function readScanDetailsPref(key) { try { return localStorage.getItem(key) === 'open'; } catch (e) { return false; } }
+function saveScanDetailsPref(key, open) { try { localStorage.setItem(key, open ? 'open' : 'closed'); } catch (e) {} }
+
+// Patches tables can hold thousands of devices or updates, so they are drawn
+// a page at a time, as Reports is. The page size is the user's choice per
+// table and outlives the page; only these sizes are taken, from the select or
+// from storage.
+const PATCH_PAGE_SIZES = [50, 100, 250, 500];
+function readPageSize(key) {
+  try { const n = Number(localStorage.getItem(key)); return PATCH_PAGE_SIZES.includes(n) ? n : 100; } catch (e) { return 100; }
+}
+function savePageSize(key, n) {
+  const size = PATCH_PAGE_SIZES.includes(n) ? n : 100;
+  try { localStorage.setItem(key, String(size)); } catch (e) {}
+  return size;
+}
+// info: { total, first, last, current, pageCount }, current counted from 0.
+function PatchPager({ name, pageSize, onPageSize, info, onPage }) {
+  return (
+    <div data-pager={name} className="flex flex-wrap items-center justify-between gap-3 px-4 min-h-11 py-1.5 border-t border-line">
+      <div className="flex items-center gap-2 text-[12px] text-muted">
+        <span>{t('rep.rowsPerPage')}</span>
+        {/* Select hands over the change event, not the value. */}
+        <Select value={String(pageSize)} onChange={(e) => onPageSize(Number(e.target.value))} className="h-7 w-[84px] text-[12px]">
+          {PATCH_PAGE_SIZES.map((n) => <option key={n} value={String(n)}>{n}</option>)}
+        </Select>
+        {info.total > 0 && <span className="text-faint tabular">{t('rep.showing', { range: `${info.first}–${info.last}`, total: info.total })}</span>}
+      </div>
+      <div className="flex items-center gap-1.5 text-[12px] text-muted">
+        <Button size="icon" variant="ghost" icon="chevleft" disabled={info.current === 0} onClick={() => onPage(info.current - 1)} title={t('rep.prevPage')} />
+        <span className="tabular px-1">{t('audit.pageOf', { page: info.current + 1, pages: info.pageCount })}</span>
+        <Button size="icon" variant="ghost" icon="chevright" disabled={info.current >= info.pageCount - 1} onClick={() => onPage(info.current + 1)} title={t('rep.nextPage')} />
+      </div>
+    </div>
+  );
+}
+
+// A device's hostname opens its full panel here too, as it does in Devices and
+// in Clients & Sites. Mounted only while open, so the organization lists the
+// panel needs are not fetched for every visit to Patches.
+function PatchDevicePanel({ id, onClose, navigate }) {
   const { can } = useAuth();
+  const canSeeOrg = can('clients.view');
+  const sitesQ = useQuery(['sites-all'], () => canSeeOrg ? api.listSites() : Promise.resolve({ sites: [] }), { invalidateOn: ['org'] });
+  const clientsQ = useQuery(['clients-all'], () => canSeeOrg ? api.listClients() : Promise.resolve({ clients: [] }), { invalidateOn: ['org'] });
+  const Detail = window.DeviceDetail;
+  return <Detail id={id} onClose={onClose} navigate={navigate}
+    sites={canSeeOrg ? sitesQ.data?.sites || [] : []} clients={canSeeOrg ? clientsQ.data?.clients || [] : []} />;
+}
+
+const COMPLIANCE_PAGE_SIZE_KEY = 'rmm-patch-compliance-page-size';
+function ComplianceTab({ navigate } = {}) {
+  const toast = useToast();
+  const { can, user } = useAuth();
+  const detailsKey = scanDetailsKey(user);
+  // The panel reads the device itself, so the link needs devices.view as well.
+  const canOpenDevice = can('devices.view');
+  const [openDevice, setOpenDevice] = useState(null);
   const q = useQuery(['compliance'], () => api.compliance(), { invalidateOn: ['devices', 'patches'], poll: 15000 });
   const [search, setSearch] = useState('');
+  const [refreshMetadata, setRefreshMetadata] = useState(false);
+  const [dispatching, setDispatching] = useState(false);
   const [sort, setSort] = useState({ key: 'hostname', dir: 'asc' });
+  // Scan provenance is one line per device until asked for. The toolbar toggle
+  // sets every row; a row's own toggle overrides it until the next global one.
+  const [allDetails, setAllDetails] = useState(() => readScanDetailsPref(detailsKey));
+  const [openRows, setOpenRows] = useState({});
+  const [downloading, setDownloading] = useState(false);
+  const rowOpen = (id) => openRows[id] ?? allDetails;
+  const toggleRow = (id) => setOpenRows((open) => ({ ...open, [id]: !(open[id] ?? allDetails) }));
+  const toggleAll = () => { const next = !allDetails; setAllDetails(next); setOpenRows({}); saveScanDetailsPref(detailsKey, next); };
+  // The server builds the file from the caller's own access, so it holds every
+  // device they may see (not only the rows the search leaves on screen).
+  const downloadReport = async () => {
+    setDownloading(true);
+    try {
+      const res = await api.downloadComplianceReport();
+      downloadText(res.filename || 'patch-status.csv', res.text, 'text/csv');
+      toast.success?.(t('patches.reportDownloaded'));
+    } catch (e) { toast.error(t('patches.reportFailed'), e.message); }
+    finally { setDownloading(false); }
+  };
   const rows = complianceRows(q.data?.rows || [], search, sort);
   const tree = window.FleetTree.use('compliance', (q.data?.rows || []).some((r) => r.client_id || r.site_id || r.group_id), search);
-  const entries = tree.mode === 'tree' ? window.FleetTree.project(rows, (r) => r, (r) => r.agent_id, tree.closed) : rows.map((row) => ({ kind: 'agent', key: 'agent:' + row.agent_id, row }));
+  // A page holds pageSize devices in either view. A new search, sort, view or
+  // page size starts at the first page; opening or closing a branch keeps it.
+  const [pageSize, setPageSize] = useState(() => readPageSize(COMPLIANCE_PAGE_SIZE_KEY));
+  const pagingKey = [search, sort.key, sort.dir, tree.mode, pageSize].join('\n');
+  const [paging, setPaging] = useState({ key: pagingKey, page: 0 });
+  // Forget the old page as soon as the listing changes, so going back to an
+  // earlier search or size starts at page 1 too (the useFleetTree pattern).
+  if (paging.key !== pagingKey) setPaging({ key: pagingKey, page: 0 });
+  const setPage = (page) => setPaging({ key: pagingKey, page });
+  const changePageSize = (n) => setPageSize(savePageSize(COMPLIANCE_PAGE_SIZE_KEY, n));
+  const projected = tree.mode === 'tree' ? window.FleetTree.project(rows, (r) => r, (r) => r.agent_id, tree.closed) : rows.map((row) => ({ kind: 'agent', key: 'agent:' + row.agent_id, row }));
+  const paged = window.FleetTree.page(projected, paging.key === pagingKey ? paging.page : 0, pageSize);
+  const entries = paged.entries;
   const sortBy = (key) => setSort((s) => ({ key, dir: s.key === key && s.dir === 'asc' ? 'desc' : 'asc' }));
   const sortTh = (key, label) => (
     <th key={key} className="font-medium px-4 py-2.5 whitespace-nowrap border-b border-line" aria-sort={sort.key === key ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}>
@@ -131,27 +270,40 @@ function ComplianceTab() {
       </button>
     </th>
   );
-  const scan = async (id) => { try { await api.scanDevicePatches(id); toast.info(t('dpatch.scanRequested'), t('patches.scanRequestedMsg')); } catch (e) { toast.error(t('patches.scanFailed'), e.message); } };
-  const scanAll = async () => { for (const r of rows) { try { await api.scanDevicePatches(r.agent_id); } catch (e) { /* offline */ } } toast.info(t('patches.scanAllRequested')); };
+  const scan = async (id) => { try { await api.scanDevicePatches(id, { refresh_metadata: refreshMetadata }); toast.info(t('dpatch.scanRequested'), t('patches.scanRequestedMsg')); window.dataBus.emit('patches'); } catch (e) { toast.error(t('patches.scanFailed'), e.message); } };
+  const scanAll = async () => {
+    setDispatching(true);
+    try {
+      const result = await api.scanFleetPatches(rows.map((r) => r.agent_id), { refresh_metadata: refreshMetadata });
+      const message = t('pscan.outcomes', { dispatched: result.dispatched || 0, busy: result.busy || 0, offline: result.offline || 0, failed: result.failed || 0 });
+      if (result.dispatched > 0) toast.info(message); else toast.error(t('patches.scanFailed'), message);
+      window.dataBus.emit('patches');
+    } catch (e) { toast.error(t('patches.scanFailed'), e.message); }
+    finally { setDispatching(false); }
+  };
   const install = async (r) => { try { await api.installDevicePatches(r.agent_id, []); toast.info(t('dpatch.installing'), t('patches.installingOn', { host: r.hostname })); window.dataBus.emit('patches'); } catch (e) { toast.error(t('patches.installFailed'), e.message); } };
   // A reboot takes the machine away from whoever is using it, so it is asked
   // for, not fired on the first click.
   const [rebootRow, setRebootRow] = useState(null);
   const reboot = async (r) => { try { await api.rebootDevice(r.agent_id); toast.info(t('reboot.requested'), t('reboot.requestedOn', { host: r.hostname })); window.dataBus.emit('patches'); } catch (e) { toast.error(t('reboot.failed'), e.message); } };
-  return (
+  return (<>
     <Card className="overflow-hidden">
+      <div className="px-4 py-2 text-[12px] text-muted border-b border-line">{t('pscan.scope')}</div>
       <div className="flex flex-wrap items-center gap-2 px-4 py-2 border-b border-line">
         <div className="relative flex-1 max-w-xs">
           <Icon name="search" size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-faint" />
           <Input value={search} onChange={(e) => setSearch(e.target.value)} placeholder={t('patches.filterDevices')} className="pl-9 h-8" />
         </div>
         <div className="flex-1" />
+        <Button size="sm" variant="ghost" icon={allDetails ? 'chevdown' : 'chevright'} aria-pressed={allDetails} onClick={toggleAll}>{t(allDetails ? 'pscan.details.collapseAll' : 'pscan.details.expandAll')}</Button>
         <window.FleetTree.Choice tree={tree} />
-        {can('patches.manage') && <Button size="sm" variant="secondary" icon="refresh" onClick={scanAll}>{t('patches.scanAll')}</Button>}
+        {can('patches.manage') && <label className="text-[12px] text-muted flex items-center gap-1.5"><input type="checkbox" checked={refreshMetadata} onChange={(e) => setRefreshMetadata(e.target.checked)} />{t('pscan.refresh')}</label>}
+        {can('patches.manage') && <Button disabled={dispatching || !rows.length} size="sm" variant="secondary" icon="refresh" onClick={scanAll}>{t('patches.scanAll')}</Button>}
+        <Button disabled={downloading || q.loading || !(q.data?.rows || []).length} size="sm" variant="secondary" icon="download" title={t('patches.downloadReportHint')} onClick={downloadReport}>{t('patches.downloadReport')}</Button>
       </div>
       {q.loading ? <div className="p-4 space-y-2">{Array.from({ length: 6 }).map((_, i) => <Skeleton key={i} className="h-7 w-full" />)}</div>
         : !rows.length ? <EmptyState icon="shield" title={t('patches.noDevices')} msg={t('patches.noDevicesMsg')} />
-          : (
+          : (<>
             <div className="overflow-auto scroll-area max-h-[calc(100vh-260px)]">
               <table className="w-full text-[12.5px] border-collapse">
                 <thead className="sticky top-0 bg-elevated/95 backdrop-blur-sm text-left text-faint">
@@ -174,7 +326,12 @@ function ComplianceTab() {
                     if (entry.kind !== 'agent') return <window.FleetTree.GroupRow key={entry.key} node={entry} colSpan={11} onToggle={tree.toggle} />;
                     const r = entry.row;
                     return <tr key={entry.key} data-agent-id={r.agent_id} className="border-b border-line/60 hover:bg-white/[0.02]">
-                      <td className={cx('py-2 text-ink font-medium', tree.mode === 'tree' ? (entry.depth === 3 ? 'ps-16 pe-4' : 'ps-12 pe-4') : 'px-4')}>{r.hostname}</td>
+                      <td className={cx('py-2 text-ink font-medium', tree.mode === 'tree' ? (entry.depth === 3 ? 'ps-16 pe-4' : 'ps-12 pe-4') : 'px-4')}>
+                        {canOpenDevice
+                          ? <button type="button" data-open-device={r.agent_id} title={t('site.openDevice')} onClick={() => setOpenDevice(r.agent_id)}
+                              className="text-left hover:text-brandhi hover:underline focus-visible:underline underline-offset-2">{r.hostname}</button>
+                          : r.hostname}
+                      </td>
                       <td className="px-4 py-2 truncate max-w-[220px]" title={r.description || undefined}>{r.description?.trim() ? <span className="text-ink">{r.description}</span> : <span className="text-faint">—</span>}</td>
                       <td className="px-4 py-2"><span className="inline-flex items-center gap-1.5"><OsIcon os={r.os} />{r.os}</span></td>
                       <td className="px-4 py-2"><ComplianceBadge s={r.status} /></td>
@@ -182,11 +339,11 @@ function ComplianceTab() {
                       <td className={cx('px-4 py-2 tabular', r.missing_security > 0 && 'text-bad font-semibold')}>{r.missing_security}</td>
                       <td className={cx('px-4 py-2 tabular', r.approved > 0 && 'text-ok font-semibold')}>{r.approved || '—'}</td>
                       <td className={cx('px-4 py-2 tabular', r.failed > 0 && 'text-bad')}>{r.failed}</td>
-                      <td className="px-4 py-2">{r.reboot_pending ? <span className="text-warn inline-flex items-center gap-1"><Icon name="refresh" size={12} />{t('patches.pending')}</span> : <span className="text-faint">—</span>}</td>
-                      <td className="px-4 py-2 text-faint whitespace-nowrap">{r.last_scan ? timeAgo(r.last_scan) : t('patches.never')}</td>
+                      <td className="px-4 py-2"><window.RebootStatusBadge device={r} /></td>
+                      <td className="px-4 py-2 text-faint whitespace-nowrap"><PatchScanSummary state={r.scan_state} lastScan={r.last_scan} compact expanded={rowOpen(r.agent_id)} onToggle={() => toggleRow(r.agent_id)} /></td>
                       <td className="px-4 py-2 text-right whitespace-nowrap">{can('patches.manage') && (
                         <span className="inline-flex gap-1.5 justify-end">
-                          <Button size="sm" variant="ghost" icon="refresh" onClick={() => scan(r.agent_id)}>{t('dpatch.scan')}</Button>
+                          <Button size="sm" variant="ghost" icon="refresh" disabled={r.scan_state?.status === 'pending'} onClick={() => scan(r.agent_id)}>{t('dpatch.scan')}</Button>
                           <Button size="sm" variant="primary" icon="download" disabled={!r.approved} title={r.approved ? '' : t('patches.approveFirst')} onClick={() => install(r)}>{r.approved ? t('patches.installN', { n: r.approved }) : t('patches.install')}</Button>
                           {r.reboot_pending && <Button size="sm" variant="secondary" icon="refresh" onClick={() => setRebootRow(r)}>{t('reboot.button')}</Button>}
                         </span>
@@ -196,23 +353,45 @@ function ComplianceTab() {
                 </tbody>
               </table>
             </div>
-          )}
+            <PatchPager name="compliance" pageSize={pageSize} onPageSize={changePageSize} info={paged} onPage={setPage} />
+          </>)}
       <ConfirmDialog open={!!rebootRow} onClose={() => setRebootRow(null)} danger
         title={t('reboot.title', { host: rebootRow?.hostname || '' })} body={t('reboot.body')}
         confirmLabel={t('reboot.confirm')} onConfirm={() => reboot(rebootRow)} />
     </Card>
-  );
+    {/* Beside the Card, as Clients & Sites mounts its device panel. */}
+    {canOpenDevice && openDevice && <PatchDevicePanel id={openDevice} onClose={() => setOpenDevice(null)} navigate={navigate} />}
+  </>);
 }
 
+const CATALOG_PAGE_SIZE_KEY = 'rmm-patch-catalog-page-size';
+// The Catalog's operating-system filter offers the same families as Devices.
+const CATALOG_OS_FAMILIES = ['Windows', 'macOS', 'Linux'];
 function CatalogTab() {
   const { can } = useAuth();
   const toast = useToast();
   const q = useQuery(['catalog'], () => api.patchCatalog(), { invalidateOn: ['patches'] });
   const [search, setSearch] = useState('');
   const [list, setList] = useState('all');
+  const [osFamily, setOsFamily] = useState('all');
+  const [pageSize, setPageSize] = useState(() => readPageSize(CATALOG_PAGE_SIZE_KEY));
+  const [page, setPage] = useState(0);
   const all = q.data?.patches || [];
   const inList = (p) => (PATCH_LISTS[list] || PATCH_LISTS.all)(p);
-  const rows = all.filter((p) => inList(p) && (!search || (p.title || '').toLowerCase().includes(search.toLowerCase()) || (p.identifier || '').toLowerCase().includes(search.toLowerCase())));
+  // The list counts follow the chosen system, so they add up to what it shows.
+  const inOs = (p) => osFamily === 'all' || window.osFamily(p.os) === osFamily;
+  const rows = all.filter((p) => inOs(p) && inList(p) && (!search || (p.title || '').toLowerCase().includes(search.toLowerCase()) || (p.identifier || '').toLowerCase().includes(search.toLowerCase())));
+  const chooseList = (key) => { setList(key); setPage(0); };
+  const chooseOs = (value) => { setOsFamily(CATALOG_OS_FAMILIES.includes(value) ? value : 'all'); setPage(0); };
+  const changeSearch = (value) => { setSearch(value); setPage(0); };
+  const changePageSize = (n) => { setPageSize(savePageSize(CATALOG_PAGE_SIZE_KEY, n)); setPage(0); };
+  // An approval can move rows out of the list on screen; the page then shrinks
+  // to the last one that still exists rather than showing an empty table.
+  const pageCount = Math.max(1, Math.ceil(rows.length / pageSize));
+  const current = Math.min(page, pageCount - 1);
+  const pageRows = rows.slice(current * pageSize, (current + 1) * pageSize);
+  const firstShown = rows.length ? current * pageSize + 1 : 0;
+  const lastShown = Math.min(rows.length, (current + 1) * pageSize);
   const decide = async (p, decision) => {
     try { await api.approvePatch(p.id, { scope_type: '', scope_id: '', decision }); toast.success(decision === 'approve' ? t('patches.approved') : t('patches.declined'), decision === 'approve' ? t('patches.approvedHint') : undefined); window.dataBus.emit('patches'); }
     catch (e) { toast.error(t('common.failed'), e.message); }
@@ -226,13 +405,17 @@ function CatalogTab() {
       <div className="flex flex-wrap items-center gap-2 px-4 py-2 border-b border-line">
         <div className="relative flex-1 min-w-[200px] max-w-xs">
           <Icon name="search" size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-faint" />
-          <Input value={search} onChange={(e) => setSearch(e.target.value)} placeholder={t('patches.filterPatches')} className="pl-9 h-8" />
+          <Input value={search} onChange={(e) => changeSearch(e.target.value)} placeholder={t('patches.filterPatches')} className="pl-9 h-8" />
         </div>
+        <Select aria-label={t('devices.col.os')} data-filter="os" value={osFamily} onChange={(e) => chooseOs(e.target.value)} className="h-8 w-auto min-w-[120px] text-[12px]">
+          <option value="all">{t('devices.filter.allOs')}</option>
+          {CATALOG_OS_FAMILIES.map((family) => <option key={family} value={family}>{family}</option>)}
+        </Select>
         <div className="flex flex-wrap gap-1.5" role="group" aria-label={t('patches.listLabel')}>
           {Object.keys(PATCH_LISTS).map((key) => (
-            <button key={key} type="button" aria-pressed={list === key} onClick={() => setList(key)}
+            <button key={key} type="button" aria-pressed={list === key} onClick={() => chooseList(key)}
               className={cx('h-8 px-2.5 rounded-lg border text-[12px] transition inline-flex items-center gap-1.5', list === key ? 'border-brand bg-brandsoft text-ink' : 'border-line2 text-muted hover:text-ink')}>
-              {t('patches.list.' + key)}<span className="tabular text-faint">{all.filter(PATCH_LISTS[key]).length}</span>
+              {t('patches.list.' + key)}<span className="tabular text-faint">{all.filter((p) => inOs(p) && PATCH_LISTS[key](p)).length}</span>
             </button>
           ))}
         </div>
@@ -240,14 +423,14 @@ function CatalogTab() {
       {q.loading ? <div className="p-4 space-y-2">{Array.from({ length: 6 }).map((_, i) => <Skeleton key={i} className="h-7 w-full" />)}</div>
         : !all.length ? <EmptyState icon="shield" title={t('patches.none')} msg={t('patches.noneMsg')} />
           : !rows.length ? <EmptyState icon="shield" title={t('patches.noneInList')} />
-          : (
+          : (<>
             <div className="overflow-auto scroll-area max-h-[calc(100vh-260px)]">
               <table className="w-full text-[12.5px] border-collapse">
                 <thead className="sticky top-0 bg-elevated/95 backdrop-blur-sm text-left text-faint">
                   <tr>{[t('patches.col.class'), t('patches.col.title'), t('devices.col.os'), 'KB', t('patches.col.devices'), t('patches.col.approval'), t('patches.col.reboot'), ''].map((h, i) => <th key={i} className="font-medium px-4 py-2.5 whitespace-nowrap border-b border-line">{h}</th>)}</tr>
                 </thead>
                 <tbody>
-                  {rows.map((p) => (
+                  {pageRows.map((p) => (
                     <tr key={p.id} className="border-b border-line/60 hover:bg-white/[0.02]">
                       <td className="px-4 py-2"><ClassBadge c={p.classification} /></td>
                       <td className="px-4 py-2 text-ink max-w-[420px] truncate" title={p.title}>{p.title || p.identifier}</td>
@@ -275,7 +458,8 @@ function CatalogTab() {
                 </tbody>
               </table>
             </div>
-          )}
+            <PatchPager name="catalog" pageSize={pageSize} onPageSize={changePageSize} info={{ total: rows.length, first: firstShown, last: lastShown, current, pageCount }} onPage={setPage} />
+          </>)}
     </Card>
   );
 }

@@ -1,4 +1,4 @@
-ARG GO_IMAGE=golang:1.26.11-alpine@sha256:ae52b5bc6ed045a9ed26ab03dc19327a802a9cc9aa8b27ed57f5c6b60579b0bb
+ARG GO_IMAGE=golang:1.26.12-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd
 ARG NODE_IMAGE=node:24.4.1-alpine@sha256:820e86612c21d0636580206d802a726f2595366e1b867e564cbc652024151e8a
 ARG ALPINE_IMAGE=alpine:3.24.1@sha256:28bd5fe8b56d1bd048e5babf5b10710ebe0bae67db86916198a6eec434943f8b
 ARG NGINX_IMAGE=nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de
@@ -22,7 +22,9 @@ FROM ${NODE_IMAGE} AS frontend-build
 ARG OPENRMM_BASE_PATH=/
 WORKDIR /src/openrmm
 COPY openrmm/package.json openrmm/package-lock.json ./
-RUN npm ci
+# No package's install script runs: the build needs none (esbuild takes its
+# binary from the platform package npm installs beside it).
+RUN npm ci --ignore-scripts
 COPY openrmm/index.html openrmm/config.js ./
 COPY openrmm/scripts ./scripts
 COPY openrmm/src ./src

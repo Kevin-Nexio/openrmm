@@ -115,7 +115,7 @@ services:
       dockerfile: Dockerfile
       target: server
       args:
-        GO_IMAGE: ${GO_IMAGE:-golang:1.26.11-alpine@sha256:ae52b5bc6ed045a9ed26ab03dc19327a802a9cc9aa8b27ed57f5c6b60579b0bb}
+        GO_IMAGE: ${GO_IMAGE:-golang:1.26.12-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd}
         ALPINE_IMAGE: ${ALPINE_IMAGE:-alpine:3.24.1@sha256:28bd5fe8b56d1bd048e5babf5b10710ebe0bae67db86916198a6eec434943f8b}
     user: "10001:10001"
     depends_on:
@@ -148,6 +148,8 @@ services:
       RMM_ALLOW_UNAPPROVED_JOBS: ${RMM_ALLOW_UNAPPROVED_JOBS:-false}
       RMM_REMOTE_PROVIDER: ${RMM_REMOTE_PROVIDER:-native}
       RMM_API_RATE_LIMIT: ${RMM_API_RATE_LIMIT:-600}
+      RMM_MCP_RATE_LIMIT: ${RMM_MCP_RATE_LIMIT:-300}
+      RMM_MCP_IP_RATE_LIMIT: ${RMM_MCP_IP_RATE_LIMIT:-600}
       RMM_SMTP_HOST: ${RMM_SMTP_HOST:-}
       RMM_SMTP_PORT: ${RMM_SMTP_PORT:-587}
       RMM_SMTP_USERNAME: ${RMM_SMTP_USERNAME:-}

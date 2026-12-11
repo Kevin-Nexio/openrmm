@@ -261,7 +261,7 @@ func decodeDeliveryContext(raw json.RawMessage) (models.NotificationDeliveryCont
 		return d, fmt.Errorf("unsupported delivery context")
 	}
 	if len(w.Route) == 0 {
-		// Pre-048 Migration 044 v1 delivery contexts omitted "route" and used
+		// Pre-050 Migration 044 v1 delivery contexts omitted "route" and used
 		// automatic routing; explicit null or invalid objects still fail closed.
 		d.Route = models.NotificationRouteSnapshot{Mode: "automatic"}
 	} else {

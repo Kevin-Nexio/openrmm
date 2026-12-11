@@ -12,8 +12,41 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
 
+  # The Trivy image the CI and image workflows run: they read it from this
+  # Dockerfile, since Dependabot does not look inside workflow scripts.
+  - package-ecosystem: docker
+    directory: /.github/trivy
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+
+  # The console's packages (its bundle ships in the frontend image) and the docs
+  # site's. Minor and patch updates come as one pull request per directory a
+  # week; a major update comes on its own, except react and react-dom, which
+  # come together: react-dom requires the react of its own version, so apart
+  # neither pull request installs.
+  - package-ecosystem: npm
+    directory: /openrmm
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      react:
+        patterns: [react, react-dom]
+      minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directory: /website
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]

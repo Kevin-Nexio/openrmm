@@ -246,8 +246,8 @@ the local and the effective selection. `email` is present only with `users.manag
 Recipient searches accept up to 200 Unicode characters (no NUL bytes). No route
 changes are available to AI tools in this feature.
 
-Migration 048 adds routing configuration, indexes, private incident route
-snapshots, and backfills pending pre-048 `notifications.delivery_context` rows
+Migration 050 adds routing configuration, indexes, private incident route
+snapshots, and backfills pending pre-050 `notifications.delivery_context` rows
 with an explicit automatic route so in-flight notifications survive upgrades.
 Existing incidents are explicitly marked automatic, so upgrading does not rewrite
 their recipient policy. Audit ordering uses the existing upstream migration 039;

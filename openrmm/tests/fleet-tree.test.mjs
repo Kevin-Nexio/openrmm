@@ -37,9 +37,9 @@ function harness(screen = 'devices', { org = true, storage = new Map(), userId =
     t: (key) => key, tn: (key, n) => `${key} ${n}`, timeAgo: (v) => v, formatList: (v) => v.join(', '),
     cx: (...v) => v.filter(Boolean).join(' '), inputCls: '', DEVICE_ROLES: [],
     localStorage: { getItem: (key) => storage.get(key), setItem: (key, value) => storage.set(key, value) },
-    window: { dataBus: { emit() {} }, ColumnPicker: 'ColumnPicker', osLabel: (v) => v, osFamily: (v) => v, deviceNames },
+    window: { dataBus: { emit() {} }, ColumnPicker: 'ColumnPicker', RebootStatusBadge: 'RebootStatusBadge', osLabel: (v) => v, osFamily: (v) => v, deviceNames },
     api: new Proxy({}, { get: (_, name) => async (...args) => { calls.push({ name, args }); return {}; } }),
-    ...Object.fromEntries(['Page', 'PageHeader', 'Card', 'Icon', 'Input', 'Button', 'Select', 'Skeleton', 'EmptyState', 'OsIcon', 'StatusPill', 'ComplianceBadge', 'ConfirmDialog', 'PendingDeviceOperations', 'DeviceDetail', 'BulkDeployModal', 'Tip'].map((v) => [v, v])),
+    ...Object.fromEntries(['Page', 'PageHeader', 'Card', 'Icon', 'Input', 'Button', 'Select', 'Skeleton', 'EmptyState', 'OsIcon', 'StatusPill', 'ComplianceBadge', 'PatchScanSummary', 'ConfirmDialog', 'PendingDeviceOperations', 'DeviceDetail', 'BulkDeployModal', 'Tip'].map((v) => [v, v])),
   };
   vm.createContext(sandbox);
   vm.runInContext(transformSync(shared, { loader: 'jsx' }).code, sandbox);
@@ -118,7 +118,7 @@ test('Devices keeps detail selection, dynamic column spans and sorting within ea
   ui.toggle('client:c1'); ui.render();
   assert.equal(ui.find((n) => n.type === 'DeviceDetail')[0].props.id, 'two');
   ui.find((n) => n.type === 'ColumnPicker')[0].props.onToggle('description'); ui.render();
-  assert.equal(ui.group('client:c1').children[0].props.colSpan, 9);
+  assert.equal(ui.group('client:c1').children[0].props.colSpan, 10);
 });
 test('Devices without clients.view neither requests organization endpoints nor exposes cached labels', () => {
   const ui = harness('devices', { org: false });
@@ -137,7 +137,7 @@ test('Compliance sorts counts within a site and scans all filtered rows includin
   ui.click('patches.col.missing'); assert.deepEqual(ui.rows().slice(0, 3), ['ten', 'two', 'other']);
   ui.search('acme'); ui.toggle('client:c1'); ui.toggle('client:c2'); assert.deepEqual(ui.rows(), []);
   await ui.button('patches.scanAll').props.onClick();
-  assert.deepEqual(ui.calls.filter((c) => c.name === 'scanDevicePatches').map((c) => c.args[0]), ['ten', 'two', 'other']);
+  assert.deepEqual(ui.calls.filter((c) => /^scan/.test(c.name)).map((c) => [c.name, c.args[0]]), [['scanFleetPatches', ['ten', 'two', 'other']]]);
   assert.ok(!ui.calls.some((c) => ['listClients', 'listSites', 'listGroups'].includes(c.name)));
 });
 

@@ -125,13 +125,15 @@ Every sensitive transition writes an immutable `audit_log` row:
 actor, target, and detail. Surface this in the UI and ship it off-box for
 tamper-evidence in production.
 
-Account changes are recorded the same way: `user.role.update`, `user.disable` /
-`user.enable`, and `user.scopes.update`. The last one carries how many scopes the
-user had before and after and whether the result is **full fleet access** —
-because the widest grant this API can make is an *empty* scope list, which is
-byte-identical to a restriction that selected nothing. It was the only user
-mutation that could hand over the entire fleet without leaving a trace of who
-did it.
+Account changes are recorded the same way: `user.create`, `user.role.update`,
+`user.disable` / `user.enable`, `user.scopes.update` and `user.delete`.
+`user.scopes.update` carries how many scopes the user had before and after and
+whether the result is **full fleet access** — because the widest grant this API
+can make is an *empty* scope list, which is byte-identical to a restriction that
+selected nothing. `user.create` carries the new account's role, how many scopes
+it starts with and the same `full_access` flag, since a new account with no
+scopes starts with the entire fleet. `user.delete` keeps the removed account's
+username, because the account itself is gone.
 
 ### Retention
 
@@ -364,8 +366,11 @@ exposes no secrets).
 - API/MCP request bodies are capped at 1 MiB (`http.MaxBytesReader`), and the
   agent/relay WebSockets cap per-message reads (8 MiB / 32 MiB via
   `SetReadLimit`) — a single peer can't force an unbounded allocation.
-- **Per-IP rate limiting** (`httprate`): 10/min on `/api/auth/*` (anti
-  brute-force), 60/min on `/mcp`, and a safety net across the authenticated API
+- **Rate limiting** (`httprate`): 10/min per IP on `/api/auth/*` (anti
+  brute-force); on `/mcp`, a per-IP flood net of 600/min
+  (`RMM_MCP_IP_RATE_LIMIT`) in front of auth and then a budget of 300/min per
+  bearer token (`RMM_MCP_RATE_LIMIT`), so consumers that share one gateway
+  address do not spend each other's budget; and a safety net across the authenticated API
   (anti token-guessing) that defaults to 600/min and is tunable via
   `RMM_API_RATE_LIMIT` (the single-page UI polls and fires parallel queries on
   navigation, so it needs headroom). Returns `429`, which the frontend retries

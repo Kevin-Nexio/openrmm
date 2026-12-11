@@ -125,7 +125,9 @@ check() {
   description="$1"; shift
   if "$@"; then echo "  ok: $description"; else echo "  FAIL: $description"; fail=1; fi
 }
-published_version_installed() { "$NEW_DEST" -print-version | grep -qx '9.9.9'; }
+# Here-strings rather than pipes into "grep -q", the form shellcheck asks for
+# under pipefail (SC2337).
+published_version_installed() { grep -qx '9.9.9' <<<"$("$NEW_DEST" -print-version)"; }
 enrolment_survived() { grep -q 'stub-device' "${STATE_DIR}/state.json"; }
 install_dir_owner() {
   if [ "$OS" = darwin ]; then stat -f%u "$(dirname "$NEW_DEST")"; else stat -c%u "$(dirname "$NEW_DEST")"; fi
@@ -274,7 +276,7 @@ SIGNER=""
 for c in openssl /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl; do
   # By its physical path: the cases below move both the system's openssl and
   # Homebrew's keg link out of the way.
-  if "$c" version 2>/dev/null | grep -qE '^OpenSSL ([3-9]|[1-9][0-9])\.'; then
+  if grep -qE '^OpenSSL ([3-9]|[1-9][0-9])\.' <<<"$("$c" version 2>/dev/null)"; then
     c="$(command -v "$c")"
     SIGNER="$(cd "$(dirname "$c")" && pwd -P)/$(basename "$c")"
     break
@@ -426,7 +428,7 @@ planted_tools_ignored() {
   [ "$ok" = 0 ] && [ ! -e "${WORK}/planted-ran" ]
 }
 check "an openssl or curl planted in PATH or Homebrew's keg is never run" planted_tools_ignored
-signed_version_installed() { "$NEW_DEST" -print-version | grep -qx '9.9.11'; }
+signed_version_installed() { grep -qx '9.9.11' <<<"$("$NEW_DEST" -print-version)"; }
 check "the agent from the signed install is still in place" signed_version_installed
 
 echo "== uninstalling =="

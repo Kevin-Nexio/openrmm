@@ -6,28 +6,33 @@ import { transformSync } from 'esbuild';
 
 const source = await readFile(new URL('../src/screens-patches.jsx', import.meta.url), 'utf8');
 const treeSource = await readFile(new URL('../src/fleet-tree.jsx', import.meta.url), 'utf8');
-const code = source.slice(source.indexOf('function complianceRows('), source.indexOf('function CatalogTab('));
-function harness(rows) {
-  const states = [], calls = []; let cursor = 0, tree;
+const code = source.slice(source.indexOf('function patchScanVerified('), source.indexOf('const PATCH_CLASSES')) +
+  source.slice(source.indexOf('function complianceRows('), source.indexOf('function CatalogTab('));
+function harness(rows, { can = () => true, queries = {}, navigate = () => {} } = {}) {
+  const states = [], calls = [], fetched = []; let cursor = 0, tree;
   const sandbox = {
     React: { createElement(type, props, ...children) { return { type, props: props || {}, children }; } },
     useState(initial) { const i = cursor++; if (!(i in states)) states[i] = typeof initial === 'function' ? initial() : initial; return [states[i], (v) => { states[i] = typeof v === 'function' ? v(states[i]) : v; }]; },
-    useAuth: () => ({ can: () => true }), useQuery: () => ({ data: { rows } }),
+    useAuth: () => ({ can }),
+    useQuery: (key, fetcher) => { if (key[0] !== 'compliance') fetched.push([key[0], fetcher]); return { data: key[0] === 'compliance' ? { rows } : queries[key[0]] }; },
     useToast: () => ({ info() {}, error() {} }),
     t: (key) => key, timeAgo: (v) => v, cx: (...values) => values.filter(Boolean).join(' '),
-    window: { dataBus: { emit() {} } },
-    api: Object.fromEntries(['scanDevicePatches', 'installDevicePatches', 'rebootDevice'].map((name) => [name, async (...args) => calls.push({ name, args })])),
-    ...Object.fromEntries(['Card', 'Icon', 'Input', 'Button', 'Skeleton', 'EmptyState', 'OsIcon', 'ComplianceBadge', 'ConfirmDialog'].map((v) => [v, v])),
+    window: { dataBus: { emit() {} }, DeviceDetail: 'DeviceDetail' },
+    api: Object.fromEntries(['scanDevicePatches', 'scanFleetPatches', 'installDevicePatches', 'rebootDevice'].map((name) => [name, async (...args) => {
+      calls.push({ name, args });
+      return { dispatched: 1 };
+    }])),
+    ...Object.fromEntries(['Card', 'Icon', 'Input', 'Button', 'Select', 'Skeleton', 'EmptyState', 'OsIcon', 'ComplianceBadge', 'ConfirmDialog'].map((v) => [v, v])),
   };
   vm.createContext(sandbox);
   vm.runInContext(transformSync(treeSource, { loader: 'jsx' }).code, sandbox);
   vm.runInContext(transformSync(code, { loader: 'jsx' }).code, sandbox);
   const walk = (node, predicate) => !node || typeof node !== 'object' ? [] : [...(predicate(node) ? [node] : []), ...(node.children || []).flat(Infinity).flatMap((n) => walk(n, predicate))];
-  const render = () => { cursor = 0; tree = sandbox.ComplianceTab(); };
+  const render = () => { cursor = 0; tree = sandbox.ComplianceTab({ navigate }); };
   const find = (predicate) => walk(tree, predicate);
   const header = (label) => find((n) => n.type === 'th' && walk(n, (c) => c.type === 'button' && c.children.includes(label)).length)[0];
   render();
-  return { calls, render, find, header,
+  return { calls, fetched, render, find, header, panel: (props) => sandbox.PatchDevicePanel(props),
     sort: (label) => { header(label).children.flat(Infinity)[0].props.onClick(); render(); },
     search: (value) => { find((n) => n.type === 'Input')[0].props.onChange({ target: { value } }); render(); },
     rows: () => find((n) => n.type === 'tr' && n.props['data-agent-id'] != null),
@@ -78,12 +83,82 @@ test('sorted and filtered rows keep scan/install/reboot and bulk scan targets at
   await ui.find((n) => n.type === 'ConfirmDialog')[0].props.onConfirm();
   await ui.find((n) => n.type === 'Button' && n.children.includes('patches.scanAll'))[0].props.onClick();
   assert.deepEqual(JSON.parse(JSON.stringify(ui.calls)), [
-    { name: 'scanDevicePatches', args: ['ten'] }, { name: 'installDevicePatches', args: ['ten', []] },
-    { name: 'rebootDevice', args: ['ten'] }, { name: 'scanDevicePatches', args: ['ten'] },
+    { name: 'scanDevicePatches', args: ['ten', { refresh_metadata: false }] }, { name: 'installDevicePatches', args: ['ten', []] },
+    { name: 'rebootDevice', args: ['ten'] }, { name: 'scanFleetPatches', args: [['ten'], { refresh_metadata: false }] },
   ]);
 });
 
 test('zero is a value while whitespace, invalid dates, null and undefined are missing', () => {
   const ui = harness([{ agent_id: 'a', description: ' ', last_scan: 'invalid' }, { agent_id: 'b', description: null }, { agent_id: 'c', description: 'Actual', missing_total: 0, last_scan: '2020-01-01' }]);
   for (const dir of ['asc', 'desc']) for (const key of ['description', 'missing_total', 'last_scan']) assert.deepEqual(ui.sorted(key, dir), ['c', 'a', 'b']);
+});
+
+test('reboot column sorts three-state observations consistently when rebootPresentation is present', () => {
+  const sandbox = {
+    window: {
+      rebootPresentation: (r) => ({ state: r.reboot_pending ? 'required' : (r.reboot_observation_fresh && r.reboot_status === 'not_required' ? 'not_required' : 'unknown') }),
+    },
+    t: (k) => k,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(transformSync(code.slice(0, code.indexOf('function ComplianceTab(')), { loader: 'jsx' }).code, sandbox);
+  const sample = [
+    { agent_id: 'req', hostname: 'a', reboot_pending: true, reboot_status: 'required', reboot_observation_fresh: true },
+    { agent_id: 'unk', hostname: 'b', reboot_pending: false, reboot_status: 'unknown', reboot_observation_fresh: true },
+    { agent_id: 'ok', hostname: 'c', reboot_pending: false, reboot_status: 'not_required', reboot_observation_fresh: true },
+  ];
+  assert.deepEqual(sandbox.complianceRows(sample, '', { key: 'reboot_pending', dir: 'asc' }).map((r) => r.agent_id), ['ok', 'unk', 'req']);
+  assert.deepEqual(sandbox.complianceRows(sample, '', { key: 'reboot_pending', dir: 'desc' }).map((r) => r.agent_id), ['req', 'unk', 'ok']);
+});
+
+test('a hostname opens the device panel, as in Devices and Clients & Sites, and only with devices.view', () => {
+  const navigate = () => {};
+  const ui = harness(rows, { navigate });
+  const opened = () => ui.find((n) => typeof n.type === 'function' && n.type.name === 'PatchDevicePanel');
+  const link = ui.find((n) => n.type === 'button' && n.props['data-open-device'] === 'two')[0];
+  assert.ok(link, 'the hostname is a button');
+  assert.deepEqual(link.children.flat(Infinity), ['server 2']);
+  assert.equal(link.props.title, 'site.openDevice');
+  assert.equal(opened().length, 0, 'nothing is mounted before a click');
+  assert.equal(ui.fetched.length, 0, 'Patches alone does not load the organization lists');
+
+  // Sorting and searching keep each link bound to its own row.
+  ui.search('ROOM 10');
+  ui.find((n) => n.type === 'button' && n.props['data-open-device'])[0].props.onClick();
+  ui.render();
+  assert.equal(opened().length, 1);
+  assert.equal(opened()[0].props.id, 'ten');
+  assert.equal(opened()[0].props.navigate, navigate, 'jobs/checks/tasks links inside the panel can navigate');
+  opened()[0].props.onClose();
+  ui.render();
+  assert.equal(opened().length, 0);
+
+  // The panel reads the device itself, so without devices.view the name stays text.
+  const limited = harness(rows, { can: (perm) => perm !== 'devices.view' });
+  assert.equal(limited.find((n) => n.props?.['data-open-device']).length, 0);
+  const firstCell = limited.rows()[0].children.flat(Infinity)[0];
+  assert.ok(firstCell.children.flat(Infinity).every((c) => typeof c === 'string'), 'plain hostname text');
+});
+
+test('the device panel gets the organization lists only with clients.view', async () => {
+  const queries = { 'sites-all': { sites: [{ id: 's1', client_id: 'c1' }] }, 'clients-all': { clients: [{ id: 'c1' }] } };
+  const onClose = () => {}, navigate = () => {};
+  const ui = harness(rows, { queries });
+  const element = ui.panel({ id: 'two', onClose, navigate });
+  assert.equal(element.type, 'DeviceDetail', 'the same panel as Devices');
+  assert.equal(element.props.id, 'two');
+  assert.equal(element.props.onClose, onClose);
+  assert.equal(element.props.navigate, navigate);
+  assert.deepEqual(element.props.sites, [{ id: 's1', client_id: 'c1' }]);
+  assert.deepEqual(element.props.clients, [{ id: 'c1' }]);
+
+  const noOrg = harness(rows, { queries, can: (perm) => perm !== 'clients.view' });
+  const hidden = noOrg.panel({ id: 'two', onClose, navigate });
+  // Arrays made inside the sandbox have its own prototype; compare their content.
+  const plain = (value) => JSON.parse(JSON.stringify(value));
+  assert.deepEqual(plain(hidden.props.sites), [], 'cached organization labels are not shown after a permission change');
+  assert.deepEqual(plain(hidden.props.clients), []);
+  // Without clients.view the lists are not requested at all.
+  assert.deepEqual(noOrg.fetched.map(([key]) => key), ['sites-all', 'clients-all']);
+  for (const [, fetcher] of noOrg.fetched) assert.deepEqual(plain(Object.values(await fetcher())[0]), []);
 });

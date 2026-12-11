@@ -11,19 +11,19 @@ import (
 	"github.com/p1ngu/rmm/internal/models"
 )
 
-func TestDecodeDeliveryContextPre048AndFailClosed(t *testing.T) {
+func TestDecodeDeliveryContextPre050AndFailClosed(t *testing.T) {
 	agentID := uuid.NewString()
 	siteID := uuid.NewString()
 	alertID := uuid.NewString()
 
 	// Exact Migration 044 v1 payload (no "route" key) must decode cleanly as automatic.
-	pre048 := json.RawMessage(`{"version":1,"event_type":"agent_offline","agent_id":"` + agentID + `","site_id":"` + siteID + `","alert_id":"` + alertID + `","notification_seq":1,"source_type":"agent"}`)
-	got, err := decodeDeliveryContext(pre048)
+	pre050 := json.RawMessage(`{"version":1,"event_type":"agent_offline","agent_id":"` + agentID + `","site_id":"` + siteID + `","alert_id":"` + alertID + `","notification_seq":1,"source_type":"agent"}`)
+	got, err := decodeDeliveryContext(pre050)
 	if err != nil {
-		t.Fatalf("pre-048 delivery context rejected: %v", err)
+		t.Fatalf("pre-050 delivery context rejected: %v", err)
 	}
 	if got.Route.Mode != "automatic" || len(got.Route.UserIDs) != 0 {
-		t.Fatalf("pre-048 route = %+v, want automatic", got.Route)
+		t.Fatalf("pre-050 route = %+v, want automatic", got.Route)
 	}
 
 	// Valid 200-recipient selected context must decode within 16KB limit.

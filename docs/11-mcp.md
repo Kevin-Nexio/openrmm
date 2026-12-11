@@ -114,7 +114,18 @@ known egress IPs; leave it empty for cloud connectors with dynamic egress.
    [07-guardrails-security](07-guardrails-security.md).
 5. **Least privilege.** The `/mcp` group requires `mcp.use`, not broad admin
    access.
-6. **Single replica.** MCP requests can use durable PostgreSQL state, but the
+6. **Rate limits.** Each bearer token may make `RMM_MCP_RATE_LIMIT` requests a
+   minute (default 300), counted after authentication, so one busy consumer
+   cannot spend another's budget. In front of authentication, each source
+   address may make `RMM_MCP_IP_RATE_LIMIT` requests a minute (default 600).
+   Over either limit the server answers `429`. One tool call through a gateway
+   costs about three requests (`initialize`, `notifications/initialized`,
+   `tools/call`), and every consumer behind an aggregating gateway (LiteLLM, for
+   example) shares the gateway's address. If such a gateway reaches the
+   per-address limit, raise `RMM_MCP_IP_RATE_LIMIT` and set
+   `RMM_MCP_ALLOWED_IPS` to the gateway's address: a request with an unknown
+   token costs database lookups before it is refused.
+7. **Single replica.** MCP requests can use durable PostgreSQL state, but the
    wider control plane's hub/relay/scheduler are not distributed. The supported
    deployment is one server replica.
 

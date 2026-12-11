@@ -8,6 +8,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -19,6 +21,8 @@ import (
 var (
 	// ErrOffline is returned when a dispatch targets an agent that isn't connected.
 	ErrOffline = hub.ErrOffline
+	// ErrRebootRequested identifies a conflicting request or automatic episode.
+	ErrRebootRequested = errors.New("a reboot was already requested within the last 15 minutes")
 	// ErrNoApproved is returned when none of the requested patches are currently
 	// approved for the endpoint. This is intentionally not treated as "install all".
 	ErrNoApproved = errors.New("no approved patches available for this device")
@@ -40,8 +44,24 @@ func (s *Service) send(agentID, typ string, payload any) error {
 }
 
 // DispatchScan asks an online agent to scan for missing patches.
-func (s *Service) DispatchScan(agentID string) error {
-	return s.send(agentID, protocol.MsgPatchScan, protocol.PatchScanMsg{})
+func (s *Service) DispatchScan(ctx context.Context, agentID string, refresh bool) (string, error) {
+	id := uuid.NewString()
+	if err := s.store.ReservePatchScan(ctx, agentID, id, refresh); err != nil {
+		return "", err
+	}
+	if sendErr := s.send(agentID, protocol.MsgPatchScan, protocol.PatchScanMsg{RequestID: id, RefreshMetadata: refresh}); sendErr != nil {
+		code := "scan_failed"
+		if errors.Is(sendErr, ErrOffline) {
+			code = "offline"
+		}
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := s.store.FailPatchScan(releaseCtx, agentID, id, code); err != nil {
+			return "", errors.Join(sendErr, err)
+		}
+		return "", sendErr
+	}
+	return id, nil
 }
 
 // DispatchInstall claims approved patches before delivery and always sends their
@@ -55,21 +75,63 @@ func (s *Service) DispatchInstall(ctx context.Context, agentID string, identifie
 	if len(claimed) == 0 {
 		return ErrNoApproved
 	}
+	requestID := uuid.NewString()
+	if err := s.store.RecordPatchInstallRequest(ctx, agentID, requestID); err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = s.store.RequeueClaimedPatches(cleanupCtx, agentID, claimed)
+		return err
+	}
 	if err := s.send(agentID, protocol.MsgPatchInstall, protocol.PatchInstallMsg{
-		RequestID: uuid.NewString(), Identifiers: claimed,
+		RequestID: requestID, Identifiers: claimed,
 	}); err != nil {
-		_ = s.store.RequeueClaimedPatches(ctx, agentID, claimed)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = s.store.RequeueClaimedPatches(cleanupCtx, agentID, claimed)
+		_ = s.store.DeletePatchInstallRequest(cleanupCtx, agentID, requestID)
 		return ErrOffline
 	}
 	return nil
 }
 
-// DispatchReboot reboots an online agent and clears its pending-reboot flag.
+// DispatchReboot records a request, not a successful restart. Subsequent
+// OS observations independently clear the pending flag or report a changed boot.
 func (s *Service) DispatchReboot(ctx context.Context, agentID string, delaySeconds int) error {
-	if err := s.send(agentID, protocol.MsgReboot, protocol.RebootMsg{DelaySeconds: delaySeconds}); err != nil {
+	return s.dispatchReboot(ctx, agentID, delaySeconds, false)
+}
+
+// DispatchAutomaticReboot additionally limits delivery to one per pending episode.
+func (s *Service) DispatchAutomaticReboot(ctx context.Context, agentID string, delaySeconds int) error {
+	return s.dispatchReboot(ctx, agentID, delaySeconds, true)
+}
+
+func (s *Service) dispatchReboot(ctx context.Context, agentID string, delaySeconds int, automatic bool) error {
+	if !s.hub.IsOnline(agentID) {
 		return ErrOffline
 	}
-	return s.store.SetRebootPending(ctx, agentID, false)
+	var token string
+	var err error
+	if automatic {
+		token, err = s.store.ClaimAutomaticRebootRequest(ctx, agentID)
+	} else {
+		token, err = s.store.ClaimRebootRequest(ctx, agentID)
+	}
+	if errors.Is(err, store.ErrConflict) {
+		return ErrRebootRequested
+	}
+	if err != nil {
+		return err
+	}
+	if sendErr := s.send(agentID, protocol.MsgReboot, protocol.RebootMsg{DelaySeconds: delaySeconds}); sendErr != nil {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := s.store.ReleaseRebootRequest(releaseCtx, agentID, token); err != nil {
+			log.Printf("patches: release reboot request %s failed: %v", agentID, err)
+			return errors.Join(sendErr, err)
+		}
+		return sendErr
+	}
+	return nil
 }
 
 // OnReport persists an agent's missing-patch report.

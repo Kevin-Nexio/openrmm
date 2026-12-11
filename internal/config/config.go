@@ -167,6 +167,15 @@ type Config struct {
 	// queries on navigation), so this needs headroom. Default 600.
 	APIRateLimit int
 
+	// MCPRateLimit is the per-token request budget per minute for the MCP door.
+	// This is the budget that matters: consumers behind an aggregating gateway
+	// share one source address, so an IP-keyed limit is shared fate. Default 300.
+	MCPRateLimit int
+
+	// MCPIPRateLimit is the per-source-address safety net applied to the MCP
+	// door before authentication. Default 600, like RMM_API_RATE_LIMIT.
+	MCPIPRateLimit int
+
 	// MetricsToken guards the Prometheus /metrics endpoint. When empty (default)
 	// the endpoint is disabled; when set, scrapers must send it as a bearer token.
 	MetricsToken string
@@ -372,6 +381,8 @@ func Load() (*Config, error) {
 		CORSOrigins:                splitCSV(env("RMM_CORS_ORIGINS", "*")),
 		SettingsEncryptionKey:      settingsKey,
 		APIRateLimit:               envInt("RMM_API_RATE_LIMIT", 600),
+		MCPRateLimit:               envInt("RMM_MCP_RATE_LIMIT", 300),
+		MCPIPRateLimit:             envInt("RMM_MCP_IP_RATE_LIMIT", 600),
 		MetricsToken:               os.Getenv("RMM_METRICS_TOKEN"),
 		SupportEndpoint:            env("RMM_SUPPORT_ENDPOINT", "https://openrmm.io/api/support/usage"),
 		AlertRetentionDays:         envInt("RMM_ALERT_RETENTION_DAYS", 90),
