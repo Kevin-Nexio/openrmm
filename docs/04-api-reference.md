@@ -287,13 +287,13 @@ endpoint) — see [06-ai-chat](06-ai-chat.md).
 | POST | `/api/auth/verify-email` | none, rate limited | `{token}` — confirm an address from its link. Unknown, used, expired and outdated links get one answer |
 | GET | `/api/me` | any | Current user/principal with `role` and `permissions` |
 | GET | `/api/users` | `users.manage` | List users |
-| POST | `/api/users` | `users.manage` | `{username,password,role,scopes?}` (`scopes`: array of `{scope_type,scope_id}`; `scope_type` = `client`/`site`/`group`/`agent`). An optional `email` additionally requires `users.email.manage` |
+| POST | `/api/users` | `users.manage` | `{username,password,role,scopes?}` (`scopes`: array of `{scope_type,scope_id}`; `scope_type` = `client`/`site`/`group`/`agent`). An optional `email` additionally requires `users.email.manage`. Audited as `user.create` (role, scope count, `full_access`) |
 | PUT | `/api/users/{id}/email` | `users.manage` + `users.email.manage` | `{email}` — where their alerts go, and where a password reset link is sent (unique; blank clears) |
 | POST | `/api/users/{id}/email/verify` | `users.manage` + `users.email.manage` | Send that user a new confirmation link → **202** `{status:"sent"}`, or `{status:"already_confirmed"}` |
 | PATCH | `/api/users/{id}` | `users.manage` | `{role}` update a user's role |
 | POST | `/api/users/{id}/disable` | `users.manage` | Withdraw access without deleting: sessions end immediately, bound API tokens stop, alert mail stops, no password reset is issued. Cannot target yourself or the built-in admin |
 | POST | `/api/users/{id}/enable` | `users.manage` | Restore access |
-| DELETE | `/api/users/{id}` | `users.manage` | Remove a user (cascades; prefer disable for a person who left) |
+| DELETE | `/api/users/{id}` | `users.manage` | Remove a user (cascades; prefer disable for a person who left). Audited as `user.delete` with the username |
 | GET | `/api/users/{id}/scopes` | `users.manage` | List a user's access-scope assignments |
 | PUT | `/api/users/{id}/meshcentral` | `users.manage` + `settings.manage`, unrestricted principals only | `{user}` — the MeshCentral account this user's sessions sign in as when the server mints login tokens (`""` clears; stored lowercase; letters, digits and `. _ @ ~ : + -`, up to 128). Audited as `user.meshcentral_account`. `GET /api/users` lists it as `meshcentral_user` |
 | PUT | `/api/users/{id}/scopes` | `users.manage` | Replace scope assignments (`[]` = unrestricted; supports `client`/`site`/`group`/`agent`). Audited as `user.scopes.update`, flagging the `[]` case as `full_access` — it is the widest grant this endpoint makes |
