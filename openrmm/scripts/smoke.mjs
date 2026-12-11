@@ -409,12 +409,16 @@ async function runMobileChrome(chrome, url, { width = 375, flow } = {}) {
     await metrics(width);
     await command('Page.navigate', { url });
     await delay(250);
-    // Headless Chrome can report a width a couple of pixels off, and an early
-    // sample is not the settled page. Correct until innerWidth matches, then
-    // record that width ourselves: the page's own timer can run first.
+    // An early sample is not the settled page: correct until the width
+    // matches, then record that width ourselves (the page's own timer can run
+    // first). A phone is measured by its layout viewport, clientWidth.
+    // innerWidth is the visual viewport, which Chrome widens to fit content
+    // that overflows the screen, so an overflow could steer the correction and
+    // then pass as the right width.
+    const viewport = width === 375 ? 'document.documentElement.clientWidth' : 'innerWidth';
     let requested = width;
     for (let attempt = 0; attempt < 3; attempt++) {
-      const reading = await command('Runtime.evaluate', { expression: 'innerWidth', returnByValue: true });
+      const reading = await command('Runtime.evaluate', { expression: viewport, returnByValue: true });
       const actual = reading.result.value;
       if (actual === width) break;
       if (!Number.isFinite(actual)) break;
@@ -424,7 +428,7 @@ async function runMobileChrome(chrome, url, { width = 375, flow } = {}) {
     }
     await delay(1750);
     await command('Runtime.evaluate', {
-      expression: 'document.documentElement.dataset.smokeWidth=innerWidth+":"+document.documentElement.scrollWidth',
+      expression: `document.documentElement.dataset.smokeWidth=${viewport}+":"+document.documentElement.scrollWidth`,
       returnByValue: true,
     });
     if (flow) {

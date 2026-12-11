@@ -420,7 +420,7 @@ function Topbar({ route, navigate, onToggleTheme, theme, onOpenNav }) {
         <span>{t('app.askAi')}</span>
         <Kbd>⌘K</Kbd>
       </button>}
-      <Tip label={theme === 'dark' ? t('app.lightMode') : t('app.darkMode')}>
+      <Tip place="bottom-end" label={theme === 'dark' ? t('app.lightMode') : t('app.darkMode')}>
         <button onClick={onToggleTheme} className="h-9 w-9 flex items-center justify-center rounded-lg border border-line2 bg-elevated/60 hover:bg-elevated text-muted hover:text-ink transition">
           <Icon name={theme === 'dark' ? 'sun' : 'moon'} size={16} />
         </button>
