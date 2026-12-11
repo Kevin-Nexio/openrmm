@@ -1404,6 +1404,7 @@ type RetentionResult struct {
 	Executions    int64
 	Notifications int64
 	Suppressions  int64
+	PatchResults  int64
 }
 
 func (s *Store) PurgeMonitoringData(ctx context.Context, now time.Time, alertDays, resultDays, notificationDays int) (RetentionResult, error) {
@@ -1433,6 +1434,7 @@ func (s *Store) PurgeMonitoringData(ctx context.Context, now time.Time, alertDay
 		{&out.Executions, `DELETE FROM check_executions WHERE status<>'pending' AND completed_at < $1`, now.AddDate(0, 0, -resultDays)},
 		{&out.Notifications, `DELETE FROM notifications WHERE status IN ('sent','failed') AND created_at < $1`, now.AddDate(0, 0, -notificationDays)},
 		{&out.Suppressions, `DELETE FROM alert_suppressions WHERE ends_at < $1`, now.AddDate(0, 0, -alertDays)},
+		{&out.PatchResults, `DELETE FROM agent_reboot_patch_results WHERE request_id <> '' AND COALESCE(recorded_at, dispatched_at) < $1`, now.AddDate(0, 0, -resultDays)},
 	}
 	for _, q := range queries {
 		tag, err := tx.Exec(ctx, q.sql, q.cut)

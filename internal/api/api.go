@@ -127,6 +127,17 @@ func New(cfg *config.Config, s *store.Store, h *hub.Hub, j *jobs.Service, rm *re
 	return srv
 }
 
+// Presence exposes the in-memory live remote viewer registry so background
+// subsystems (such as the automatic patch reboot scheduler) share the same view.
+func (s *Server) Presence() *remote.Presence { return s.presence }
+
+func (s *Server) hasLiveNativeRemoteSession(ctx context.Context, agentID string) (bool, error) {
+	if s.presence != nil && len(s.presence.ForAgent(agentID)) > 0 {
+		return true, nil
+	}
+	return s.store.HasLiveNativeRemoteSession(ctx, agentID)
+}
+
 func (s *Server) lockAgentLifecycle(agentID string) func() {
 	value, _ := s.agentLifecycle.LoadOrStore(agentID, &sync.Mutex{})
 	mu := value.(*sync.Mutex)

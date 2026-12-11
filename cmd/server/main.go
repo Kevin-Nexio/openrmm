@@ -155,6 +155,10 @@ func main() {
 		WithRetention(cfg.AlertRetentionDays, cfg.CheckResultRetentionDays, cfg.NotificationRetentionDays).
 		WithAuditRetention(cfg.AuditRetentionDays)
 
+	srv := api.New(cfg, st, h, jobSvc, remoteMgr, relay, chat, sched, patchSvc)
+	sched.WithPresence(srv.Presence())
+	srv.SetDeviceKeyNotifier(notifier)
+
 	schedCtx, schedCancel := context.WithCancel(context.Background())
 	defer schedCancel()
 	go sched.Run(schedCtx)
@@ -162,9 +166,6 @@ func main() {
 	// evaluation for the fleet.
 	go notifier.RunWorker(schedCtx)
 	log.Println("scheduler started")
-
-	srv := api.New(cfg, st, h, jobSvc, remoteMgr, relay, chat, sched, patchSvc)
-	srv.SetDeviceKeyNotifier(notifier)
 	// Discovery talks to the identity provider over the network, so it happens
 	// here rather than in New: a provider that is down delays this call, and it
 	// must not delay building the server or block the agent hub. It logs and

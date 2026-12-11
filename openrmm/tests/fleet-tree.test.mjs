@@ -37,7 +37,7 @@ function harness(screen = 'devices', { org = true, storage = new Map(), userId =
     t: (key) => key, tn: (key, n) => `${key} ${n}`, timeAgo: (v) => v, formatList: (v) => v.join(', '),
     cx: (...v) => v.filter(Boolean).join(' '), inputCls: '', DEVICE_ROLES: [],
     localStorage: { getItem: (key) => storage.get(key), setItem: (key, value) => storage.set(key, value) },
-    window: { dataBus: { emit() {} }, ColumnPicker: 'ColumnPicker', osLabel: (v) => v, osFamily: (v) => v, deviceNames },
+    window: { dataBus: { emit() {} }, ColumnPicker: 'ColumnPicker', RebootStatusBadge: 'RebootStatusBadge', osLabel: (v) => v, osFamily: (v) => v, deviceNames },
     api: new Proxy({}, { get: (_, name) => async (...args) => { calls.push({ name, args }); return {}; } }),
     ...Object.fromEntries(['Page', 'PageHeader', 'Card', 'Icon', 'Input', 'Button', 'Select', 'Skeleton', 'EmptyState', 'OsIcon', 'StatusPill', 'ComplianceBadge', 'ConfirmDialog', 'PendingDeviceOperations', 'DeviceDetail', 'BulkDeployModal', 'Tip'].map((v) => [v, v])),
   };
@@ -118,7 +118,7 @@ test('Devices keeps detail selection, dynamic column spans and sorting within ea
   ui.toggle('client:c1'); ui.render();
   assert.equal(ui.find((n) => n.type === 'DeviceDetail')[0].props.id, 'two');
   ui.find((n) => n.type === 'ColumnPicker')[0].props.onToggle('description'); ui.render();
-  assert.equal(ui.group('client:c1').children[0].props.colSpan, 9);
+  assert.equal(ui.group('client:c1').children[0].props.colSpan, 10);
 });
 test('Devices without clients.view neither requests organization endpoints nor exposes cached labels', () => {
   const ui = harness('devices', { org: false });

@@ -94,13 +94,21 @@ function PatchesScreen({ navigate }) {
 // Keep the API order for ties and missing values last in either direction.
 // Sort actual counts and timestamps, never their formatted display strings.
 function complianceRows(data, search, sort) {
+  const now = Date.now();
   const needle = search.trim().toLowerCase();
   const values = {
     hostname: (r) => r.hostname, description: (r) => r.description, os: (r) => r.os,
     status: (r) => r.status ? t('comp.' + r.status) : null,
     missing_total: (r) => r.missing_total, missing_security: (r) => r.missing_security,
     approved: (r) => r.approved, failed: (r) => r.failed,
-    reboot_pending: (r) => r.reboot_pending == null ? null : Number(r.reboot_pending),
+    reboot_pending: (r) => {
+      if (r.reboot_pending == null && !r.reboot_status) return null;
+      if (r.reboot_status && typeof window !== 'undefined' && typeof window.rebootPresentation === 'function') {
+        const state = window.rebootPresentation(r, now).state;
+        return state === 'required' ? 2 : state === 'unknown' ? 1 : 0;
+      }
+      return r.reboot_pending ? 2 : 0;
+    },
     last_scan: (r) => r.last_scan ? Date.parse(r.last_scan) : null,
   };
   const value = values[sort.key] || values.hostname;
@@ -182,7 +190,7 @@ function ComplianceTab() {
                       <td className={cx('px-4 py-2 tabular', r.missing_security > 0 && 'text-bad font-semibold')}>{r.missing_security}</td>
                       <td className={cx('px-4 py-2 tabular', r.approved > 0 && 'text-ok font-semibold')}>{r.approved || '—'}</td>
                       <td className={cx('px-4 py-2 tabular', r.failed > 0 && 'text-bad')}>{r.failed}</td>
-                      <td className="px-4 py-2">{r.reboot_pending ? <span className="text-warn inline-flex items-center gap-1"><Icon name="refresh" size={12} />{t('patches.pending')}</span> : <span className="text-faint">—</span>}</td>
+                      <td className="px-4 py-2"><window.RebootStatusBadge device={r} /></td>
                       <td className="px-4 py-2 text-faint whitespace-nowrap">{r.last_scan ? timeAgo(r.last_scan) : t('patches.never')}</td>
                       <td className="px-4 py-2 text-right whitespace-nowrap">{can('patches.manage') && (
                         <span className="inline-flex gap-1.5 justify-end">

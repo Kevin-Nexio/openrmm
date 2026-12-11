@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -441,6 +443,37 @@ func nilIfEmpty(s []string) any {
 	return s
 }
 
+func cleanPatchText(s string) string {
+	return strings.ReplaceAll(strings.ToValidUTF8(s, ""), "\x00", "")
+}
+
+func validPatchRequestID(id string) bool {
+	return id != "" && len(id) <= 128 && utf8.ValidString(id) && !strings.ContainsRune(id, 0)
+}
+
+// RecordPatchInstallRequest registers a server-dispatched install request ID so
+// only genuine server dispatches can trigger a patch-derived reboot generation.
+func (s *Store) RecordPatchInstallRequest(ctx context.Context, agentID, requestID string) error {
+	if !validPatchRequestID(requestID) {
+		return errors.New("invalid patch install request id")
+	}
+	_, err := s.pool.Exec(ctx, `INSERT INTO agent_reboot_patch_results (agent_id, request_id, dispatched_at)
+		SELECT id, $2, now() FROM agents WHERE id=$1 AND revoked_at IS NULL
+		ON CONFLICT DO NOTHING`, agentID, requestID)
+	return err
+}
+
+// DeletePatchInstallRequest removes an unconsumed server-dispatched request ID
+// when queuing the install frame to the agent failed.
+func (s *Store) DeletePatchInstallRequest(ctx context.Context, agentID, requestID string) error {
+	if !validPatchRequestID(requestID) {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `DELETE FROM agent_reboot_patch_results
+		WHERE agent_id=$1 AND request_id=$2 AND recorded_at IS NULL`, agentID, requestID)
+	return err
+}
+
 // ApplyPatchResult updates agent_patches from an install run and flags a pending
 // reboot when needed.
 func (s *Store) ApplyPatchResult(ctx context.Context, agentID string, res *protocol.PatchResultMsg) error {
@@ -457,20 +490,45 @@ func (s *Store) ApplyPatchResult(ctx context.Context, agentID string, res *proto
 		}
 		if _, err := tx.Exec(ctx, `UPDATE agent_patches ap SET status=$3, installed_at=$4, error=$5
 			FROM patches p WHERE p.id=ap.patch_id AND ap.agent_id=$1 AND p.identifier=$2`,
-			agentID, r.Identifier, status, installedAt, r.Error); err != nil {
+			agentID, cleanPatchText(r.Identifier), status, installedAt, cleanPatchText(r.Error)); err != nil {
 			return err
 		}
 	}
-	if res.RebootRequired {
-		if _, err := tx.Exec(ctx, `UPDATE agents SET reboot_pending=TRUE,
-			reboot_pending_since=COALESCE(reboot_pending_since, now()) WHERE id=$1`, agentID); err != nil {
+	switch {
+	case validPatchRequestID(res.RequestID):
+		// Only consume a server-dispatched request ID once. Even when
+		// RebootRequired is false, marking it recorded prevents a compromised
+		// agent from replaying the same ID later with RebootRequired=true.
+		if _, err := tx.Exec(ctx, `WITH consumed AS (
+			UPDATE agent_reboot_patch_results
+			SET recorded_at = clock_timestamp()
+			WHERE agent_id = $1 AND request_id = $2 AND recorded_at IS NULL
+			  AND EXISTS (SELECT 1 FROM agents WHERE id = $1 AND revoked_at IS NULL)
+			RETURNING agent_id
+		) UPDATE agents SET reboot_pending=TRUE, reboot_patch_required=TRUE,
+			reboot_patch_required_at=clock_timestamp(),
+			reboot_pending_since=COALESCE(reboot_pending_since, now())
+			WHERE $3 AND id IN (SELECT agent_id FROM consumed)`, agentID, res.RequestID, res.RebootRequired); err != nil {
+			return err
+		}
+	case res.RequestID == "" && res.RebootRequired:
+		// Legacy results without a request ID share one bounded lifetime slot
+		// per agent so replays cannot reopen eligibility or grow storage.
+		if _, err := tx.Exec(ctx, `WITH first_result AS (
+			INSERT INTO agent_reboot_patch_results(agent_id, request_id, recorded_at)
+			SELECT id, '', clock_timestamp() FROM agents WHERE id=$1 AND revoked_at IS NULL
+			ON CONFLICT DO NOTHING RETURNING agent_id
+		) UPDATE agents SET reboot_pending=TRUE, reboot_patch_required=TRUE,
+			reboot_patch_required_at=clock_timestamp(),
+			reboot_pending_since=COALESCE(reboot_pending_since, now())
+			WHERE id IN (SELECT agent_id FROM first_result)`, agentID); err != nil {
 			return err
 		}
 	}
 	return tx.Commit(ctx)
 }
 
-// SetRebootPending toggles the reboot flag (cleared after a reboot is dispatched).
+// SetRebootPending toggles a legacy flag; dispatch must never clear it.
 func (s *Store) SetRebootPending(ctx context.Context, agentID string, v bool) error {
 	// reboot_pending_since dates the start of a pending reboot, for the
 	// reboot_pending rule's delay: kept while it stays pending, cleared after.
@@ -786,7 +844,9 @@ func (s *Store) ComplianceReport(ctx context.Context, f ReportFilter) ([]models.
 		       COUNT(ap.patch_id) FILTER (WHERE ap.status IN ('missing','approved','installing') AND pt.classification='security'),
 		       COUNT(ap.patch_id) FILTER (WHERE ap.status='approved'),
 		       COUNT(ap.patch_id) FILTER (WHERE ap.status='failed'),
-		       a.reboot_pending, a.last_patch_scan
+		       a.status, a.reboot_pending, a.last_patch_scan, a.reboot_status, a.reboot_reason, a.reboot_checked_at,
+		       (a.status = 'online' AND a.reboot_checked_at IS NOT NULL AND a.reboot_checked_at > now() - interval '2 minutes'),
+		       a.reboot_pending_since, a.reboot_requested_at, a.reboot_observed_at
 		FROM agents a` + reportJoins + `
 		LEFT JOIN agent_patches ap ON ap.agent_id = a.id
 		LEFT JOIN patches pt ON pt.id = ap.patch_id` + where + `
@@ -800,10 +860,13 @@ func (s *Store) ComplianceReport(ctx context.Context, f ReportFilter) ([]models.
 	var out []models.ComplianceRow
 	for rows.Next() {
 		var r models.ComplianceRow
+		var rebootFresh bool
 		if err := rows.Scan(&r.AgentID, &r.Hostname, &r.Description, &r.OS, &r.ClientID, &r.SiteID, &r.GroupID, &r.Client, &r.Site, &r.Department,
-			&r.MissingTotal, &r.MissingSec, &r.Approved, &r.Failed, &r.RebootPending, &r.LastScan); err != nil {
+			&r.MissingTotal, &r.MissingSec, &r.Approved, &r.Failed, &r.AgentStatus, &r.RebootPending, &r.LastScan,
+			&r.RebootStatus, &r.RebootReason, &r.RebootCheckedAt, &rebootFresh, &r.RebootPendingSince, &r.RebootRequestedAt, &r.RebootObservedAt); err != nil {
 			return nil, err
 		}
+		r.RebootObservationFresh = &rebootFresh
 		r.Status = complianceStatus(r)
 		out = append(out, r)
 	}
