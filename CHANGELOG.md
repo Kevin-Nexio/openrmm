@@ -8,6 +8,23 @@ tag.
 
 ### Added
 
+- **Devices report whether the operating system needs a restart.** Updated
+  agents add a reboot observation to their 20-second heartbeat: `required`,
+  `not_required` or `unknown`, with a reason. Debian and Ubuntu read
+  `/var/run/reboot-required`; Windows reads the Component Based Servicing and
+  Windows Update restart markers; other systems, macOS included, report
+  `unknown`. Devices has a sortable restart-status column with filters,
+  Patches > Compliance shows the same status, and the device detail shows the
+  reason, first detection, last check, the last reboot request and an observed
+  boot change (Linux and macOS report a boot identity; Windows does not). An
+  observation older than two minutes, or from an offline device, is never shown
+  as healthy, and a retained requirement shows as last known. Sending a reboot
+  records a request and does not clear the requirement; repeated manual
+  requests are refused for 15 minutes (HTTP 409). Automatic policy reboots need
+  a fresh positive observation or a patch installation that requires one, and
+  run once per pending episode. Migration 048 adds the reboot state. Thanks to
+  Kevin-Nexio for the contribution in
+  [#328](https://github.com/openrmm-project/openrmm/pull/328).
 - **Configurable execution timeout for scheduled tasks and jobs.** Scheduled
   tasks, ad-hoc script runs, library script runs, and bulk deployments now
   accept an optional `timeout_sec` (`5`–`86400` seconds, default `600`s / 10m),
