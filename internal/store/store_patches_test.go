@@ -23,6 +23,10 @@ func TestComplianceStatus(t *testing.T) {
 		{"unsupported OS unknown reboot stays compliant", models.ComplianceRow{AgentStatus: "online", LastScan: &now, RebootStatus: "unknown", RebootCheckedAt: &now}, "compliant"},
 		{"offline clean scan stays compliant", models.ComplianceRow{AgentStatus: "offline", LastScan: &now, RebootStatus: "not_required", RebootCheckedAt: &now}, "compliant"},
 		{"clean -> compliant", models.ComplianceRow{AgentStatus: "online", LastScan: &now, RebootStatus: "not_required", RebootCheckedAt: &now}, "compliant"},
+		{"clean verified scan -> compliant", models.ComplianceRow{LastScan: &now, ScanState: &models.PatchScanState{Freshness: "verified"}}, "compliant"},
+		{"clean cached scan stays compliant", models.ComplianceRow{LastScan: &now, ScanState: &models.PatchScanState{Freshness: "unverified"}}, "compliant"},
+		{"clean stale scan stays compliant", models.ComplianceRow{LastScan: &now, ScanState: &models.PatchScanState{Freshness: "stale"}}, "compliant"},
+		{"never scanned with scan state -> unknown", models.ComplianceRow{ScanState: &models.PatchScanState{Freshness: "pending"}}, "unknown"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

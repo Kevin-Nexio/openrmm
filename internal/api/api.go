@@ -435,6 +435,7 @@ func (s *Server) Router() http.Handler {
 		r.With(s.requirePermission(models.PermPatchesView)).Get("/devices/{id}/patches", s.listDevicePatches)
 		r.With(s.requirePermission(models.PermPatchesView)).Get("/patches", s.listPatchCatalog)
 		r.With(s.requirePermission(models.PermPatchesManage)).Post("/devices/{id}/patches/scan", s.scanDevicePatches)
+		r.With(s.requirePermission(models.PermPatchesManage)).Post("/patches/scan", s.scanFleetPatches)
 		r.With(s.requirePermission(models.PermPatchesManage)).Post("/devices/{id}/patches/install", s.installDevicePatches)
 		r.With(s.requirePermission(models.PermPatchesManage)).Post("/devices/{id}/reboot", s.rebootDevice)
 		r.With(s.requirePermission(models.PermPatchesManage)).Post("/patches/{id}/approve", s.approvePatch)
@@ -455,6 +456,9 @@ func (s *Server) Router() http.Handler {
 		r.With(s.requirePermission(models.PermReportsView)).Get("/reports/hardware", s.reportHardware)
 		r.With(s.requirePermission(models.PermReportsView)).Get("/reports/machines", s.reportMachines)
 		r.With(s.requirePermissionAny(models.PermReportsView, models.PermPatchesView)).Get("/reports/compliance", s.reportCompliance)
+		// The same rows as a CSV download, with its own per-principal budget:
+		// see patchStatusDownloadRateLimit.
+		r.With(s.requirePermissionAny(models.PermReportsView, models.PermPatchesView), s.patchStatusDownloadLimiter()).Get("/reports/compliance/csv", s.downloadPatchStatusReport)
 
 		r.With(s.requirePermission(models.PermAIChatUse)).Get("/chat/sessions", s.listChatSessions)
 		r.With(s.requirePermission(models.PermAIChatUse)).Post("/chat/sessions", s.createChatSession)

@@ -66,7 +66,7 @@ server (`11-mcp`).
 | `export_inventory` | `reports.view` | read | The complete inventory report as a CSV **download link** for the operator; same `report_type` and scope as `inventory_report`. The rows never pass through the model |
 | `query_audit` | `audit.view` | read | Search the audit trail. Defaults to `mode: summary` (totals by actor and action family, last 7 days unless `since`/`until` are given); `mode: entries` reads records. Filters: `actor`, `action` (or family prefix), `target`. A scoped account is refused |
 | `export_audit` | `audit.view` | read | The matching audit entries as a CSV download link, same filters as `query_audit` |
-| `list_patches` | `patches.view` | read | Missing OS patches on a device (KB/advisory, classification, status) — see [16-patch-management](16-patch-management.md) |
+| `list_patches` | `patches.view` | read | Missing OS patches on a device (KB/advisory, classification, status), its scan freshness and its reboot status — see [16-patch-management](16-patch-management.md) |
 | `list_tasks` / `list_checks` / `list_policies` | `tasks.view` / `checks.view` / `policies.view` | read | Existing monitoring configuration, including which rows are unreviewed AI proposals |
 | `install_patches` | `patches.manage` | **write** | Install patches **a person already approved**. `ClaimApprovedPatches` filters to approved identifiers, so an unapproved one installs nothing. There is deliberately no tool to approve a patch |
 | `cancel_job` | `jobs.manage` | control | Reject a pending job or request cancel of a running one |

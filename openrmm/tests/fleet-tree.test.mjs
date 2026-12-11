@@ -39,7 +39,7 @@ function harness(screen = 'devices', { org = true, storage = new Map(), userId =
     localStorage: { getItem: (key) => storage.get(key), setItem: (key, value) => storage.set(key, value) },
     window: { dataBus: { emit() {} }, ColumnPicker: 'ColumnPicker', RebootStatusBadge: 'RebootStatusBadge', osLabel: (v) => v, osFamily: (v) => v, deviceNames },
     api: new Proxy({}, { get: (_, name) => async (...args) => { calls.push({ name, args }); return {}; } }),
-    ...Object.fromEntries(['Page', 'PageHeader', 'Card', 'Icon', 'Input', 'Button', 'Select', 'Skeleton', 'EmptyState', 'OsIcon', 'StatusPill', 'ComplianceBadge', 'ConfirmDialog', 'PendingDeviceOperations', 'DeviceDetail', 'BulkDeployModal', 'Tip'].map((v) => [v, v])),
+    ...Object.fromEntries(['Page', 'PageHeader', 'Card', 'Icon', 'Input', 'Button', 'Select', 'Skeleton', 'EmptyState', 'OsIcon', 'StatusPill', 'ComplianceBadge', 'PatchScanSummary', 'ConfirmDialog', 'PendingDeviceOperations', 'DeviceDetail', 'BulkDeployModal', 'Tip'].map((v) => [v, v])),
   };
   vm.createContext(sandbox);
   vm.runInContext(transformSync(shared, { loader: 'jsx' }).code, sandbox);
@@ -137,7 +137,7 @@ test('Compliance sorts counts within a site and scans all filtered rows includin
   ui.click('patches.col.missing'); assert.deepEqual(ui.rows().slice(0, 3), ['ten', 'two', 'other']);
   ui.search('acme'); ui.toggle('client:c1'); ui.toggle('client:c2'); assert.deepEqual(ui.rows(), []);
   await ui.button('patches.scanAll').props.onClick();
-  assert.deepEqual(ui.calls.filter((c) => c.name === 'scanDevicePatches').map((c) => c.args[0]), ['ten', 'two', 'other']);
+  assert.deepEqual(ui.calls.filter((c) => /^scan/.test(c.name)).map((c) => [c.name, c.args[0]]), [['scanFleetPatches', ['ten', 'two', 'other']]]);
   assert.ok(!ui.calls.some((c) => ['listClients', 'listSites', 'listGroups'].includes(c.name)));
 });
 

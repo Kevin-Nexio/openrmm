@@ -46,6 +46,43 @@ tag.
     rounded to whole minutes, including where a job or task is approved.
   - **Run now** on a task is audited as `task.start`, with who ran it and the
     timeout. `task.approve` and `job.autonomous` record the timeout too.
+- **Patch scans report their freshness, and APT can refresh its catalog in
+  isolation.** Each scan request is tracked per device (pending, succeeded,
+  failed, timed out or offline) separately from the last good inventory, so a
+  failed or cached scan no longer erases known findings or approvals; a failed
+  attempt keeps the scan source of the findings it retains. The compliance
+  table and device patches show the last attempt, last success, scan source
+  (cached, refreshed, native or legacy) and whether the result is verified.
+  Freshness is informational: a clean device stays `compliant`.
+  **Refresh package metadata** runs `apt-get update` into a private catalog
+  with APT hooks cleared, without touching the host's catalog. **Scan all**
+  uses the new `POST /api/patches/scan`, which reports how many scans were
+  dispatched, busy, offline or failed. Failed scans retry with backoff, from
+  15 minutes up to six hours. Agents older than this release keep reporting as
+  before, as legacy scans. `patch.scan` audit entries record
+  `refresh_metadata`. Migration 049 adds `agent_patch_scan_state`. Thanks to
+  Kevin-Nexio for the contribution in
+  [#327](https://github.com/openrmm-project/openrmm/pull/327).
+- **Patches > Compliance downloads a patch status report and keeps scan
+  details folded.** **Download report** saves a CSV with each device's patch
+  counts, reboot status and scan freshness, built by the server from the
+  caller's own access (`GET /api/reports/compliance/csv`, `reports.view` or
+  `patches.view`, 10 downloads a minute per account). The last-scan column
+  shows one line per device; a row, or **Expand details** for all rows, opens
+  the full scan provenance. The assistant's `list_patches` now returns the
+  device's reboot status, marked as last known when the device is not reporting.
+- **Patches > Catalog and Compliance are paged.** Thousands of updates or
+  devices are drawn a page at a time (50, 100, 250 or 500 rows, remembered per
+  browser and per table), as Reports is. Each Catalog list (All, Pending,
+  Approved, Declined) and each search starts at its first page. In the
+  Compliance tree a page still holds that many devices, under repeated Client,
+  Site and Department rows; **Scan all** and **Download report** still cover
+  every device, not only the page.
+- **Patches opens devices and filters the Catalog by system.** A hostname in
+  Patches > Compliance opens the device's full panel, as in Devices and Clients
+  & Sites (with `devices.view`). Patches > Catalog has an operating-system
+  filter (Windows, macOS, Linux) that combines with the lists and the search;
+  the list counts follow the chosen system.
 
 ### Changed
 

@@ -570,6 +570,7 @@ Two profiles; details in [20-email-notifications](20-email-notifications.md).
 | GET | `/api/reports/hardware?scope=&id=` | `reports.view` | Scope-filtered hardware inventory; each row has `last_logged_in_user` and `last_logged_in_user_at` |
 | GET | `/api/reports/machines?scope=&id=` | `reports.view` | Scope-filtered machine inventory |
 | GET | `/api/reports/compliance` | `reports.view` or `patches.view` | Patch compliance rows in caller scope |
+| GET | `/api/reports/compliance/csv?scope=&id=` | `reports.view` or `patches.view` | The same rows as a CSV download: patch counts, reboot status and scan freshness per device. 10 downloads a minute per account (429 beyond) |
 
 Report `scope` is `client`, `site`, or `group`; an explicitly requested scope
 must be visible to the caller.
@@ -578,8 +579,9 @@ must be visible to the caller.
 
 | Method | Path | Permission | Description |
 |--------|------|------------|-------------|
-| GET | `/api/devices/{id}/patches` | `patches.view` | Missing/current patch state for a device |
-| POST | `/api/devices/{id}/patches/scan` | `patches.manage` | Ask an online agent to scan; offline returns `503` |
+| GET | `/api/devices/{id}/patches` | `patches.view` | Missing/current patch state for a device, with `scan_state` (last attempt, last success, scan source and `freshness`) |
+| POST | `/api/devices/{id}/patches/scan` | `patches.manage` | `{refresh_metadata?:false}`. Ask an online agent to scan; returns `202` with `request_id`. A scan already pending returns `409`, offline `503`. Audited as `patch.scan` with `refresh_metadata` |
+| POST | `/api/patches/scan` | `patches.manage` | `{agent_ids?:[...], refresh_metadata?:false}`. Scan the listed devices (all in caller scope when omitted); any device outside the caller's scope refuses the whole request (`403`). Returns `202` with `dispatched`, `busy`, `offline` and `failed` counts |
 | POST | `/api/devices/{id}/patches/install` | `patches.manage` | `{identifiers:[...]}`; dispatch only explicitly approved identifiers |
 | POST | `/api/devices/{id}/reboot` | `patches.manage` | `{force?:false}`; default rejects an active native relay session |
 | GET | `/api/patches` | `patches.view` | Scope-filtered fleet catalog. Each patch carries per-state device counts and an `approval` of `pending`, `approved`, `declined` or `partial`; `?approval=pending\|approved\|declined` lists the patches with at least one device in that state |
