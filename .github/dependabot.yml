@@ -28,13 +28,17 @@ updates:
 
   # The console's packages (its bundle ships in the frontend image) and the docs
   # site's. Minor and patch updates come as one pull request per directory a
-  # week; a major update comes on its own.
+  # week; a major update comes on its own, except react and react-dom, which
+  # come together: react-dom requires the react of its own version, so apart
+  # neither pull request installs.
   - package-ecosystem: npm
     directory: /openrmm
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
     groups:
+      react:
+        patterns: [react, react-dom]
       minor-and-patch:
         update-types: [minor, patch]
 
