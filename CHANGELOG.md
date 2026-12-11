@@ -85,6 +85,17 @@ tag.
   proposes npm updates for the console and the docs site. `ws`, used only by
   the console's tests, is updated to 8.23.0
   ([#360](https://github.com/openrmm-project/openrmm/pull/360)).
+- **Built with Go 1.26.12.** Server, agents, the remote sidecar and the images
+  move from Go 1.26.11. It fixes five issues in `net/http` and
+  `mime/multipart` that govulncheck traced to the server's HTTP handlers and to
+  the agent's and AI client's outbound requests:
+  [GO-2026-7037](https://pkg.go.dev/vuln/GO-2026-7037),
+  [GO-2026-7039](https://pkg.go.dev/vuln/GO-2026-7039),
+  [GO-2026-7049](https://pkg.go.dev/vuln/GO-2026-7049),
+  [GO-2026-7051](https://pkg.go.dev/vuln/GO-2026-7051) and
+  [GO-2026-7052](https://pkg.go.dev/vuln/GO-2026-7052).
+  `golang.org/x/net`, which the agent reaches through `gorilla/websocket`'s
+  proxy support, moves to 0.64.0 with the matching fixes.
 
 ## [0.13.2] - 2026-12-03
 
