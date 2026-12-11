@@ -99,6 +99,13 @@ tag.
 
 ### Fixed
 
+- **Creating and deleting a user account is audited.** `user.create` records
+  who created the account, its role, how many access scopes it starts with and
+  whether it starts with full fleet access (no scopes). `user.delete` records
+  who removed an account and its username. Role, scope, status, address and
+  two-factor changes were already recorded. The audit log now names account
+  entries by the account name they recorded, so entries about a deleted
+  account no longer show only its ID.
 - **MCP consumers behind one gateway no longer drain a shared rate limit.** The
   MCP endpoint allowed a hard-coded 60 requests a minute per client address,
   applied before authentication. Every consumer behind an aggregating gateway

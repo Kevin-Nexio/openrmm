@@ -125,13 +125,15 @@ Every sensitive transition writes an immutable `audit_log` row:
 actor, target, and detail. Surface this in the UI and ship it off-box for
 tamper-evidence in production.
 
-Account changes are recorded the same way: `user.role.update`, `user.disable` /
-`user.enable`, and `user.scopes.update`. The last one carries how many scopes the
-user had before and after and whether the result is **full fleet access** —
-because the widest grant this API can make is an *empty* scope list, which is
-byte-identical to a restriction that selected nothing. It was the only user
-mutation that could hand over the entire fleet without leaving a trace of who
-did it.
+Account changes are recorded the same way: `user.create`, `user.role.update`,
+`user.disable` / `user.enable`, `user.scopes.update` and `user.delete`.
+`user.scopes.update` carries how many scopes the user had before and after and
+whether the result is **full fleet access** — because the widest grant this API
+can make is an *empty* scope list, which is byte-identical to a restriction that
+selected nothing. `user.create` carries the new account's role, how many scopes
+it starts with and the same `full_access` flag, since a new account with no
+scopes starts with the entire fleet. `user.delete` keeps the removed account's
+username, because the account itself is gone.
 
 ### Retention
 

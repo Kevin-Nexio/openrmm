@@ -337,7 +337,12 @@ function AuditScreen() {
   const displayTarget = (e) => {
     const target = e.target;
     const d = e.detail || {};
-    const snap = d.hostname || d.host || d.name;
+    // Account entries (user.*) snapshot the account name, as "username" or (the
+    // address changes) "user": once the account is deleted it is the only name
+    // left. Elsewhere those fields are not the target, so only account entries
+    // read them.
+    const account = String(e.action || '').startsWith('user.') ? d.username || d.user : undefined;
+    const snap = d.hostname || d.host || d.name || account;
     const live2 = target && (devMap[target]?.hostname || userMap[target]);
     const byAgent = d.agent && devMap[d.agent]?.hostname;
     return snap || e.target_label || live2 || byAgent || target;

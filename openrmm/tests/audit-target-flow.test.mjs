@@ -59,6 +59,26 @@ test('acknowledged alert audit targets use snapshot or legacy label and retain t
 });
 
 
+test('account entries name a deleted account by its snapshotted username', async () => {
+  const deleted = '6464fea2-50e4-42dc-b7a1-06bc72c0f0e9';
+  const entries = [
+    { id: 'del', action: 'user.delete', target: deleted, detail: { username: 'tecnico-aurora' } },
+    { id: 'new', action: 'user.create', target: deleted, detail: { username: 'tecnico-aurora', role: 'tech', scopes: 1, full_access: false } },
+    // Address changes record the account as "user".
+    { id: 'mail', action: 'user.email.update', target: 'f5a96c12-ae3e-46f5-85ed-44ed0aad5e65', detail: { user: 'lab324-f', email: 'f@lab324.test' } },
+    // An account entry with no name snapshot keeps the UUID.
+    { id: 'bare', action: 'user.email.verify', target: 'bare-account', detail: null },
+    // Only account entries read these fields: elsewhere they are not the target.
+    { id: 'other', action: 'settings.update', target: id, detail: { username: 'smtp-sender', user: 'someone' } },
+  ];
+  const ui = render(entries);
+  const targets = ui.find(ui.tree, (n) => n.type === 'td' && entries.some((e) => n.props.title === e.target));
+  assert.deepEqual(targets.map((n) => n.children[0]), ['tecnico-aurora', 'tecnico-aurora', 'lab324-f', 'bare-account', id]);
+  assert.equal(targets[0].props.title, deleted, 'the UUID stays on hover');
+  await ui.find(ui.tree, (n) => n.type === 'Button' && n.props.icon === 'download')[0].props.onClick();
+  assert.ok(ui.downloads[0][1].includes('"tecnico-aurora","' + deleted + '"'), 'the CSV keeps name and UUID');
+});
+
 test('audit CSV guards snapshots, legacy labels and other columns without mutating the audit entry', async () => {
   const entries = [
     { id: 'snapshot', action: 'alert.ack', target: id, actor: '=1+1', detail: { hostname: '=1+1' } },
