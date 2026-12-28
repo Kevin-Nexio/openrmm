@@ -495,7 +495,7 @@ func (s *Scheduler) dispatchChecks(ctx context.Context, agentID string, siteID, 
 				s.recordError("cancel unsupported Docker check "+c.ID, err)
 				continue
 			}
-			if _, err := s.store.MarkCheckUnknown(ctx, c.ID, agentID, "Requires a Docker-capable agent on this connection.", now); err != nil {
+			if _, err := s.store.MarkCheckUnknown(ctx, c.ID, agentID, "Docker monitoring is off, or the agent has not reported a local Docker engine since it connected.", now); err != nil {
 				s.recordError("mark unsupported Docker check "+c.ID, err)
 			}
 			continue

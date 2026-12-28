@@ -32,7 +32,7 @@ test('the device list and every device picker search every name', async () => {
 
 test('the settings offer the option only to a server that has it, and send it', () => {
   assert.match(settings, /macos_name: c\.devices\?\.macos_name \|\| 'hostname'/, 'an older server reads as the default');
-  assert.match(settings, /\.\.\.\(c\.devices \? \{ devices: \{ macos_name: form\.macos_name \} \} : \{\}\)/, 'sent only to a server that knows it');
+  assert.match(settings, /\.\.\.\(c\.devices \? \{ devices: \{ macos_name: form\.macos_name, docker_monitoring: form\.docker_monitoring \} \} : \{\}\)/, 'sent only to a server that knows it');
   assert.match(settings, /\{c\.devices && <Card/, 'the card shows only when the server has the option');
   assert.match(settings, /<option value="hostname">\{t\('cfg\.macosNameHostname'\)\}<\/option><option value="computer_name">\{t\('cfg\.macosNameComputer'\)\}<\/option>/);
 });

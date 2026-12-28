@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -66,99 +67,150 @@ func observeLocalDocker(ctx context.Context, observe func(context.Context, docke
 }
 
 func collectDockerWith(ctx context.Context, run dockerCommand) protocol.DockerSnapshot {
-	fail := func(code string) protocol.DockerSnapshot {
+	containers, code := dockerContainers(ctx, run)
+	if code != "" {
 		if ctx.Err() != nil {
 			code = "collection_timeout"
 		}
 		return dockerFailure(code)
 	}
+	result := protocol.DockerSnapshot{Status: protocol.DockerAvailable, Containers: containers}
+	if err := result.Validate(); err != nil {
+		return dockerFailure("collection_failed")
+	}
+	// A failed sample leaves its containers "not sampled"; it does not discard
+	// the inventory just read.
+	samples := sampleDocker(ctx, run, containers)
+	for i := range containers {
+		c := &containers[i]
+		if s, ok := samples[c.ID]; ok && c.State == "running" {
+			c.CPUPercent = &s.cpu
+			c.MemoryUsedBytes = &s.used
+			if s.limit > 0 {
+				c.MemoryLimitBytes = &s.limit
+			}
+		}
+	}
+	return result
+}
+
+// dockerContainers reads every container, or reports why it could not.
+//
+// A container can be removed between the listing and the reading, as
+// "docker run --rm" does all day on a build host, and "docker inspect" then
+// fails although it printed the others. The reading is repeated with a new
+// listing; if containers vanish again, the others are kept once a listing
+// confirms that those are gone. A container that exists but cannot be read
+// still fails the collection.
+func dockerContainers(ctx context.Context, run dockerCommand) ([]protocol.DockerContainer, string) {
+	for attempt := 1; ; attempt++ {
+		ids, code := listDocker(ctx, run)
+		if code != "" || len(ids) == 0 {
+			return []protocol.DockerContainer{}, code
+		}
+		args := append([]string{"inspect", "--type", "container", "--format", dockerInspectProjection}, ids...)
+		out, err := run(ctx, args...)
+		containers, missing, parseErr := parseDockerContainers(out, ids)
+		if parseErr != nil || ctx.Err() != nil || (err != nil && len(missing) == 0) {
+			return nil, "collection_failed"
+		}
+		if len(missing) == 0 {
+			return containers, ""
+		}
+		if attempt == 1 {
+			continue
+		}
+		left, code := listDocker(ctx, run)
+		if code != "" {
+			return nil, code
+		}
+		for _, id := range left {
+			if missing[id] {
+				return nil, "collection_failed"
+			}
+		}
+		return containers, ""
+	}
+}
+
+func listDocker(ctx context.Context, run dockerCommand) ([]string, string) {
 	out, err := run(ctx, "container", "ls", "--all", "--no-trunc", "--format", "{{.ID}}")
 	if err != nil {
-		return fail("engine_unavailable")
+		return nil, "engine_unavailable"
 	}
 	ids := strings.Fields(string(out))
 	if len(ids) > protocol.MaxDockerContainers {
-		return fail("limit_exceeded")
+		return nil, "limit_exceeded"
 	}
 	for _, id := range ids {
 		if !protocol.ValidDockerID(id) {
-			return fail("collection_failed")
+			return nil, "collection_failed"
 		}
 	}
-	result := protocol.DockerSnapshot{Status: protocol.DockerAvailable, Containers: []protocol.DockerContainer{}}
-	if len(ids) == 0 {
-		return result
+	return ids, ""
+}
+
+// parseDockerContainers returns the containers of an inspect output and which
+// of the requested ids it does not have.
+func parseDockerContainers(out []byte, ids []string) ([]protocol.DockerContainer, map[string]bool, error) {
+	missing := map[string]bool{}
+	for _, id := range ids {
+		missing[id] = true
 	}
-	args := append([]string{"inspect", "--type", "container", "--format", dockerInspectProjection}, ids...)
-	out, err = run(ctx, args...)
-	if err != nil {
-		return fail("collection_failed")
-	}
+	containers := []protocol.DockerContainer{}
 	dec := json.NewDecoder(bytes.NewReader(out))
 	for {
 		var c protocol.DockerContainer
 		err := dec.Decode(&c)
 		if err == io.EOF {
-			break
+			return containers, missing, nil
 		}
 		if err != nil {
-			return fail("collection_failed")
+			return nil, nil, err
 		}
+		if !missing[c.ID] {
+			return nil, nil, errors.New("unexpected container")
+		}
+		delete(missing, c.ID)
 		c.Name = strings.TrimPrefix(c.Name, "/")
 		if c.StartedAt != nil && c.StartedAt.IsZero() {
 			c.StartedAt = nil
 		}
-		result.Containers = append(result.Containers, c)
-		if len(result.Containers) > protocol.MaxDockerContainers {
-			return fail("limit_exceeded")
-		}
+		containers = append(containers, c)
 	}
-	if len(result.Containers) != len(ids) {
-		return fail("collection_failed")
-	}
-	wanted := map[string]bool{}
-	running := []string{}
-	for _, id := range ids {
-		wanted[id] = true
-	}
-	for _, c := range result.Containers {
-		if !wanted[c.ID] {
-			return fail("collection_failed")
-		}
+}
+
+// sampleDocker reads CPU and memory of the running containers. Stopped ones are
+// not asked for: Docker answers with zeroes, which would look like a
+// measurement. The command fails as a whole when one of its containers is gone,
+// so it is tried once more with those that remain.
+func sampleDocker(ctx context.Context, run dockerCommand, containers []protocol.DockerContainer) map[string]dockerStats {
+	var ids []string
+	for _, c := range containers {
 		if c.State == "running" {
-			running = append(running, c.ID)
+			ids = append(ids, c.ID)
 		}
 	}
-	if err := result.Validate(); err != nil {
-		return fail("collection_failed")
-	}
-	if len(running) > 0 {
-		// Do not request stopped-container samples: Docker represents them as zeroes,
-		// which would incorrectly look like fresh resource measurements.
-		statsArgs := append([]string{"stats", "--no-stream", "--no-trunc", "--format", "{{json .}}"}, running...)
-		out, err = run(ctx, statsArgs...)
-		if err != nil {
-			return fail("collection_failed")
-		}
-		stats, err := parseDockerStats(out)
-		if err != nil {
-			return fail("collection_failed")
-		}
-		for i := range result.Containers {
-			c := &result.Containers[i]
-			if s, ok := stats[c.ID]; ok && c.State == "running" {
-				c.CPUPercent = &s.cpu
-				c.MemoryUsedBytes = &s.used
-				if s.limit > 0 {
-					c.MemoryLimitBytes = &s.limit
-				}
+	for attempt := 1; len(ids) > 0; attempt++ {
+		out, err := run(ctx, append([]string{"stats", "--no-stream", "--no-trunc", "--format", "{{json .}}"}, ids...)...)
+		if err == nil {
+			samples, err := parseDockerStats(out)
+			if err != nil {
+				return nil
 			}
+			return samples
 		}
+		left, code := listDocker(ctx, run)
+		if attempt == 2 || code != "" {
+			return nil
+		}
+		exists := map[string]bool{}
+		for _, id := range left {
+			exists[id] = true
+		}
+		ids = slices.DeleteFunc(ids, func(id string) bool { return !exists[id] })
 	}
-	if err := result.Validate(); err != nil {
-		return fail("collection_failed")
-	}
-	return result
+	return nil
 }
 
 type dockerStats struct {
@@ -177,6 +229,9 @@ func parseDockerStats(out []byte) (map[string]dockerStats, error) {
 		}
 		if err != nil {
 			return nil, err
+		}
+		if row.CPUPerc == "--" {
+			continue // the container stopped while it was being sampled
 		}
 		if !protocol.ValidDockerID(row.ID) {
 			return nil, errors.New("invalid stats identity")
@@ -245,6 +300,7 @@ func (b *dockerCapture) Write(p []byte) (int, error) {
 	}
 	return n, nil
 }
+
 func dockerCommandOutput(ctx context.Context, program string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -261,39 +317,59 @@ func dockerCommandOutput(ctx context.Context, program string, args ...string) ([
 	return capture.buf.Bytes(), err
 }
 
+// setDockerMonitoring starts or stops the collection as the server asks. Every
+// connection begins with it stopped, so a server that never asks (or an older
+// one) gets no Docker data.
+func (a *agent) setDockerMonitoring(enabled bool) {
+	a.dockerMu.Lock()
+	defer a.dockerMu.Unlock()
+	if enabled == (a.dockerStop != nil) || (enabled && runtime.GOOS != "linux") {
+		return
+	}
+	if !enabled {
+		a.dockerStop()
+		a.dockerStop = nil
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.dockerStop = cancel
+	go a.dockerLoop(ctx, a.send, time.Minute, collectDocker)
+}
+
+func (a *agent) dockerMonitoring() bool {
+	a.dockerMu.Lock()
+	defer a.dockerMu.Unlock()
+	return a.dockerStop != nil
+}
+
 // A connection owns its output channel. An old collection finishing during a
 // reconnect can never enqueue a stale snapshot on the new transport.
-func (a *agent) dockerLoop(done <-chan struct{}, out chan []byte) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() {
-		select {
-		case <-done:
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
-	ticker := time.NewTicker(time.Minute)
+func (a *agent) dockerLoop(ctx context.Context, out chan<- []byte, every time.Duration, collect func(context.Context) protocol.DockerSnapshot) {
+	ticker := time.NewTicker(every)
 	defer ticker.Stop()
+	var reported protocol.DockerSnapshot
 	for {
 		a.dockerCollectMu.Lock()
 		if ctx.Err() != nil {
 			a.dockerCollectMu.Unlock()
 			return
 		}
-		snapshot := collectDocker(ctx)
+		snapshot := collect(ctx)
+		a.dockerCollectMu.Unlock()
 		if ctx.Err() != nil {
-			a.dockerCollectMu.Unlock()
 			return
 		}
-		data, _ := json.Marshal(snapshot)
-		frame, _ := json.Marshal(protocol.Envelope{Type: protocol.MsgDockerSnapshot, Data: data})
-		select {
-		case <-done:
-		case out <- frame:
-		default:
+		// "There is no Docker here" is said once, not every minute.
+		absent := snapshot.Status == protocol.DockerNotInstalled || snapshot.Status == protocol.DockerUnsupported
+		if !absent || snapshot.Status != reported.Status || snapshot.ErrorCode != reported.ErrorCode {
+			data, _ := json.Marshal(snapshot)
+			frame, _ := json.Marshal(protocol.Envelope{Type: protocol.MsgDockerSnapshot, Data: data})
+			select {
+			case out <- frame:
+				reported = snapshot
+			default:
+			}
 		}
-		a.dockerCollectMu.Unlock()
 		select {
 		case <-ctx.Done():
 			return
@@ -337,6 +413,7 @@ func dockerCheckSnapshot(ctx context.Context, cfg protocol.DockerCheckConfig, ru
 		return run(ctx, args...)
 	})
 }
+
 func dockerCheckWith(ctx context.Context, raw json.RawMessage, run dockerCommand) (bool, bool, string) {
 	cfg, err := protocol.NormalizeDockerCheck(raw)
 	if err != nil {
@@ -346,7 +423,11 @@ func dockerCheckWith(ctx context.Context, raw json.RawMessage, run dockerCommand
 	now := time.Now()
 	return dockerCheck(snapshot, now, now, raw)
 }
-func runDockerCheck(ctx context.Context, raw json.RawMessage) (bool, bool, string) {
+
+func (a *agent) runDockerCheck(ctx context.Context, raw json.RawMessage) (bool, bool, string) {
+	if !a.dockerMonitoring() {
+		return false, true, "Docker monitoring is off."
+	}
 	cfg, err := protocol.NormalizeDockerCheck(raw)
 	if err != nil {
 		return false, true, "Invalid Docker check configuration."

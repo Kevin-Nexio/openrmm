@@ -6,6 +6,25 @@ tag.
 
 ## [Unreleased]
 
+### Added
+
+- **Docker monitoring for Linux devices.** The new Docker screen, and a Docker
+  tab on each device that has it, show the containers of the local Docker
+  engine: image, state, health, CPU, memory, restarts and Compose project. The
+  screen filters by client, site and department. A new check type, Docker
+  container, alerts when a container is not running or not healthy. Thanks to
+  Kevin-Nexio for the contribution in
+  [#325](https://github.com/openrmm-project/openrmm/pull/325).
+  - It is off by default. An administrator turns it on in Users & Settings ▸
+    Configuration ▸ Devices, and connected agents follow at once. Turning it off
+    deletes what was collected.
+  - It only reads. No container is started, stopped or changed, environment
+    variables and logs are not collected, and nothing is looked up on the
+    internet.
+  - It needs agents of this version or later and a Docker engine at
+    `/var/run/docker.sock`. A device can opt out with
+    `RMM_DOCKER_MONITORING=false`.
+
 ## [0.15.1] - 2026-12-26
 
 ### Fixed

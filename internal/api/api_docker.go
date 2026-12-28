@@ -1,14 +1,83 @@
 package api
 
 import (
+	"context"
+	"encoding/json"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
 	"unicode"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/p1ngu/rmm/internal/protocol"
 	"github.com/p1ngu/rmm/internal/store"
 )
+
+func dockerConfigFrame(enabled bool) []byte {
+	data, _ := json.Marshal(protocol.DockerConfigMsg{Enabled: enabled})
+	frame, _ := json.Marshal(protocol.Envelope{Type: protocol.MsgDockerConfig, Data: data})
+	return frame
+}
+
+// sendDockerConfig asks an agent that has just connected to collect. An agent
+// collects nothing until asked, so it is told only while monitoring is on.
+//
+// Reading the setting and acting on it is one step under dockerMu, here and
+// below: a change of the setting is never overtaken by what it replaced.
+func (s *Server) sendDockerConfig(ctx context.Context, agentID string) {
+	s.dockerMu.RLock()
+	defer s.dockerMu.RUnlock()
+	enabled, err := s.store.DockerMonitoringEnabled(ctx)
+	if err != nil {
+		logAgentStoreError("docker setting", agentID, err)
+		return
+	}
+	if enabled {
+		s.hub.Send(agentID, dockerConfigFrame(true))
+	}
+}
+
+// recordDockerSnapshot stores what an agent observed. While monitoring is off
+// nothing is stored, and an agent that missed the notice is told again.
+func (s *Server) recordDockerSnapshot(ctx context.Context, agentID string, ch chan []byte, snapshot protocol.DockerSnapshot) {
+	s.dockerMu.RLock()
+	defer s.dockerMu.RUnlock()
+	enabled, err := s.store.DockerMonitoringEnabled(ctx)
+	if err == nil && !enabled {
+		s.hub.Send(agentID, dockerConfigFrame(false))
+		return
+	}
+	if err == nil {
+		err = s.store.RecordDockerSnapshot(ctx, agentID, snapshot)
+	}
+	if err != nil {
+		logAgentStoreError("docker snapshot", agentID, err)
+		return
+	}
+	s.hub.SetDockerSupport(agentID, ch, snapshot.Status != protocol.DockerUnsupported)
+}
+
+// applyDockerMonitoring makes every connected agent follow the saved setting.
+// Turning it off also deletes what the agents had reported.
+func (s *Server) applyDockerMonitoring(ctx context.Context) error {
+	s.dockerMu.Lock()
+	defer s.dockerMu.Unlock()
+	enabled, err := s.store.DockerMonitoringEnabled(ctx)
+	if err != nil {
+		return err
+	}
+	if !enabled {
+		s.hub.ResetDockerSupport()
+	}
+	if missed := s.hub.Broadcast(dockerConfigFrame(enabled)); missed > 0 {
+		log.Printf("config: devices.docker_monitoring=%t not delivered to %d busy agent(s); they follow it at their next connection", enabled, missed)
+	}
+	if enabled {
+		return nil
+	}
+	return s.store.ClearDockerInventory(ctx)
+}
 
 func (s *Server) getDeviceDocker(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")

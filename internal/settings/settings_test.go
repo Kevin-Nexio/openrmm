@@ -131,3 +131,13 @@ func TestMacOSNameDefaultAndValidation(t *testing.T) {
 		}
 	}
 }
+
+// Agents report Docker containers only after an administrator asks for it.
+func TestDockerMonitoringIsOffByDefault(t *testing.T) {
+	if FromConfig(&config.Config{}).DockerMonitoring {
+		t.Fatal("devices.docker_monitoring is on by default")
+	}
+	if !publicKeys[KeyDevicesDockerMonitoring] {
+		t.Fatal("devices.docker_monitoring is not a public setting")
+	}
+}

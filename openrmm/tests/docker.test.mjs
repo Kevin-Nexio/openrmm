@@ -35,6 +35,12 @@ test('Docker polling rejects older responses, hides data after HTTP denial and i
   assert.equal(state.data,undefined);
 });
 
+test('a device has a Docker tab once an engine was found there', () => {
+  const found = {status:'not_installed',last_success_at:'2026-11-20T14:00:00Z'};
+  assert.deepEqual([{status:'available'},{status:'unavailable'},found].map(sandbox.dockerFound),[true,true,true]);
+  assert.deepEqual([{status:'unknown'},{status:'not_installed'},{status:'unsupported'}].map(sandbox.dockerFound),[false,false,false]);
+});
+
 test('all nine locales provide Docker keys with identical placeholders', async () => {
   const entries = async locale => {
     const text = await readFile(new URL(`../src/locales/${locale}.jsx`,import.meta.url),'utf8');
@@ -43,7 +49,7 @@ test('all nine locales provide Docker keys with identical placeholders', async (
   const english = await entries('en'); assert.ok(Object.keys(english).length>50);
   for(const locale of ['de','es','ja','ko','ms','pt-BR','ru','zh-CN']) {
     const translated = await entries(locale); assert.deepEqual(Object.keys(translated).sort(),Object.keys(english).sort(),locale);
-    for(const key of Object.keys(english)) assert.deepEqual(translated[key].match(/\{\w+\}/g),english[key].match(/\{\w+\}/g),locale+': '+key);
+    for(const key of Object.keys(english)) assert.deepEqual(translated[key].match(/\{\w+\}/g)?.sort(),english[key].match(/\{\w+\}/g)?.sort(),locale+': '+key);
   }
 });
 
@@ -57,5 +63,5 @@ test('Docker empty view distinguishes missing observations, collection errors an
   assert.equal(state([{status:'not_installed'},unknown])[0],'docker.collectionUnavailable');
   assert.equal(state([{status:'available',last_success_at:'2026-11-20T14:00:00Z'}])[0],'docker.noContainers');
   assert.equal(state([unknown,{status:'available'}])[0],'docker.noContainers');
-  assert.equal(state([])[0],'docker.noContainers');
+  assert.deepEqual(state([]),['docker.awaitingData','docker.awaitingDataHint']);
 });

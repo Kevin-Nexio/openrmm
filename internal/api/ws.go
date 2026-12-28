@@ -128,6 +128,7 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	defer s.detachAgentConnection(ctx, agentID, ch)
 	go s.writePump(conn, ch)
 	go s.jobs.DispatchPending(ctx, agentID)
+	s.sendDockerConfig(ctx, agentID)
 
 	conn.SetPongHandler(func(string) error {
 		conn.SetReadDeadline(time.Now().Add(90 * time.Second))
@@ -300,11 +301,7 @@ func (s *Server) handleAgentFrame(ctx context.Context, agentID string, ch chan [
 		if len(env.Data) > protocol.MaxDockerSnapshotBytes || json.Unmarshal(env.Data, &snapshot) != nil || snapshot.Validate() != nil {
 			return
 		}
-		if err := s.store.RecordDockerSnapshot(ctx, agentID, snapshot); err != nil {
-			log.Printf("docker snapshot: persistence failed agent=%s error_type=%T", agentID, err)
-			return
-		}
-		s.hub.SetDockerSupport(agentID, ch, snapshot.Status != protocol.DockerUnsupported)
+		s.recordDockerSnapshot(ctx, agentID, ch, snapshot)
 	case protocol.MsgInventory:
 		var inv protocol.InventoryMsg
 		if json.Unmarshal(env.Data, &inv) != nil || len(inv.Data) == 0 || string(inv.Data) == "null" {

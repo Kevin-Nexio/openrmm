@@ -20,7 +20,7 @@ const CHECK_TYPES = {
   winservice: { icon: 'settings', unit: '', dir: 'state', cfg: 'service', cfgPh: 'Spooler' }, // i18n-ignore: a Windows service name
   linuxservice: { icon: 'settings', unit: '', dir: 'state', cfg: 'service', cfgPh: 'sshd.service' },
   macservice: { icon: 'settings', unit: '', dir: 'state', cfg: 'service', cfgPh: 'system/com.apple.notifyd' },
-  dockercontainer: { icon: 'devices', unit: '', dir: 'state', cfg: 'container', cfgPh: 'web' },
+  dockercontainer: { icon: 'container', unit: '', dir: 'state', cfg: 'container', cfgPh: 'web' },
   script: { icon: 'script', unit: '', dir: 'script', cfg: 'script', cfgPh: 'exit 0' },
   connectivity: { icon: 'network', unit: '', dir: 'server', server: true },
   job_failure: { icon: 'script', unit: '', dir: 'server', server: true },
@@ -632,6 +632,8 @@ function CheckEditor({ check, onClose, devMap, policies, defaultPolicyId }) {
   const [timeoutPolicy, setTimeoutPolicy] = useState(check?.timeout_policy || 'count');
   const [enabled, setEnabled] = useState(check?.enabled ?? true);
   const [busy, setBusy] = useState(false);
+  const cfgQ = useQuery(['config'], () => api.getConfig(), {});
+  const types = Object.keys(CHECK_TYPES).filter((k) => k !== 'dockercontainer' || k === type || !!cfgQ.data?.devices?.docker_monitoring);
   const ct = checkType(type);
   const overrideSaveBlocked = ct.server && !!ruleCfg.override_parent && !canOverride;
 
@@ -660,7 +662,7 @@ function CheckEditor({ check, onClose, devMap, policies, defaultPolicyId }) {
       <div className="px-5 py-4 border-b border-line flex items-center justify-between"><div className="text-[15px] font-semibold text-ink">{check ? t('checks.editTitle') : t('checks.new')}</div><button onClick={onClose} className="text-faint hover:text-ink"><Icon name="close" size={18} /></button></div>
       <fieldset disabled={overrideLocked} className="p-5 space-y-4 max-h-[70vh] overflow-y-auto scroll-area">
         <div className="grid grid-cols-2 gap-3">
-          <Field label={t('checks.type')}><Select value={type} onChange={(e) => { const next = e.target.value; setType(next); setDockerMode(check?.type === next && check?.config?.mode === 'healthy' ? 'healthy' : 'running'); setServiceState(check?.type === next ? check?.config?.state || 'running' : 'running'); setRuleCfg(serverRuleConfig(next, check?.type === next ? check.config : undefined)); setCfgVal(check?.type === next ? check?.config?.[checkType(next).cfg] || '' : ''); if (next === 'cpuload' && Number(err) <= Number(warn)) { setWarn(80); setErr(90); } if ((next === 'diskspace' || next === 'memory') && Number(err) >= Number(warn)) { setWarn(20); setErr(10); } }}>{Object.keys(CHECK_TYPES).map((k) => <option key={k} value={k}>{checkType(k).label}</option>)}</Select></Field>
+          <Field label={t('checks.type')}><Select value={type} onChange={(e) => { const next = e.target.value; setType(next); setDockerMode(check?.type === next && check?.config?.mode === 'healthy' ? 'healthy' : 'running'); setServiceState(check?.type === next ? check?.config?.state || 'running' : 'running'); setRuleCfg(serverRuleConfig(next, check?.type === next ? check.config : undefined)); setCfgVal(check?.type === next ? check?.config?.[checkType(next).cfg] || '' : ''); if (next === 'cpuload' && Number(err) <= Number(warn)) { setWarn(80); setErr(90); } if ((next === 'diskspace' || next === 'memory') && Number(err) >= Number(warn)) { setWarn(20); setErr(10); } }}>{types.map((k) => <option key={k} value={k}>{checkType(k).label}</option>)}</Select></Field>
           <Field label={t('checks.name')}><Input value={name} onChange={(e) => setName(e.target.value)} placeholder={ct.label} /></Field>
         </div>
         <PolicyAttachmentActions kind="check" item={check} policyId={defaultPolicyId} onDone={onClose} />

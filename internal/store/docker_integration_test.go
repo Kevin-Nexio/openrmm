@@ -60,6 +60,16 @@ func TestDockerSnapshotPersistenceAndPagination(t *testing.T) {
 	if err != nil || len(empty.Containers) != 0 {
 		t.Fatalf("successful empty retained removed containers: %+v %v", empty, err)
 	}
+	// Collection turned off on the device itself: what it had reported goes too.
+	if err = s.RecordDockerSnapshot(ctx, a.ID, report); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.RecordDockerSnapshot(ctx, a.ID, protocol.DockerSnapshot{Status: protocol.DockerUnsupported, ErrorCode: "disabled"}); err != nil {
+		t.Fatal(err)
+	}
+	if off, err := s.DockerInventory(ctx, a.ID); err != nil || len(off.Containers) != 0 || off.LastSuccessAt != nil || off.ErrorCode != "disabled" {
+		t.Fatalf("a device that opted out keeps its containers: %+v %v", off, err)
+	}
 	if _, err = s.pool.Exec(ctx, `UPDATE agents SET revoked_at=now() WHERE id=$1`, a.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -72,6 +82,81 @@ func TestDockerSnapshotPersistenceAndPagination(t *testing.T) {
 	var n int
 	if err = s.pool.QueryRow(ctx, `SELECT count(*) FROM docker_inventory WHERE agent_id=$1`, a.ID).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("cascade: %d %v", n, err)
+	}
+}
+
+// The fleet lists the devices where Docker was found, those with a problem
+// first, and searches text as it was typed.
+func TestDockerFleetHostsAndSearch(t *testing.T) {
+	url := os.Getenv("RMM_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("RMM_TEST_DATABASE_URL is not set")
+	}
+	ctx := context.Background()
+	s := newMigrationTestStore(t, url)
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	container := func(id, name, project string) protocol.DockerContainer {
+		return protocol.DockerContainer{ID: strings.Repeat(id, 64), Name: name, Image: "image:1", State: "running", Health: "none", ComposeProject: project}
+	}
+	host := func(name string, snapshots ...protocol.DockerSnapshot) {
+		t.Helper()
+		a, err := s.CreateAgent(ctx, name, "linux", "amd64", "test", "hash-"+name, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = s.SetAgentStatus(ctx, a.ID, "online"); err != nil {
+			t.Fatal(err)
+		}
+		for _, snapshot := range snapshots {
+			if err = s.RecordDockerSnapshot(ctx, a.ID, snapshot); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	absent := protocol.DockerSnapshot{Status: protocol.DockerNotInstalled, ErrorCode: "cli_missing"}
+	host("a-fresh", protocol.DockerSnapshot{Status: protocol.DockerAvailable, Containers: []protocol.DockerContainer{container("a", "my_app", "shop"), container("b", "my-app", "")}})
+	host("b-without", absent)
+	host("c-silent")
+	host("d-optout", protocol.DockerSnapshot{Status: protocol.DockerUnsupported, ErrorCode: "disabled"})
+	host("y-removed", protocol.DockerSnapshot{Status: protocol.DockerAvailable, Containers: []protocol.DockerContainer{container("c", "old", "")}}, absent)
+	host("z-down", protocol.DockerSnapshot{Status: protocol.DockerUnavailable, ErrorCode: "engine_unavailable"})
+
+	fleet, err := s.DockerFleet(ctx, ReportFilter{}, DockerFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, h := range fleet.Hosts {
+		names = append(names, h.Hostname)
+	}
+	if strings.Join(names, " ") != "y-removed z-down a-fresh" || fleet.HostsTotal != 3 || fleet.Total != 3 {
+		t.Fatalf("hosts %v of %d, %d containers", names, fleet.HostsTotal, fleet.Total)
+	}
+	for query, want := range map[string]int64{"my_app": 1, "MY": 2, "%": 0, "shop": 1, "z-down": 0, "Y-REMOVED": 1} {
+		found, err := s.DockerFleet(ctx, ReportFilter{}, DockerFilter{Query: query})
+		if err != nil || found.Total != want {
+			t.Fatalf("search %q: %+v %v, want %d", query, found, err, want)
+		}
+	}
+	if err = s.ClearDockerInventory(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if fleet, err = s.DockerFleet(ctx, ReportFilter{}, DockerFilter{}); err != nil || len(fleet.Hosts) != 0 || fleet.HostsTotal != 0 || fleet.Total != 0 {
+		t.Fatalf("after clearing: %+v %v", fleet, err)
+	}
+	for value, want := range map[string]bool{"": false, "false": false, "true": true} {
+		if value != "" {
+			if err = s.UpsertAppSetting(ctx, DockerMonitoringSetting, value, false); err != nil {
+				t.Fatal(err)
+			}
+		} else if err = s.DeleteAppSetting(ctx, DockerMonitoringSetting); err != nil {
+			t.Fatal(err)
+		}
+		if on, err := s.DockerMonitoringEnabled(ctx); err != nil || on != want {
+			t.Fatalf("setting %q: %v %v", value, on, err)
+		}
 	}
 }
 

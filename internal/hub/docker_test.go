@@ -31,3 +31,20 @@ func TestDockerCapabilityBelongsToConnection(t *testing.T) {
 		t.Fatal("offline retained capability")
 	}
 }
+
+func TestBroadcastAndDockerReset(t *testing.T) {
+	h := New()
+	free, busy := h.Add("free", nil), h.Add("busy", nil)
+	for len(busy) < cap(busy) {
+		busy <- nil
+	}
+	h.SetDockerSupport("free", free, true)
+	h.SetDockerSupport("busy", busy, true)
+	if missed := h.Broadcast([]byte("notice")); missed != 1 || string(<-free) != "notice" {
+		t.Fatalf("missed=%d", missed)
+	}
+	h.ResetDockerSupport()
+	if h.SupportsDocker("free") || h.SupportsDocker("busy") || !h.IsCurrent("free", free) {
+		t.Fatal("reset kept a capability or lost a connection")
+	}
+}

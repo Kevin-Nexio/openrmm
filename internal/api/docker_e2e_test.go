@@ -3,20 +3,133 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/p1ngu/rmm/internal/ai"
 	"github.com/p1ngu/rmm/internal/auth"
+	"github.com/p1ngu/rmm/internal/config"
 	"github.com/p1ngu/rmm/internal/hub"
 	"github.com/p1ngu/rmm/internal/models"
 	"github.com/p1ngu/rmm/internal/protocol"
+	"github.com/p1ngu/rmm/internal/remote"
 	"github.com/p1ngu/rmm/internal/store"
 )
 
+// Monitoring is off until an administrator turns it on. While it is off
+// nothing is asked of an agent and nothing it sends is kept; turning it off
+// deletes what was collected.
+func TestDockerMonitoringSettingE2E(t *testing.T) {
+	f := newBulkFixture(t)
+	cfg := &config.Config{APIRateLimit: 10000, SettingsEncryptionKey: "synthetic-docker-test-key"}
+	h := hub.New()
+	s := New(cfg, f.st, h, nil, remote.NewManager(f.st, h, "", "", "", false, false), remote.NewRelay(),
+		ai.NewEngine(ai.NewClient("", "", ""), f.st, nil, nil, cfg), nil, nil)
+	f.handler = s.Router()
+	ch := h.Add(f.a1, nil)
+	told := func() []bool {
+		t.Helper()
+		out := []bool{}
+		for len(ch) > 0 {
+			var env protocol.Envelope
+			var m protocol.DockerConfigMsg
+			if json.Unmarshal(<-ch, &env) != nil || env.Type != protocol.MsgDockerConfig || json.Unmarshal(env.Data, &m) != nil {
+				t.Fatalf("unexpected frame %+v", env)
+			}
+			out = append(out, m.Enabled)
+		}
+		return out
+	}
+	report := func() {
+		t.Helper()
+		data, _ := json.Marshal(protocol.DockerSnapshot{Status: protocol.DockerAvailable, Containers: []protocol.DockerContainer{{ID: strings.Repeat("a", 64), Name: "web", Image: "web:1", State: "running", Health: "none"}}})
+		frame, _ := json.Marshal(protocol.Envelope{Type: protocol.MsgDockerSnapshot, Data: data})
+		s.handleAgentFrame(f.ctx, f.a1, ch, frame)
+	}
+	stored := func() int {
+		t.Helper()
+		d, err := f.st.DockerInventory(f.ctx, f.a1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(d.Containers)
+	}
+	config := func(token, method string, body any, status int) bool {
+		t.Helper()
+		r := f.do(token, method, "/api/config", body)
+		if r.Code != status {
+			t.Fatalf("%s config = %d %s", method, r.Code, r.Body.String())
+		}
+		var out struct {
+			Devices map[string]any `json:"devices"`
+		}
+		_ = json.Unmarshal(r.Body.Bytes(), &out)
+		on, _ := out.Devices["docker_monitoring"].(bool)
+		return on
+	}
+	set := func(on bool) map[string]any {
+		return map[string]any{"devices": map[string]any{"docker_monitoring": on}}
+	}
+
+	if config(f.tech, http.MethodGet, nil, http.StatusOK) {
+		t.Fatal("on without anyone turning it on")
+	}
+	s.sendDockerConfig(f.ctx, f.a1)
+	if got := told(); len(got) != 0 {
+		t.Fatalf("an agent was asked while off: %v", got)
+	}
+	report()
+	if stored() != 0 || h.SupportsDocker(f.a1) || !reflect.DeepEqual(told(), []bool{false}) {
+		t.Fatal("a report was kept while off, or its agent was not told to stop")
+	}
+
+	config(f.tech, http.MethodPut, set(true), http.StatusForbidden)
+	config(f.scoped, http.MethodPut, set(true), http.StatusForbidden)
+	if !config(f.admin, http.MethodPut, set(true), http.StatusOK) || !config(f.tech, http.MethodGet, nil, http.StatusOK) {
+		t.Fatal("not turned on")
+	}
+	s.sendDockerConfig(f.ctx, f.a1)
+	if got := told(); !reflect.DeepEqual(got, []bool{true, true}) {
+		t.Fatalf("a connected and a connecting agent were told %v", got)
+	}
+	report()
+	if stored() != 1 || !h.SupportsDocker(f.a1) || len(told()) != 0 {
+		t.Fatal("a report was not kept while on")
+	}
+	// A save that does not mention it leaves it, and its data, alone.
+	if !config(f.admin, http.MethodPut, map[string]any{"devices": map[string]any{"macos_name": "hostname"}}, http.StatusOK) || stored() != 1 || len(told()) != 0 {
+		t.Fatal("an unrelated save touched Docker monitoring")
+	}
+
+	if config(f.admin, http.MethodPut, set(false), http.StatusOK) {
+		t.Fatal("not turned off")
+	}
+	if stored() != 0 || h.SupportsDocker(f.a1) || !reflect.DeepEqual(told(), []bool{false}) {
+		t.Fatal("turning it off left data, a capability or a collecting agent")
+	}
+	entries, _, err := f.st.ListAudit(f.ctx, store.AuditFilter{Action: "config.update"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes := 0
+	for _, e := range entries {
+		if strings.Contains(string(e.Detail), "devices.docker_monitoring") {
+			changes++
+		}
+	}
+	if changes != 2 {
+		t.Fatalf("%d changes in the audit log, want 2", changes)
+	}
+}
+
 func TestDockerSnapshotScopedAPIAndConnectionLease(t *testing.T) {
 	f := newBulkFixture(t)
+	if err := f.st.UpsertAppSetting(f.ctx, store.DockerMonitoringSetting, "true", false); err != nil {
+		t.Fatal(err)
+	}
 	s := &Server{store: f.st, hub: hub.New()}
 	old := s.hub.Add(f.a1, nil)
 	other := s.hub.Add(f.b1, nil)

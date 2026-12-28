@@ -102,6 +102,21 @@ func (h *Hub) Enqueue(agentID string, msg []byte) error {
 	}
 }
 
+// Broadcast queues a frame to every connected agent and reports how many did
+// not take it because their queue was full.
+func (h *Hub) Broadcast(msg []byte) (missed int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, c := range h.clients {
+		select {
+		case c.ch <- msg:
+		default:
+			missed++
+		}
+	}
+	return missed
+}
+
 // Disconnect closes a live device transport. It is used by credential revocation
 // so a compromised endpoint cannot keep using an already-authenticated socket.
 func (h *Hub) Disconnect(agentID string) bool {
@@ -167,6 +182,17 @@ func (h *Hub) SetDockerSupport(agentID string, ch chan []byte, supported bool) b
 	h.clients[agentID] = c
 	return true
 }
+
+// ResetDockerSupport drops the capability of every connection.
+func (h *Hub) ResetDockerSupport() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for id, c := range h.clients {
+		c.dockerSupport = false
+		h.clients[id] = c
+	}
+}
+
 func (h *Hub) SupportsDocker(agentID string) bool {
 	h.mu.RLock()
 	defer h.mu.RUnlock()

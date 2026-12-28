@@ -13,7 +13,10 @@ import (
 )
 
 const (
-	MsgDockerSnapshot      = "docker_snapshot"
+	MsgDockerSnapshot = "docker_snapshot"
+	// MsgDockerConfig tells an agent whether to collect. An agent collects
+	// nothing before it hears so on its current connection.
+	MsgDockerConfig        = "docker_config"
 	CheckDockerContainer   = "dockercontainer"
 	DockerAvailable        = "available"
 	DockerNotInstalled     = "not_installed"
@@ -23,6 +26,10 @@ const (
 	MaxDockerSnapshotBytes = 2 << 20
 	DockerFreshFor         = 90 * time.Second
 )
+
+type DockerConfigMsg struct {
+	Enabled bool `json:"enabled"`
+}
 
 // DockerSnapshot contains only an explicit inventory projection. Environment,
 // commands, mount paths, logs and arbitrary labels never belong to this report.

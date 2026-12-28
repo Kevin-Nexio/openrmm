@@ -37,6 +37,8 @@ const ICON_PATHS = {
   fullscreenexit: 'M3 8h5V3M21 8h-5V3M21 16h-5v5M3 16h5v5',
   terminal: 'M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM7 9l3 3-3 3M13 15h4',
   cpu: 'M6 6h12v12H6zM9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4',
+  // A box, for Docker containers: the computer is for devices.
+  container: 'M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9',
   disk: 'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0zM12 12h.01M12 8a4 4 0 0 1 0 8',
   mem: 'M3 8h18v8H3zM7 12h.01M11 12h.01M15 12h.01M6 8V5M18 8V5',
   network: 'M5 12.5a7 7 0 0 1 14 0M8.5 15.5a3.5 3.5 0 0 1 7 0M2 9a11 11 0 0 1 20 0M12 19h.01',

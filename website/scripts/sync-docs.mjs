@@ -38,6 +38,7 @@ const GROUPS = [
     ['docs/10-monitoring-policies.md', 'monitoring-policies', 'Monitoring, policies and alerts'],
     ['docs/24-alert-rules.md', 'alert-rules', 'Alert rules'],
     ['docs/25-script-variables.md', 'script-variables', 'Script variables and secrets'],
+    ['docs/31-docker-monitoring.md', 'docker-monitoring', 'Docker monitoring'],
     ['docs/16-patch-management.md', 'patch-management', 'Update management'],
     ['docs/20-email-notifications.md', 'email-notifications', 'Email notifications'],
     ['docs/15-reports.md', 'reports', 'Reports'],

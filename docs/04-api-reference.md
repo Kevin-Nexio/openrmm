@@ -120,6 +120,8 @@ the caller's authority.
 | GET | `/api/devices/{id}` | `devices.view` | One agent |
 | GET | `/api/devices/{id}/inventory` | `devices.view` | Latest inventory snapshot |
 | GET | `/api/devices/{id}/history` | `devices.view` | `?categories=&problems=1&limit=&cursor=`. One page of what the device has done, newest first; each category also needs the permission guarding its source ([29-device-history](29-device-history.md)) |
+| GET | `/api/devices/{id}/docker` | `devices.view` | The device's latest Docker observation: `status`, `stale`, `last_success_at`, `containers` ([31](31-docker-monitoring.md)) |
+| GET | `/api/docker?q=&state=&health=&scope=&id=&agent_id=&limit=&offset=` | `devices.view` | Containers of every device in caller scope, and `hosts`, the devices where Docker was found ([31](31-docker-monitoring.md)) |
 | GET | `/api/devices/{id}/remote-capabilities` | `devices.view` | On-demand conservative native-desktop capability preflight |
 | GET | `/api/devices/{id}/checks` | `checks.view` | The enabled checks that run on this device — assigned to it or inherited from a policy on its department, site or client (what the scheduler runs) — each with `policy_name` and this device's `status`, `value`, `output`, `last_result_at`. Direct ones first |
 | GET | `/api/devices/{id}/tasks` | `tasks.view` | The enabled scheduled tasks that run on this device, direct or inherited, each with `policy_name` and `last_run_at` here |
@@ -436,7 +438,8 @@ requiring approval also needs `devices.remote.approval` (**403** without it).
     "allow_unapproved": false
   },
   "devices": {
-    "macos_name": "hostname"
+    "macos_name": "hostname",
+    "docker_monitoring": false
   }
 }
 ```
@@ -487,6 +490,11 @@ Mac gets a Computer Name. Device search matches
 either name. Opening a device in MeshCentral by hostname always uses the
 reported hostname. Any other value is refused with **400**, and each change is
 named in the `config.update` audit entry.
+
+`devices.docker_monitoring` (`false` by default) makes agents on Linux devices
+report the containers of their local Docker engine every minute
+([31](31-docker-monitoring.md)). Connected agents follow a change at once, and
+turning it off deletes what was collected. A save that leaves it out keeps it.
 
 `ai.autonomy_paused` stops everything the AI and MCP do without approval, for
 every role at once, the administrator included; roles keep their permissions for

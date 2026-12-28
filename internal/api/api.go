@@ -118,6 +118,10 @@ type Server struct {
 	// transitions without allowing slow DB I/O from one endpoint to stall others.
 	agentLifecycle sync.Map // agent id -> *sync.Mutex
 
+	// dockerMu keeps a change of the Docker monitoring setting apart from the
+	// connections and reports that act on it (api_docker.go).
+	dockerMu sync.RWMutex
+
 	// keyNotifier alerts on device key issues; conns watches for machines that
 	// share one identity (api_device_key.go).
 	keyNotifier DeviceKeyNotifier
@@ -869,7 +873,8 @@ func (s *Server) getConfig(w http.ResponseWriter, r *http.Request) {
 			"allow_unapproved": eff.JobsAllowUnapproved,
 		},
 		"devices": map[string]any{
-			"macos_name": eff.MacOSNameSource,
+			"macos_name":        eff.MacOSNameSource,
+			"docker_monitoring": eff.DockerMonitoring,
 		},
 		"server": map[string]any{
 			"version":  serverVersion(s.cfg),
@@ -978,6 +983,13 @@ func (s *Server) updateConfig(w http.ResponseWriter, r *http.Request) {
 			log.Printf("config: devices.macos_name=%s renamed %d Mac(s)", eff.MacOSNameSource, n)
 		}
 	}
+	// Likewise, saving again repeats what a failed or missed notice left undone.
+	if before.DockerMonitoring != eff.DockerMonitoring || in.Devices.DockerMonitoring != nil {
+		if err := s.applyDockerMonitoring(r.Context()); err != nil {
+			writeErr(w, http.StatusInternalServerError, "devices.docker_monitoring saved, but applying it failed (save again to retry): "+err.Error())
+			return
+		}
+	}
 	s.getConfig(w, r)
 }
 
@@ -1023,6 +1035,7 @@ func changedSettings(before, after settings.Editable, in settings.SaveRequest) [
 	add("ai.autonomy_paused", before.AIAutonomyPaused != after.AIAutonomyPaused)
 	add("jobs.allow_unapproved", before.JobsAllowUnapproved != after.JobsAllowUnapproved)
 	add("devices.macos_name", before.MacOSNameSource != after.MacOSNameSource)
+	add("devices.docker_monitoring", before.DockerMonitoring != after.DockerMonitoring)
 	return out
 }
 

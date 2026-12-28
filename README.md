@@ -207,10 +207,10 @@ topic. The site is built from the files below on every change to them.
 | [08-remote-access](docs/08-remote-access.md) | The native (desktop + file transfer), terminal, MeshCentral and RustDesk providers |
 | [09-roadmap](docs/09-roadmap.md) | Phased plan toward a complete RMM |
 | [10-monitoring-policies](docs/10-monitoring-policies.md) | Org hierarchy, RBAC, scripts, checks, tasks, policies, alerts |
-| [26-docker-monitoring](docs/26-docker-monitoring.md) | Local Docker inventory, current resource samples and optional container checks |
 | [24-alert-rules](docs/24-alert-rules.md) | Server alert rules, policy precedence, fleet defaults, per-rule email |
 | [25-script-variables](docs/25-script-variables.md) | Script variables and encrypted secrets, set for every device or per client, site, department or device |
 | [29-device-history](docs/29-device-history.md) | A device's History tab: what it shows, who may see each part, what is recorded and for how long |
+| [31-docker-monitoring](docs/31-docker-monitoring.md) | Containers of local Docker engines on Linux devices: turning it on, what is collected, container checks |
 | [11-mcp](docs/11-mcp.md) | MCP server — connect external AI (Claude, ChatGPT) securely |
 | [12-native-remote-fork](docs/12-native-remote-fork.md) | Historical: the abandoned RustDesk-fork plan (superseded by the homegrown engine in 08) |
 | [13-security-rollout](docs/13-security-rollout.md) | Release/signing gates, strict installers, TLS/secrets, enforcing CSP, remaining limits |

@@ -313,7 +313,7 @@ is its rows in `check_attachments` (below).
 | Column | Type | Notes |
 |--------|------|-------|
 | id | uuid PK | |
-| type | text | `diskspace`/`memory`/`cpuload`/`ping`/`winservice`/`linuxservice`/`macservice`/`script` |
+| type | text | `diskspace`/`memory`/`cpuload`/`ping`/`winservice`/`linuxservice`/`macservice`/`dockercontainer`/`script` |
 | name | text | |
 | config | jsonb | type-specific (path / host / service / inline script) |
 | warn_threshold, err_threshold | double | nullable |
@@ -478,6 +478,14 @@ Without a boot ID, it records the estimated boot time and `detail.estimated` is
 true. The trigger `agents_device_events` on `agents` writes the last
 four kinds and keeps the newest 1,000 of each per device. Rows go after
 `RMM_DEVICE_HISTORY_RETENTION_DAYS` (365), or with the device.
+
+### `docker_inventory`
+
+The latest Docker observation of each device, one row per agent (migration 058):
+`status`, `error_code`, the `containers` array, `last_attempt_at` and
+`last_success_at`. A failed attempt keeps the last containers. Rows exist only
+while `devices.docker_monitoring` is on; turning it off deletes them
+([31](31-docker-monitoring.md)).
 
 ### `alert_suppressions`
 A silence or maintenance window (`kind` = `silence`/`maintenance`, `ends_at`,

@@ -58,6 +58,8 @@ type state struct {
 
 type agent struct {
 	dockerCollectMu sync.Mutex
+	dockerMu        sync.Mutex         // guards dockerStop
+	dockerStop      context.CancelFunc // ends dockerLoop; nil while the server has not asked for Docker monitoring
 	wsURL           string
 	enrollToken     string
 	allowEnrollment bool
@@ -358,7 +360,7 @@ func (a *agent) runOnce() error {
 	done := make(chan struct{})
 	go a.writePump(conn, send, done)
 	go a.telemetryLoop(done)
-	go a.dockerLoop(done, a.send)
+	defer a.setDockerMonitoring(false)
 	go a.updateLoop(done)
 	go confirmHealthyUpdate(done)
 	a.flushCredentialRotationCancellation()
@@ -511,6 +513,11 @@ func (a *agent) handleFrame(raw []byte) {
 		var m protocol.PatchScanMsg
 		if len(env.Data) == 0 || json.Unmarshal(env.Data, &m) == nil {
 			go a.runPatchScan(m)
+		}
+	case protocol.MsgDockerConfig:
+		var m protocol.DockerConfigMsg
+		if json.Unmarshal(env.Data, &m) == nil {
+			a.setDockerMonitoring(m.Enabled)
 		}
 	case protocol.MsgPatchInstall:
 		var m protocol.PatchInstallMsg
@@ -1615,7 +1622,7 @@ func (a *agent) runCheck(chk protocol.RunCheckMsg) {
 		_ = json.Unmarshal(chk.Config, &cfg)
 		success, output = doPing(checkCtx, cfg.Host)
 	case protocol.CheckDockerContainer:
-		success, unknown, output = runDockerCheck(checkCtx, chk.Config)
+		success, unknown, output = a.runDockerCheck(checkCtx, chk.Config)
 	case protocol.CheckLinuxService, protocol.CheckMacService:
 		success, output = runServiceCheck(checkCtx, chk.Type, chk.Config)
 	case "winservice":

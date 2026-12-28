@@ -75,6 +75,7 @@ A **check** is attached to any number of policies and devices (see
 | `winservice` | Windows service running (`config.service`) | fail when not running |
 | `linuxservice` | Linux systemd service (`config.service`) | pass when loaded and active |
 | `macservice` | macOS launchd service (`config.service`, `config.state`) | pass when running, or loaded if requested |
+| `dockercontainer` | Container of a local Linux Docker engine (`config.container`, `config.mode`), with Docker monitoring on ([31](31-docker-monitoring.md)) | pass when running, or healthy if requested |
 | `script` | exit code (`config.shell`, `config.script`) | 0=passing, 1=warning, else failing |
 
 Linux and macOS service checks require **agent 0.10.0 or later**. Older

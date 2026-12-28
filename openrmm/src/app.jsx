@@ -366,7 +366,7 @@ const NAV = [
   ] },
   { section: 'nav.section.fleet', items: [
     { id: 'devices', label: 'nav.devices', icon: 'devices', min: 'devices.view' },
-    { id: 'docker', label: 'nav.docker', icon: 'devices', min: 'devices.view' },
+    { id: 'docker', label: 'nav.docker', icon: 'container', min: 'devices.view', on: 'docker_monitoring' },
     { id: 'jobs', label: 'nav.jobs', icon: 'flash', badge: 'jobs', min: 'jobs.view' },
     { id: 'checks', label: 'nav.checks', icon: 'check', min: 'checks.view' },
     { id: 'tasks', label: 'nav.tasks', icon: 'tasks', min: 'tasks.view' },
@@ -386,6 +386,8 @@ function Sidebar({ route, navigate, mobileOpen, onClose }) {
   const { user, role, logout, can } = useAuth();
   const jobsQ = useQuery(['nav-jobs', role], () => can('jobs.view') ? api.listJobs({ status: 'awaiting_approval', limit: 1, counts: '0' }) : Promise.resolve({ jobs: [] }), { invalidateOn: ['jobs'], poll: can('jobs.view') ? 5000 : 0 });
   const alertsQ = useQuery(['nav-alerts', role], () => can('alerts.view') ? api.listAlerts() : Promise.resolve({ alerts: [] }), { invalidateOn: ['alerts'], poll: can('alerts.view') ? 8000 : 0 });
+  // An item with its own switch in Settings shows only while that is on (config.devices).
+  const cfgQ = useQuery(['nav-config', role], () => api.getConfig(), { invalidateOn: ['config'] });
   const awaiting = jobsQ.data?.total ?? jobsQ.data?.counts?.awaiting ?? (jobsQ.data?.jobs || []).filter((j) => j.status === 'awaiting_approval').length;
   const openAlerts = alertsQ.data?.counts?.new ?? (alertsQ.data?.alerts || []).filter((a) => a.status === 'new').length;
   const badges = { jobs: awaiting, alerts: openAlerts };
@@ -405,7 +407,7 @@ function Sidebar({ route, navigate, mobileOpen, onClose }) {
 
       <nav className="flex-1 overflow-y-auto overflow-x-hidden scroll-area px-2.5 py-3">
         {NAV.map((grp, gi) => {
-          const items = grp.items.filter((it) => !it.min || can(it.min));
+          const items = grp.items.filter((it) => (!it.min || can(it.min)) && (!it.on || cfgQ.data?.devices?.[it.on]));
           if (!items.length) return null;
           return (
           <div key={gi} className={gi > 0 ? 'mt-5' : ''}>

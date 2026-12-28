@@ -693,6 +693,10 @@ function DeviceDetail({ id, onClose, navigate, sites, clients, initialTab }) {
   // An unlinked device opens in MeshCentral by its hostname only when an
   // administrator turned that on (issue #226).
   const meshByHostname = meshEnabled && !!cfgQ.data?.remote?.meshcentral_match_hostname;
+  // The Docker tab is for devices where the agent found an engine.
+  const dockerOn = d?.os === 'linux' && !!cfgQ.data?.devices?.docker_monitoring;
+  const dockerQ = useQuery([id, 'docker-tab', dockerOn], () => (dockerOn ? api.getDeviceDocker(id) : Promise.resolve(null)), { invalidateOn: ['devices'], poll: dockerOn ? 60000 : 0 });
+  const hasDocker = dockerOn && dockerQ.data?.agent_id === id && window.dockerFound(dockerQ.data);
   const capsQ = useQuery([id, 'remote-capabilities'], () => id ? api.getRemoteCapabilities(id) : Promise.resolve(null), { invalidateOn: ['devices'] });
   const nativeCaps = capsQ.data;
   const nativeUnavailable = nativeCaps?.capture === 'unavailable';
@@ -828,11 +832,11 @@ function DeviceDetail({ id, onClose, navigate, sites, clients, initialTab }) {
           </div>
 
           <div className="px-5 pb-3"><RebootDetails device={d} /></div>
-          <Tabs className="px-5" value={tab} onChange={setTab} tabs={[{ value: 'inventory', label: t('device.tab.inventory') }, ...(can('jobs.view') ? [{ value: 'jobs', label: t('nav.jobs') }] : []), ...(can('checks.view') ? [{ value: 'checks', label: t('device.tab.checks') }] : []), ...(can('tasks.view') ? [{ value: 'tasks', label: t('device.tab.tasks') }] : []), ...(can('devices.view') && window.DeviceHistory ? [{ value: 'history', label: t('device.tab.history') }] : []), ...(can('patches.view') ? [{ value: 'patches', label: t('nav.patches') }] : []), ...(can('jobs.create') ? [{ value: 'run', label: t('device.runScript') }] : []), ...(can('devices.manage') ? [{ value: 'notes', label: t('device.tab.notes') }] : []), { value: 'docker', label: t('nav.docker') }]} />
+          <Tabs className="px-5" value={tab} onChange={setTab} tabs={[{ value: 'inventory', label: t('device.tab.inventory') }, ...(can('jobs.view') ? [{ value: 'jobs', label: t('nav.jobs') }] : []), ...(can('checks.view') ? [{ value: 'checks', label: t('device.tab.checks') }] : []), ...(can('tasks.view') ? [{ value: 'tasks', label: t('device.tab.tasks') }] : []), ...(can('devices.view') && window.DeviceHistory ? [{ value: 'history', label: t('device.tab.history') }] : []), ...(can('patches.view') ? [{ value: 'patches', label: t('nav.patches') }] : []), ...(can('jobs.create') ? [{ value: 'run', label: t('device.runScript') }] : []), ...(can('devices.manage') ? [{ value: 'notes', label: t('device.tab.notes') }] : []), ...(hasDocker ? [{ value: 'docker', label: t('nav.docker') }] : [])]} />
 
           <div className="flex-1 overflow-y-auto scroll-area p-5">
             {tab === 'inventory' && <InventoryView id={id} />}
-            {tab === 'docker' && <window.DeviceDocker key={id} id={id} />}
+            {tab === 'docker' && hasDocker && <window.DeviceDocker key={id} id={id} />}
             {tab === 'history' && can('devices.view') && window.DeviceHistory && <window.DeviceHistory device={d} navigate={navigate} onClose={onClose} />}
             {tab === 'jobs' && can('jobs.view') && <DeviceJobs id={id} navigate={navigate} onClose={onClose} />}
             {tab === 'checks' && can('checks.view') && <DeviceChecks id={id} navigate={navigate} onClose={onClose} />}
