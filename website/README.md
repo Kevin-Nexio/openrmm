@@ -18,7 +18,8 @@ before, and nothing under `website/` holds a copy of them.
    that does not exist.
 3. `.github/workflows/docs-site.yml` runs both on every pull request that
    touches a guide or `website/`. On `main` it then publishes to GitHub Pages,
-   with no credentials beyond the workflow's own token.
+   with no credentials beyond the workflow's own token. Forks without Pages
+   enabled run the same checks and skip publication.
 
 ## Adding or moving a guide
 

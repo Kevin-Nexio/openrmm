@@ -59,14 +59,16 @@ jobs:
       - run: npm audit --audit-level=high
       - run: npm test
       - run: npm run build
-      - if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+      # A fork can sync main without setting up a Pages site. It still
+      # runs the build and link checks, but has nowhere to deploy them.
+      - if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && (!github.event.repository.fork || github.event.repository.has_pages)
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: website/dist
 
   deploy:
     name: Publish to GitHub Pages
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && (!github.event.repository.fork || github.event.repository.has_pages)
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
