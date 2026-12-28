@@ -8,6 +8,8 @@ migration mechanism.
 `schema_migrations` records a contiguous version/name/SHA-256 checksum history.
 The [migration list](../internal/store/migrations.go) for the server revision
 you are running gives the expected order, starting with version 1 (`baseline`).
+On the docs site, this link opens `main`, which may already have newer
+migrations. On GitHub, switch to the tag of your version, for example `v0.15.1`.
 To see the latest migration recorded in your OpenRMM schema, run this read-only
 query with that schema on the search path.
 
