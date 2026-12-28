@@ -372,7 +372,7 @@ func consoleUID() (string, error) {
 // sessionFilePath is where the shared job (remoteAgentPlist) reads its
 // parameters. The installer still writes that job, and earlier agents started
 // every session through it; sessions now each get their own job and file
-// (startSessionJob). Ownership, not the path, keeps a parameter file private:
+// (bootstrapSessionJob). Ownership, not the path, keeps a parameter file private:
 // it is chowned to the session user and never readable by anyone else.
 func sessionFilePath() string {
 	return filepath.Join(agentStateDir(), "remote-session.json")

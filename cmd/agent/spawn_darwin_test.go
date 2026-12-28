@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/p1ngu/rmm/internal/e2e"
 )
@@ -239,5 +240,39 @@ func TestSessionJobParamsPreservesE2EFields(t *testing.T) {
 	}
 	if got != want {
 		t.Fatalf("persisted E2E params = %+v, want %+v", got, want)
+	}
+}
+
+// The monitor follows the job it started: it reports the exit and removes the
+// parameter file.
+func TestSessionJobMonitorReportsExit(t *testing.T) {
+	f := &fakeLaunchd{loaded: map[string]bool{}}
+	old := launchctl
+	launchctl = f.run
+	t.Cleanup(func() { launchctl = old })
+	dir := t.TempDir()
+
+	exited, err := startSessionJobParamsMonitored(strconv.Itoa(os.Getuid()), dir, e2e.SessionParams{Relay: "wss://relay", Ticket: "one"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The job only counts as gone at once after it was seen running.
+	for deadline := time.Now().Add(5 * time.Second); f.count("print") == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the monitor never looked at the job")
+		}
+	}
+	f.mu.Lock()
+	for label := range f.loaded {
+		f.loaded[label] = false
+	}
+	f.mu.Unlock()
+	select {
+	case <-exited:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the end of the job was not reported")
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, sessionJobPrefix+"*.json")); len(left) != 0 {
+		t.Fatalf("parameter files left behind: %v", left)
 	}
 }
