@@ -210,53 +210,45 @@ func sessionJobDir() string {
 	return filepath.Join(agentStateDir(), "remote-sessions")
 }
 
-// startSessionJob starts one session's sidecar as a new LaunchAgent job in the
-// console user's session, leaving any other session running. Jobs of sessions
-// that have ended are removed first.
-func startSessionJob(uid, dir, relay, ticket string, filesOnly, noFiles, noChat bool) error {
-	return startSessionJobParams(uid, dir, e2e.SessionParams{
-		Relay:     relay,
-		Ticket:    ticket,
-		FilesOnly: filesOnly,
-		NoFiles:   noFiles,
-		NoChat:    noChat,
-	})
-}
-
-func startSessionJobParams(uid, dir string, sp e2e.SessionParams) error {
-	_, err := startSessionJobParamsMonitored(uid, dir, sp)
-	return err
-}
-
-func startSessionJobParamsMonitored(uid, dir string, sp e2e.SessionParams) (<-chan struct{}, error) {
+// bootstrapSessionJob installs a separate LaunchAgent for this session.
+// Reap completed sessions first and leave the running ones alone.
+func bootstrapSessionJob(uid, dir string, sp e2e.SessionParams) (string, string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
+		return "", "", err
 	}
 	_ = os.Chown(dir, 0, 0)
 	if err := os.Chmod(dir, 0o755); err != nil {
-		return nil, err
+		return "", "", err
 	}
 	reapSessionJobs(uid, dir)
 
 	var id [8]byte
 	if _, err := rand.Read(id[:]); err != nil {
-		return nil, err
+		return "", "", err
 	}
 	label := sessionJobPrefix + hex.EncodeToString(id[:])
 	params := filepath.Join(dir, label+".json")
 	plist := filepath.Join(dir, label+".plist")
 	if err := writeSessionParamsFile(params, uid, sp); err != nil {
-		return nil, err
+		return "", "", err
 	}
 	if err := os.WriteFile(plist, []byte(sessionJobPlist(label, params)), 0o644); err != nil {
 		_ = os.Remove(params)
-		return nil, err
+		return "", "", err
 	}
 	_ = os.Chown(plist, 0, 0)
 	if out, err := launchctl("bootstrap", "gui/"+uid, plist); err != nil {
 		_ = os.Remove(params)
 		_ = os.Remove(plist)
-		return nil, fmt.Errorf("launchctl bootstrap %s: %w: %s", label, err, strings.TrimSpace(string(out)))
+		return "", "", fmt.Errorf("launchctl bootstrap %s: %w: %s", label, err, strings.TrimSpace(string(out)))
+	}
+	return label, params, nil
+}
+
+func startSessionJobParamsMonitored(uid, dir string, sp e2e.SessionParams) (<-chan struct{}, error) {
+	label, params, err := bootstrapSessionJob(uid, dir, sp)
+	if err != nil {
+		return nil, err
 	}
 	// The LaunchAgent runs as the console user and cannot unlink files inside
 	// root-owned 0755 sessionJobDir; unlink the one-time params file as root
@@ -380,7 +372,7 @@ func consoleUID() (string, error) {
 // sessionFilePath is where the shared job (remoteAgentPlist) reads its
 // parameters. The installer still writes that job, and earlier agents started
 // every session through it; sessions now each get their own job and file
-// (startSessionJob). Ownership, not the path, keeps a parameter file private:
+// (bootstrapSessionJob). Ownership, not the path, keeps a parameter file private:
 // it is chowned to the session user and never readable by anyone else.
 func sessionFilePath() string {
 	return filepath.Join(agentStateDir(), "remote-session.json")
