@@ -40,7 +40,7 @@ test('the drawer describes checks and tasks with the Checks and Tasks screens\' 
   const rmm = await read('src/screens-rmm.jsx');
   assert.match(rmm, /window\.checkType = checkType;/);
   assert.match(rmm, /window\.taskSchedule = taskSchedule;/);
-  assert.match(rmm, /\{taskSchedule\(task\)\}/, 'the Tasks screen uses the same schedule wording');
+  assert.match(rmm, /\{taskSchedule\(task(, checkNames)?\)\}/, 'the Tasks screen uses the same schedule wording');
   const devices = await read('src/screens-devices.jsx');
   assert.match(devices, /window\.checkType\(c\.type\)/);
   assert.match(devices, /window\.taskSchedule\(task\)/);

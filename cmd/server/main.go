@@ -153,7 +153,12 @@ func main() {
 		WithNotifier(notifier, cfg.NotificationConsoleURL()).
 		WithServerVersion(version).
 		WithRetention(cfg.AlertRetentionDays, cfg.CheckResultRetentionDays, cfg.NotificationRetentionDays).
-		WithAuditRetention(cfg.AuditRetentionDays)
+		WithAuditRetention(cfg.AuditRetentionDays).
+		WithDeviceHistoryRetention(cfg.DeviceHistoryRetentionDays)
+
+	srv := api.New(cfg, st, h, jobSvc, remoteMgr, relay, chat, sched, patchSvc)
+	sched.WithPresence(srv.Presence())
+	srv.SetDeviceKeyNotifier(notifier)
 
 	schedCtx, schedCancel := context.WithCancel(context.Background())
 	defer schedCancel()
@@ -162,9 +167,6 @@ func main() {
 	// evaluation for the fleet.
 	go notifier.RunWorker(schedCtx)
 	log.Println("scheduler started")
-
-	srv := api.New(cfg, st, h, jobSvc, remoteMgr, relay, chat, sched, patchSvc)
-	srv.SetDeviceKeyNotifier(notifier)
 	// Discovery talks to the identity provider over the network, so it happens
 	// here rather than in New: a provider that is down delays this call, and it
 	// must not delay building the server or block the agent hub. It logs and
@@ -174,6 +176,7 @@ func main() {
 	// entitlement endpoint, when it names one (OpenRMM Cloud).
 	go srv.RunDeviceLimit(schedCtx)
 	go srv.RunSupportLink(schedCtx)
+	go srv.RunRemoteAccess(schedCtx)
 
 	httpServer := &http.Server{
 		Addr:         cfg.HTTPAddr,

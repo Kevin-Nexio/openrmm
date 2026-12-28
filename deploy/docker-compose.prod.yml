@@ -115,7 +115,7 @@ services:
       dockerfile: Dockerfile
       target: server
       args:
-        GO_IMAGE: ${GO_IMAGE:-golang:1.26.11-alpine@sha256:ae52b5bc6ed045a9ed26ab03dc19327a802a9cc9aa8b27ed57f5c6b60579b0bb}
+        GO_IMAGE: ${GO_IMAGE:-golang:1.26.12-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd}
         ALPINE_IMAGE: ${ALPINE_IMAGE:-alpine:3.24.1@sha256:28bd5fe8b56d1bd048e5babf5b10710ebe0bae67db86916198a6eec434943f8b}
     user: "10001:10001"
     depends_on:
@@ -148,6 +148,8 @@ services:
       RMM_ALLOW_UNAPPROVED_JOBS: ${RMM_ALLOW_UNAPPROVED_JOBS:-false}
       RMM_REMOTE_PROVIDER: ${RMM_REMOTE_PROVIDER:-native}
       RMM_API_RATE_LIMIT: ${RMM_API_RATE_LIMIT:-600}
+      RMM_MCP_RATE_LIMIT: ${RMM_MCP_RATE_LIMIT:-300}
+      RMM_MCP_IP_RATE_LIMIT: ${RMM_MCP_IP_RATE_LIMIT:-600}
       RMM_SMTP_HOST: ${RMM_SMTP_HOST:-}
       RMM_SMTP_PORT: ${RMM_SMTP_PORT:-587}
       RMM_SMTP_USERNAME: ${RMM_SMTP_USERNAME:-}
@@ -158,6 +160,7 @@ services:
       RMM_ALERT_RETENTION_DAYS: ${RMM_ALERT_RETENTION_DAYS:-90}
       RMM_CHECK_RESULT_RETENTION_DAYS: ${RMM_CHECK_RESULT_RETENTION_DAYS:-90}
       RMM_NOTIFICATION_RETENTION_DAYS: ${RMM_NOTIFICATION_RETENTION_DAYS:-90}
+      RMM_DEVICE_HISTORY_RETENTION_DAYS: ${RMM_DEVICE_HISTORY_RETENTION_DAYS:-365}
     secrets:
       - postgres_password
       - admin_token
@@ -192,7 +195,7 @@ services:
       target: frontend
       args:
         NODE_IMAGE: ${NODE_IMAGE:-node:24.4.1-alpine@sha256:820e86612c21d0636580206d802a726f2595366e1b867e564cbc652024151e8a}
-        NGINX_IMAGE: ${NGINX_IMAGE:-nginx:1.27.5-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10}
+        NGINX_IMAGE: ${NGINX_IMAGE:-nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce}
         OPENRMM_BASE_PATH: ${OPENRMM_BASE_PATH:-/}
     user: "101:101"
     depends_on:

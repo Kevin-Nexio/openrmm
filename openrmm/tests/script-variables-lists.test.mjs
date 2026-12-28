@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
 import { transformSync } from 'esbuild';
+import { scopeGlobals } from './scope-tree-helpers.mjs';
 
 // Hundreds of variables must stay workable in the Variables tab and in the
 // script editor: a search, a bounded scroll area and, in the tab, values that
@@ -17,6 +18,7 @@ const many = Array.from({ length: 200 }, (_, i) => ({
 function harness(code, component, props, { can = () => true } = {}) {
   const states = []; let cursor = 0; let tree;
   const sandbox = {
+    ...scopeGlobals(),
     React: { createElement(type, p, ...children) { return typeof type === 'function' ? type({ ...p, children }) : { type, props: p || {}, children }; } },
     useState(initial) { const i = cursor++; if (!(i in states)) states[i] = typeof initial === 'function' ? initial() : initial; return [states[i], (v) => { states[i] = typeof v === 'function' ? v(states[i]) : v; }]; },
     useEffect() {}, useToast: () => ({ success() {}, error() {}, info() {} }), useAuth: () => ({ can }), useDeviceMap: () => ({}),

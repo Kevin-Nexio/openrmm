@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -42,7 +43,22 @@ import (
 // Per-IP rate limits (requests per minute).
 const (
 	authRateLimit = 10 // login / bootstrap — strict (anti brute-force)
-	mcpRateLimit  = 60 // external AI clients
+	// Signing out has its own: a busy network must not keep a session alive.
+	logoutRateLimit = 60
+
+	// MCP budgets. A single per-IP budget cannot survive an aggregating gateway:
+	// every consumer behind LiteLLM arrives from one address, and one proxied
+	// tool call costs three upstream requests (initialize +
+	// notifications/initialized + tools/call), so ~20 calls/min of aggregate
+	// traffic drained the fleet's shared bucket — OpenRMM answered 429 and the
+	// gateway reported a dropped session. The budget belongs to the consumer
+	// (bearer token), with a per-IP safety net in front of auth. The net stays
+	// at the API's default: /mcp can be public for cloud connectors, and every
+	// request that reaches auth with an unknown token costs database lookups.
+	// A gateway that needs more raises RMM_MCP_IP_RATE_LIMIT, ideally with
+	// RMM_MCP_ALLOWED_IPS set to its address.
+	defaultMCPTokenRateLimit = 300 // per consumer token, per minute
+	defaultMCPIPRateLimit    = 600 // per source address, per minute (flood net)
 	// The general API limit is per-IP and tunable via RMM_API_RATE_LIMIT
 	// (config.APIRateLimit, default 600) — see s.apiRateLimit().
 )
@@ -58,6 +74,7 @@ type ctxKey string
 
 const (
 	actorKey          ctxKey = "actor"
+	proposalActorKey  ctxKey = "proposalActor"
 	roleKey           ctxKey = "role"
 	scopeUserKey      ctxKey = "scopeUser"
 	permsKey          ctxKey = "permissions"
@@ -112,6 +129,17 @@ func New(cfg *config.Config, s *store.Store, h *hub.Hub, j *jobs.Service, rm *re
 	srv := &Server{cfg: cfg, store: s, hub: h, jobs: j, remote: rm, relay: relay, presence: remote.NewPresence(), guests: newGuestSessions(), chat: chat, sched: sched, patches: patchSvc}
 	relay.SetChatHook(srv.queueChat)
 	return srv
+}
+
+// Presence exposes the in-memory live remote viewer registry so background
+// subsystems (such as the automatic patch reboot scheduler) share the same view.
+func (s *Server) Presence() *remote.Presence { return s.presence }
+
+func (s *Server) hasLiveNativeRemoteSession(ctx context.Context, agentID string) (bool, error) {
+	if s.presence != nil && len(s.presence.ForAgent(agentID)) > 0 {
+		return true, nil
+	}
+	return s.store.HasLiveNativeRemoteSession(ctx, agentID)
 }
 
 func (s *Server) lockAgentLifecycle(agentID string) func() {
@@ -193,7 +221,7 @@ func (s *Server) Router() http.Handler {
 			principal = "token:" + auth.Hash(token)
 		}
 		return mcpserver.Identity{
-			Actor: actorOf(r), ScopeUser: s.scopeUserID(r),
+			Actor: proposalActorOf(r), ScopeUser: s.scopeUserID(r),
 			Principal: principal, Permissions: permissionsOf(r),
 		}
 	}, func(authorization string) mcpserver.AuthorizeFunc {
@@ -211,18 +239,24 @@ func (s *Server) Router() http.Handler {
 			if !set[models.PermMCPUse] {
 				return mcpserver.Identity{}, errors.New("MCP permission revoked")
 			}
-			return mcpserver.Identity{Actor: identity.actor, ScopeUser: identity.scopeUser, Principal: "token:" + auth.Hash(token), Permissions: set}, nil
+			return mcpserver.Identity{Actor: identity.proposalActor, ScopeUser: identity.scopeUser, Principal: "token:" + auth.Hash(token), Permissions: set}, nil
 		}
 	})
 	r.Group(func(r chi.Router) {
-		r.Use(s.rateLimit(mcpRateLimit))
+		// Order matters: the per-IP net is cheap and bounds anonymous floods,
+		// auth resolves the consumer, and only then does the per-token budget
+		// apply — a budget keyed on the address would be the fleet's budget.
+		r.Use(s.rateLimit(s.mcpIPRateLimit()))
 		r.Use(maxBody)
 		r.Use(s.mcpIPAllowlist)
 		r.Use(s.authMiddleware)
+		r.Use(s.rateLimitByKey(s.mcpTokenRateLimit(), s.mcpTokenKey))
 		r.Use(s.requirePermission(models.PermMCPUse))
 		r.Handle("/mcp", mcpHandler)
 		r.Handle("/mcp/*", mcpHandler)
 	})
+
+	r.With(s.rateLimit(logoutRateLimit), maxBody, s.authMiddleware).Post("/api/auth/logout", s.logout)
 
 	r.Route("/api", func(r chi.Router) {
 		r.Use(s.rateLimit(s.apiRateLimit())) // per-IP safety net (anti token-guessing)
@@ -230,7 +264,6 @@ func (s *Server) Router() http.Handler {
 		r.Use(s.authMiddleware)
 
 		// ---- account self-service (all authenticated principals) ----
-		r.Post("/auth/logout", s.logout)
 		r.Get("/me", s.me)
 		r.Post("/me/password", s.changePassword)
 		r.Post("/me/2fa/setup", s.setup2FA)
@@ -243,6 +276,9 @@ func (s *Server) Router() http.Handler {
 		r.Put("/me/notifications", s.updateMyNotifications)
 		r.Post("/me/email/verify", s.requestMyEmailVerification)
 		r.Get("/config", s.getConfig)
+		r.Get("/config/remote-logo", s.getRemoteLogo)
+		r.With(s.requirePermission(models.PermSettingsManage)).Put("/config/remote-logo", s.putRemoteLogo)
+		r.With(s.requirePermission(models.PermSettingsManage)).Delete("/config/remote-logo", s.deleteRemoteLogo)
 		// The dashboard's counts. Open to every principal; each part is
 		// filled only with the permission that guards its full list.
 		r.Get("/dashboard", s.getDashboard)
@@ -253,12 +289,29 @@ func (s *Server) Router() http.Handler {
 		r.With(s.requirePermission(models.PermClientsManage)).Post("/groups", s.createGroup)
 		r.With(s.requirePermission(models.PermClientsManage)).Patch("/groups/{id}", s.renameGroup)
 		r.With(s.requirePermission(models.PermClientsManage)).Delete("/groups/{id}", s.deleteGroup)
+		routingPerms := []func(http.Handler) http.Handler{s.requirePermission(models.PermClientsManage), s.requirePermission(models.PermAlertsManage)}
+		r.With(routingPerms...).Get("/clients/{id}/notification-routing", s.getNotificationRouting(models.ScopeClient))
+		r.With(routingPerms...).Put("/clients/{id}/notification-routing", s.putNotificationRouting(models.ScopeClient))
+		r.With(routingPerms...).Get("/clients/{id}/notification-routing/recipients", s.notificationRouteRecipientOptions(models.ScopeClient))
+		r.With(routingPerms...).Get("/sites/{id}/notification-routing", s.getNotificationRouting(models.ScopeSite))
+		r.With(routingPerms...).Put("/sites/{id}/notification-routing", s.putNotificationRouting(models.ScopeSite))
+		r.With(routingPerms...).Get("/sites/{id}/notification-routing/recipients", s.notificationRouteRecipientOptions(models.ScopeSite))
 		r.With(s.requirePermission(models.PermClientsManage)).Post("/clients", s.createClient)
 		r.With(s.requirePermission(models.PermClientsManage)).Patch("/clients/{id}", s.updateClient)
 		r.With(s.requirePermission(models.PermClientsManage)).Delete("/clients/{id}", s.deleteClient)
 		r.With(s.requirePermission(models.PermClientsManage)).Post("/sites", s.createSite)
 		r.With(s.requirePermission(models.PermClientsManage)).Patch("/sites/{id}", s.updateSite)
 		r.With(s.requirePermission(models.PermClientsManage)).Delete("/sites/{id}", s.deleteSite)
+		r.With(s.requirePermission(models.PermDevicesRemoteApproval)).Put("/clients/{id}/remote-approval", s.setScopeRemoteApproval(models.ScopeClient))
+		r.With(s.requirePermission(models.PermDevicesRemoteApproval)).Put("/sites/{id}/remote-approval", s.setScopeRemoteApproval(models.ScopeSite))
+		r.With(s.requirePermission(models.PermDevicesRemoteApproval)).Put("/groups/{id}/remote-approval", s.setScopeRemoteApproval(models.ScopeGroup))
+		r.With(s.requirePermission(models.PermDevicesRemoteApproval)).Put("/devices/{id}/remote-approval", s.setScopeRemoteApproval(models.ScopeAgent))
+		r.With(s.requirePermission(models.PermDevicesRemoteApproval)).Post("/devices/bulk/remote-approval", s.bulkSetRemoteApproval)
+		// AI / MCP proposals for remote access approval policy changes. Listing
+		// requires visibility; deciding always requires devices.remote.approval.
+		r.With(s.requirePermissionAny(models.PermDevicesView, models.PermClientsView, models.PermDevicesRemoteApproval)).Get("/remote-approval-proposals", s.listRemoteApprovalProposals)
+		r.With(s.requirePermission(models.PermDevicesRemoteApproval)).Post("/remote-approval-proposals/{id}/approve", s.approveRemoteApprovalProposal)
+		r.With(s.requirePermission(models.PermDevicesRemoteApproval)).Post("/remote-approval-proposals/{id}/reject", s.rejectRemoteApprovalProposal)
 
 		r.With(s.requirePermission(models.PermDevicesView)).Get("/devices", s.listDevices)
 		r.With(s.requirePermission(models.PermDevicesView)).Get("/docker", s.listDocker)
@@ -269,6 +322,7 @@ func (s *Server) Router() http.Handler {
 		r.With(s.requirePermission(models.PermSettingsManage)).Delete("/support", s.removeSupportKey)
 		r.With(s.requirePermission(models.PermDevicesView)).Get("/devices/{id}", s.getDevice)
 		r.With(s.requirePermission(models.PermDevicesView)).Get("/devices/{id}/inventory", s.getInventory)
+		r.With(s.requirePermission(models.PermDevicesView)).Get("/devices/{id}/history", s.getDeviceHistory)
 		r.With(s.requirePermission(models.PermDevicesView)).Get("/devices/{id}/remote-capabilities", s.getRemoteCapabilities)
 		// What runs on this device: direct and policy-inherited (api_device_monitoring.go).
 		r.With(s.requirePermission(models.PermChecksView)).Get("/devices/{id}/checks", s.listDeviceChecks)
@@ -379,6 +433,7 @@ func (s *Server) Router() http.Handler {
 		r.With(s.requirePermission(models.PermPoliciesView)).Get("/policies/{id}/exclusions", s.listPolicyExclusions)
 		r.With(s.requirePermission(models.PermPoliciesManage)).Post("/policies/{id}/exclusions", s.addPolicyExclusion)
 		r.With(s.requirePermission(models.PermPoliciesManage)).Delete("/policies/{id}/exclusions/{agentID}", s.removePolicyExclusion)
+		r.With(s.requirePermission(models.PermPoliciesManage)).Delete("/policies/{id}/exclusions/{scopeType}/{scopeID}", s.removePolicyExclusion)
 		r.With(s.requirePermission(models.PermPoliciesManage)).Post("/policies/{id}/activate", s.activatePolicy)
 		r.With(s.requirePermission(models.PermPoliciesManage)).Post("/policies/{id}/deactivate", s.deactivatePolicy)
 
@@ -408,7 +463,9 @@ func (s *Server) Router() http.Handler {
 
 		r.With(s.requirePermission(models.PermPatchesView)).Get("/devices/{id}/patches", s.listDevicePatches)
 		r.With(s.requirePermission(models.PermPatchesView)).Get("/patches", s.listPatchCatalog)
+		r.With(s.requirePermission(models.PermPatchesView)).Get("/patches/{id}/devices", s.listPatchDevices)
 		r.With(s.requirePermission(models.PermPatchesManage)).Post("/devices/{id}/patches/scan", s.scanDevicePatches)
+		r.With(s.requirePermission(models.PermPatchesManage)).Post("/patches/scan", s.scanFleetPatches)
 		r.With(s.requirePermission(models.PermPatchesManage)).Post("/devices/{id}/patches/install", s.installDevicePatches)
 		r.With(s.requirePermission(models.PermPatchesManage)).Post("/devices/{id}/reboot", s.rebootDevice)
 		r.With(s.requirePermission(models.PermPatchesManage)).Post("/patches/{id}/approve", s.approvePatch)
@@ -423,15 +480,20 @@ func (s *Server) Router() http.Handler {
 		r.With(s.requirePermission(models.PermPatchPoliciesManage)).Get("/patch-policies/{id}/exclusions", s.listPatchPolicyExclusions)
 		r.With(s.requirePermission(models.PermPatchPoliciesManage)).Post("/patch-policies/{id}/exclusions", s.addPatchPolicyExclusion)
 		r.With(s.requirePermission(models.PermPatchPoliciesManage)).Delete("/patch-policies/{id}/exclusions/{agentID}", s.removePatchPolicyExclusion)
+		r.With(s.requirePermission(models.PermPatchPoliciesManage)).Delete("/patch-policies/{id}/exclusions/{scopeType}/{scopeID}", s.removePatchPolicyExclusion)
 		r.With(s.requirePermission(models.PermPatchPoliciesManage)).Post("/patch-policies/{id}/activate", s.activatePatchPolicy)
 
 		r.With(s.requirePermission(models.PermReportsView)).Get("/reports/software", s.reportSoftware)
 		r.With(s.requirePermission(models.PermReportsView)).Get("/reports/hardware", s.reportHardware)
 		r.With(s.requirePermission(models.PermReportsView)).Get("/reports/machines", s.reportMachines)
 		r.With(s.requirePermissionAny(models.PermReportsView, models.PermPatchesView)).Get("/reports/compliance", s.reportCompliance)
+		// The same rows as a CSV download, with its own per-principal budget:
+		// see patchStatusDownloadRateLimit.
+		r.With(s.requirePermissionAny(models.PermReportsView, models.PermPatchesView), s.patchStatusDownloadLimiter()).Get("/reports/compliance/csv", s.downloadPatchStatusReport)
 
 		r.With(s.requirePermission(models.PermAIChatUse)).Get("/chat/sessions", s.listChatSessions)
 		r.With(s.requirePermission(models.PermAIChatUse)).Post("/chat/sessions", s.createChatSession)
+		r.With(s.requirePermission(models.PermAIChatUse)).Patch("/chat/sessions/{id}", s.updateChatSession)
 		r.With(s.requirePermission(models.PermAIChatUse)).Get("/chat/sessions/{id}/messages", s.listChatMessages)
 		r.With(s.requirePermission(models.PermAIChatUse)).Delete("/chat/sessions/{id}", s.deleteChatSession)
 		r.With(s.requirePermission(models.PermAIChatUse)).Post("/chat/sessions/{id}/messages", s.postChatMessage)
@@ -499,7 +561,9 @@ func (s *Server) Router() http.Handler {
 // ---------- middleware & helpers ----------
 
 type authenticatedIdentity struct {
-	actor, role, scopeUser, relayPrincipal string
+	actor, proposalActor, role, scopeUser, relayPrincipal string
+	// login is the hash of the credential, empty for the bootstrap admin token.
+	login string
 }
 
 func (s *Server) authenticateToken(ctx context.Context, path, token string) (authenticatedIdentity, error) {
@@ -507,19 +571,24 @@ func (s *Server) authenticateToken(ctx context.Context, path, token string) (aut
 		return authenticatedIdentity{}, store.ErrNotFound
 	}
 	if auth.ConstantTimeEqual(token, s.cfg.AdminToken) {
-		return authenticatedIdentity{actor: "admin", role: models.RoleAdmin, relayPrincipal: "admin"}, nil
+		return authenticatedIdentity{actor: "admin", proposalActor: "admin", role: models.RoleAdmin, relayPrincipal: "admin"}, nil
 	}
-	hash := auth.Hash(token)
+	return s.authenticateHash(ctx, path, auth.Hash(token))
+}
+
+// authenticateHash is authenticateToken for a credential known by its hash:
+// a sign-in, an API token or an OAuth token as they stand right now.
+func (s *Server) authenticateHash(ctx context.Context, path, hash string) (authenticatedIdentity, error) {
 	if uid, role, err := s.store.SessionPrincipal(ctx, hash); err == nil {
 		scopeUser, err := s.effectiveScopeUser(ctx, uid)
 		if err != nil {
 			return authenticatedIdentity{}, err
 		}
-		return authenticatedIdentity{actor: uid, role: role, scopeUser: scopeUser, relayPrincipal: uid}, nil
+		return authenticatedIdentity{actor: uid, proposalActor: uid, role: role, scopeUser: scopeUser, relayPrincipal: uid, login: hash}, nil
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return authenticatedIdentity{}, err
 	}
-	if role, uid, ok, err := s.store.APITokenRole(ctx, hash); err != nil {
+	if tokenID, role, uid, ok, err := s.store.APITokenIdentity(ctx, hash); err != nil {
 		return authenticatedIdentity{}, err
 	} else if ok {
 		principal := "api:" + hash
@@ -531,7 +600,18 @@ func (s *Server) authenticateToken(ctx context.Context, path, token string) (aut
 				return authenticatedIdentity{}, err
 			}
 		}
-		return authenticatedIdentity{actor: "api", role: role, scopeUser: scopeUser, relayPrincipal: principal}, nil
+		// Keep actor="api" for REST semantics (including human-only proposal
+		// decision gates), while tagging MCP/AI proposals with the non-secret
+		// token row UUID so static API tokens cannot share quotas or supersede
+		// each other's proposals.
+		return authenticatedIdentity{
+			actor:          "api",
+			proposalActor:  "api:" + tokenID,
+			role:           role,
+			scopeUser:      scopeUser,
+			relayPrincipal: principal,
+			login:          hash,
+		}, nil
 	}
 	if uid, role, ok, err := s.store.OAuthTokenPrincipal(ctx, hash); err != nil {
 		return authenticatedIdentity{}, err
@@ -543,7 +623,7 @@ func (s *Server) authenticateToken(ctx context.Context, path, token string) (aut
 		if err != nil {
 			return authenticatedIdentity{}, err
 		}
-		return authenticatedIdentity{actor: uid, role: role, scopeUser: scopeUser, relayPrincipal: uid}, nil
+		return authenticatedIdentity{actor: uid, proposalActor: uid, role: role, scopeUser: scopeUser, relayPrincipal: uid, login: hash}, nil
 	}
 	return authenticatedIdentity{}, store.ErrNotFound
 }
@@ -580,6 +660,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		ctx := context.WithValue(r.Context(), actorKey, identity.actor)
+		ctx = context.WithValue(ctx, proposalActorKey, identity.proposalActor)
 		ctx = context.WithValue(ctx, roleKey, identity.role)
 		ctx = context.WithValue(ctx, scopeUserKey, identity.scopeUser)
 		ctx = context.WithValue(ctx, permsKey, permissionSet(perms))
@@ -669,18 +750,52 @@ func (s *Server) apiRateLimit() int {
 	return 600
 }
 
-// rateLimit returns a per-IP rate-limiting middleware. The key respects the
-// trusted-proxy setting so it works both directly and behind a reverse proxy.
-func (s *Server) rateLimit(perMinute int) func(http.Handler) http.Handler {
+// mcpTokenRateLimit is the per-minute request budget for one MCP consumer.
+// Env: RMM_MCP_RATE_LIMIT (default 300).
+func (s *Server) mcpTokenRateLimit() int {
+	if s.cfg.MCPRateLimit > 0 {
+		return s.cfg.MCPRateLimit
+	}
+	return defaultMCPTokenRateLimit
+}
+
+// mcpIPRateLimit is the per-source-address safety net in front of auth.
+// Env: RMM_MCP_IP_RATE_LIMIT (default 600).
+func (s *Server) mcpIPRateLimit() int {
+	if s.cfg.MCPIPRateLimit > 0 {
+		return s.cfg.MCPIPRateLimit
+	}
+	return defaultMCPIPRateLimit
+}
+
+// rateLimitByKey is rateLimit with a caller-supplied bucket key, for budgets
+// that belong to a consumer rather than to a source address.
+func (s *Server) rateLimitByKey(perMinute int, key func(*http.Request) (string, error)) func(http.Handler) http.Handler {
 	return httprate.Limit(
 		perMinute, time.Minute,
-		httprate.WithKeyFuncs(func(r *http.Request) (string, error) {
-			return clientIP(r, s.cfg.TrustProxyHeaders), nil
-		}),
+		httprate.WithKeyFuncs(key),
 		httprate.WithLimitHandler(func(w http.ResponseWriter, _ *http.Request) {
 			writeErr(w, http.StatusTooManyRequests, "rate limit exceeded; slow down")
 		}),
 	)
+}
+
+// mcpTokenKey buckets MCP traffic by the bearer token that authenticated it, so
+// one consumer cannot spend another's budget. Falls back to the client address
+// if the request carries no token (impossible behind authMiddleware).
+func (s *Server) mcpTokenKey(r *http.Request) (string, error) {
+	if t := bearer(r); t != "" {
+		return "mcp-token:" + auth.Hash(t), nil
+	}
+	return "mcp-ip:" + clientIP(r, s.cfg.TrustProxyHeaders), nil
+}
+
+// rateLimit returns a per-IP rate-limiting middleware. The key respects the
+// trusted-proxy setting so it works both directly and behind a reverse proxy.
+func (s *Server) rateLimit(perMinute int) func(http.Handler) http.Handler {
+	return s.rateLimitByKey(perMinute, func(r *http.Request) (string, error) {
+		return clientIP(r, s.cfg.TrustProxyHeaders), nil
+	})
 }
 
 // cors adds CORS headers so a browser frontend (served from another origin) can
@@ -745,9 +860,16 @@ func (s *Server) getConfig(w http.ResponseWriter, r *http.Request) {
 			"rustdesk_enabled":           eff.RustDeskEnabled,
 			"guest_access":               eff.RemoteGuestAccess,
 			"e2e_policy":                 eff.RemoteE2EPolicy,
+			"show_technician_name":       eff.RemoteShowTechnicianName,
+			"company_name":               eff.RemoteCompanyName,
+			"chat_logo_set":              eff.RemoteChatLogoSHA256 != "",
+			"chat_logo_sha256":           eff.RemoteChatLogoSHA256,
 		},
 		"jobs": map[string]any{
 			"allow_unapproved": eff.JobsAllowUnapproved,
+		},
+		"devices": map[string]any{
+			"macos_name": eff.MacOSNameSource,
 		},
 		"server": map[string]any{
 			"version":  serverVersion(s.cfg),
@@ -810,7 +932,7 @@ func (s *Server) updateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	before, _ := settings.Effective(r.Context(), s.store, s.cfg)
 	eff, err := settings.Save(r.Context(), s.store, s.cfg, in)
-	if errors.Is(err, settings.ErrRustDeskDefaultDisabled) || errors.Is(err, settings.ErrInvalidRemoteE2EPolicy) {
+	if errors.Is(err, settings.ErrRustDeskDefaultDisabled) || errors.Is(err, settings.ErrInvalidRemoteE2EPolicy) || errors.Is(err, settings.ErrInvalidMacOSName) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -841,6 +963,21 @@ func (s *Server) updateConfig(w http.ResponseWriter, r *http.Request) {
 
 	changed := changedSettings(before, eff, in)
 	_ = s.store.AddAudit(r.Context(), actorOf(r), "config.update", "app_settings", settings.AuditDetail(changed))
+
+	// Every Mac takes the name the option asks for at once, rather than as each
+	// agent reconnects. Done whenever the request carries the option, not only
+	// when it changes, so saving again repairs a rename that failed; the
+	// rename only touches Macs whose shown name differs.
+	if before.MacOSNameSource != eff.MacOSNameSource || strings.TrimSpace(in.Devices.MacOSName) != "" {
+		n, err := s.store.ApplyMacOSNameSource(r.Context(), eff.MacOSNameSource)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "devices.macos_name saved, but renaming the Macs failed (save again to retry): "+err.Error())
+			return
+		}
+		if n > 0 {
+			log.Printf("config: devices.macos_name=%s renamed %d Mac(s)", eff.MacOSNameSource, n)
+		}
+	}
 	s.getConfig(w, r)
 }
 
@@ -881,8 +1018,11 @@ func changedSettings(before, after settings.Editable, in settings.SaveRequest) [
 	add("remote.rustdesk_enabled", before.RustDeskEnabled != after.RustDeskEnabled)
 	add("remote.guest_access", before.RemoteGuestAccess != after.RemoteGuestAccess)
 	add("remote.e2e_policy", before.RemoteE2EPolicy != after.RemoteE2EPolicy)
+	add("remote.show_technician_name", before.RemoteShowTechnicianName != after.RemoteShowTechnicianName)
+	add("remote.company_name", before.RemoteCompanyName != after.RemoteCompanyName)
 	add("ai.autonomy_paused", before.AIAutonomyPaused != after.AIAutonomyPaused)
 	add("jobs.allow_unapproved", before.JobsAllowUnapproved != after.JobsAllowUnapproved)
+	add("devices.macos_name", before.MacOSNameSource != after.MacOSNameSource)
 	return out
 }
 
@@ -949,6 +1089,13 @@ func actorOf(r *http.Request) string {
 		return v
 	}
 	return "unknown"
+}
+
+func proposalActorOf(r *http.Request) string {
+	if v, ok := r.Context().Value(proposalActorKey).(string); ok && v != "" {
+		return v
+	}
+	return actorOf(r)
 }
 
 // relayPrincipalOf is a stable identity for binding a one-time viewer ticket to
@@ -1440,9 +1587,10 @@ func (s *Server) startRemote(w http.ResponseWriter, r *http.Request) {
 		ViewerKey string `json:"viewer_key"`
 	}
 	_ = decode(r, &in)
+	eff, effErr := settings.Effective(r.Context(), s.store, s.cfg)
 	if in.Provider == "" {
 		// Resolve the live default (DB-overlaid) without reading the shared cfg.
-		if eff, err := settings.Effective(r.Context(), s.store, s.cfg); err == nil && eff.RemoteDefaultProvider != "" {
+		if effErr == nil && eff.RemoteDefaultProvider != "" {
 			in.Provider = eff.RemoteDefaultProvider
 		} else {
 			in.Provider = s.cfg.DefaultRemoteProvider
@@ -1492,7 +1640,15 @@ func (s *Server) startRemote(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if agent.EffectiveRemoteApproval && (in.Provider == "meshcentral" || in.Provider == "rustdesk") {
+		writeCodedErr(w, http.StatusConflict, "remote_approval_native_only", "remote access approval is required for this device and is only enforced by the native remote desktop provider")
+		return
+	}
 	if in.Provider == "native" {
+		if agent.EffectiveRemoteApproval && !models.AgentVersionAtLeast(agent.Version, models.MinAgentVersionRemoteApproval) {
+			writeCodedErr(w, http.StatusConflict, "remote_approval_agent_update_required", remote.ErrAgentRemoteApprovalRequired.Error())
+			return
+		}
 		live := s.presence.ForUser(agent.ID, principal, "native")
 		for _, v := range live {
 			if v.SessionID != in.Resume && !in.Replace {
@@ -1505,7 +1661,7 @@ func (s *Server) startRemote(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		for _, v := range live {
-			s.endReplacedSession(r.Context(), v, principal)
+			s.endReplacedSession(r.Context(), v, principal, agent.EffectiveRemoteApproval)
 		}
 	}
 	opts := remote.StartOptions{
@@ -1514,6 +1670,26 @@ func (s *Server) startRemote(w http.ResponseWriter, r *http.Request) {
 		// OpenRMM's scopes do not reach inside MeshCentral: a restricted
 		// principal signs in there only with an account of their own.
 		Unrestricted: s.scopeUserID(r) == "",
+	}
+	if in.Provider == "native" {
+		opts.RequireApproval = agent.EffectiveRemoteApproval
+		opts.ApprovalTimeoutSec = models.DefaultRemoteApprovalTimeoutSec
+		if opts.RequireApproval || (effErr == nil && eff.RemoteShowTechnicianName) {
+			techName := s.principalUsername(r.Context(), principal)
+			if opts.RequireApproval {
+				opts.RequesterName = techName
+			}
+			if effErr == nil && eff.RemoteShowTechnicianName {
+				opts.ChatTechName = techName
+			}
+		}
+		if effErr == nil {
+			opts.ChatCompanyName = eff.RemoteCompanyName
+		}
+		if effErr == nil && eff.RemoteChatLogoSHA256 != "" && eff.RemoteChatLogoPNG != "" {
+			opts.ChatLogoSHA256 = eff.RemoteChatLogoSHA256
+			opts.ChatLogoPNG = eff.RemoteChatLogoPNG
+		}
 	}
 	if in.Provider == "meshcentral" {
 		meshUser, err := s.principalMeshCentralUser(r.Context(), principal)
@@ -1524,6 +1700,10 @@ func (s *Server) startRemote(w http.ResponseWriter, r *http.Request) {
 		opts.MeshUser = meshUser
 	}
 	sess, err := s.remote.Start(r.Context(), in.Provider, agent, principal, opts)
+	if errors.Is(err, remote.ErrAgentRemoteApprovalRequired) {
+		writeCodedErr(w, http.StatusConflict, "remote_approval_agent_update_required", err.Error())
+		return
+	}
 	if errors.Is(err, remote.ErrAgentEncryptionRequired) {
 		writeCodedErr(w, http.StatusConflict, "remote_agent_update_required", err.Error())
 		return
@@ -1537,6 +1717,19 @@ func (s *Server) startRemote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, sess)
+}
+
+// principalUsername returns the sanitized username for a signed-in user or
+// user-bound API token, or "" for bootstrap/unbound tokens.
+func (s *Server) principalUsername(ctx context.Context, principal string) string {
+	if principal == "" || principal == "admin" || strings.HasPrefix(principal, "api:") {
+		return ""
+	}
+	u, err := s.store.GetUserByID(ctx, principal)
+	if err != nil || u == nil {
+		return ""
+	}
+	return models.CleanRemoteDisplayName(u.Username)
 }
 
 // principalMeshCentralUser is the MeshCentral account an administrator set
@@ -1558,9 +1751,15 @@ func (s *Server) principalMeshCentralUser(ctx context.Context, principal string)
 
 // endReplacedSession closes an operator's earlier desktop session on an
 // endpoint so a new one can take its place. The old tab is told it was moved,
-// which stops it from reconnecting and taking the session back.
-func (s *Server) endReplacedSession(ctx context.Context, v remote.Viewer, principal string) {
+// which stops it from reconnecting and taking the session back. When the
+// replacement session requires end-user approval, any live guests sponsored by
+// the replaced session are disconnected immediately so they cannot remain on
+// the endpoint without an approved sponsor.
+func (s *Server) endReplacedSession(ctx context.Context, v remote.Viewer, principal string, evictGuests bool) {
 	s.presence.Remove(v.AgentID, v.SessionID)
+	if evictGuests {
+		s.sponsorLeft(v.AgentID, principal)
+	}
 	s.relay.CloseSession(v.SessionID, remote.CloseSessionReplaced, "remote_session_replaced")
 	_ = s.store.SetRemoteSessionStatus(ctx, v.SessionID, "ended")
 	detail, _ := json.Marshal(map[string]string{"session": v.SessionID, "agent": v.AgentID})
@@ -1570,38 +1769,90 @@ func (s *Server) endReplacedSession(ctx context.Context, v remote.Viewer, princi
 // ---------- jobs ----------
 
 func (s *Server) listJobs(w http.ResponseWriter, r *http.Request) {
-	agentID := r.URL.Query().Get("agent_id")
+	query := r.URL.Query()
+	agentID := query.Get("agent_id")
 	if agentID != "" && !s.requireAgent(w, r, agentID) {
 		return
 	}
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	js, err := s.store.ListJobs(r.Context(), agentID, limit)
+	status := strings.TrimSpace(query.Get("status"))
+	if status != "" && !oneOf(status,
+		models.JobAwaitingApproval,
+		models.JobPending,
+		models.JobSent,
+		models.JobRunning,
+		models.JobCompleted,
+		models.JobFailed,
+		models.JobRejected,
+	) {
+		writeErr(w, http.StatusBadRequest, "invalid job status")
+		return
+	}
+	p, errMsg := parseListQuery(r, store.DefaultJobListLimit)
+	if errMsg != "" {
+		writeErr(w, http.StatusBadRequest, errMsg)
+		return
+	}
+	groupBatches := false
+	if raw := strings.TrimSpace(query.Get("group_batches")); raw != "" {
+		switch strings.ToLower(raw) {
+		case "1", "true":
+			groupBatches = true
+		case "0", "false":
+			groupBatches = false
+		default:
+			writeErr(w, http.StatusBadRequest, "group_batches must be true or false")
+			return
+		}
+	}
+	includeCounts := true
+	if raw := strings.TrimSpace(query.Get("counts")); raw != "" {
+		switch strings.ToLower(raw) {
+		case "1", "true":
+			includeCounts = true
+		case "0", "false":
+			includeCounts = false
+		default:
+			writeErr(w, http.StatusBadRequest, "counts must be true or false")
+			return
+		}
+	}
+	res, err := s.store.ListJobsPage(r.Context(), store.JobListOptions{
+		ScopeUserID:  s.scopeUserID(r),
+		AgentID:      agentID,
+		Status:       status,
+		Query:        p.Q,
+		Limit:        p.Limit,
+		Offset:       p.Offset,
+		GroupBatches: groupBatches,
+		SkipCounts:   !includeCounts,
+	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if set, scoped, err := s.scopedAgentSet(r); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	} else if scoped {
-		f := js[:0]
-		for _, j := range js {
-			if set[j.AgentID] {
-				f = append(f, j)
-			}
-		}
-		js = f
+	resp := map[string]any{
+		"jobs":   res.Jobs,
+		"total":  res.Total,
+		"limit":  res.Limit,
+		"offset": res.Offset,
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"jobs": js})
+	if res.Counts != nil {
+		resp["counts"] = res.Counts
+	}
+	if res.NextOffset != nil {
+		resp["next_offset"] = *res.NextOffset
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		AgentID         string `json:"agent_id"`
-		Shell           string `json:"shell"`
-		Script          string `json:"script"`
-		Description     string `json:"description"`
-		RequireApproval *bool  `json:"require_approval"`
+		AgentID         string                    `json:"agent_id"`
+		Shell           string                    `json:"shell"`
+		Script          string                    `json:"script"`
+		Description     string                    `json:"description"`
+		TimeoutSec      models.OptionalTimeoutSec `json:"timeout_sec"`
+		RequireApproval *bool                     `json:"require_approval"`
 		// Variables are script variable names the job receives, as a library
 		// run's do. Only a caller who could bind them to a saved script may ask.
 		Variables []string `json:"variables"`
@@ -1610,6 +1861,7 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	timeoutSec := in.TimeoutSec.Resolve(models.DefaultJobTimeoutSec)
 	if !s.requireAgent(w, r, in.AgentID) {
 		return
 	}
@@ -1624,10 +1876,10 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		require = false
 	}
 	if len(in.Variables) > 0 {
-		s.createJobWithVariables(w, r, in.AgentID, in.Shell, in.Script, in.Description, in.Variables, require)
+		s.createJobWithVariables(w, r, in.AgentID, in.Shell, in.Script, in.Description, in.Variables, require, timeoutSec)
 		return
 	}
-	job, err := s.jobs.Propose(r.Context(), in.AgentID, in.Shell, in.Script, in.Description, actorOf(r), require)
+	job, err := s.jobs.Propose(r.Context(), in.AgentID, in.Shell, in.Script, in.Description, actorOf(r), require, timeoutSec)
 	if err != nil {
 		writeErr(w, httpStatusFor(err), err.Error())
 		return
@@ -1644,7 +1896,7 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 // for approval like any job, unless require is false: the instance allows
 // skipping approval and this caller may (mayRunUnapproved), as for a library
 // run with variables.
-func (s *Server) createJobWithVariables(w http.ResponseWriter, r *http.Request, agentID, shell, script, description string, variables []string, require bool) {
+func (s *Server) createJobWithVariables(w http.ResponseWriter, r *http.Request, agentID, shell, script, description string, variables []string, require bool, timeoutSec int) {
 	if !hasPermission(r, models.PermScriptsManage) || !hasPermission(r, models.PermScriptsVariables) {
 		writeErr(w, http.StatusForbidden, "passing script variables to a job requires scripts.manage and scripts.variables")
 		return
@@ -1657,7 +1909,7 @@ func (s *Server) createJobWithVariables(w http.ResponseWriter, r *http.Request, 
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	job, err := s.jobs.ProposeWithVariables(r.Context(), agentID, shell, script, description, actorOf(r), names, require)
+	job, err := s.jobs.ProposeWithVariables(r.Context(), agentID, shell, script, description, actorOf(r), names, require, timeoutSec)
 	if err != nil {
 		writeErr(w, httpStatusFor(err), err.Error())
 		return
@@ -1689,19 +1941,25 @@ func (s *Server) mayRunUnapproved(r *http.Request) bool {
 // it runs from one device's page.
 func (s *Server) createBulkJob(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		AgentIDs    []string       `json:"agent_ids"`
-		GroupID     string         `json:"group_id"`
-		SiteID      string         `json:"site_id"`
-		Shell       string         `json:"shell"`
-		Script      string         `json:"script"`
-		ScriptID    string         `json:"script_id"`
-		Params      map[string]any `json:"params"`
-		Description string         `json:"description"`
+		AgentIDs    []string                  `json:"agent_ids"`
+		GroupID     string                    `json:"group_id"`
+		SiteID      string                    `json:"site_id"`
+		Shell       string                    `json:"shell"`
+		Script      string                    `json:"script"`
+		ScriptID    string                    `json:"script_id"`
+		Params      map[string]any            `json:"params"`
+		Description string                    `json:"description"`
+		TimeoutSec  models.OptionalTimeoutSec `json:"timeout_sec"`
 	}
 	if err := decode(r, &in); err != nil {
+		if timeoutErr := (*models.TimeoutSecError)(nil); errors.As(err, &timeoutErr) {
+			writeErr(w, http.StatusBadRequest, timeoutErr.Error())
+			return
+		}
 		writeErr(w, http.StatusBadRequest, "invalid body")
 		return
 	}
+	timeoutSec := in.TimeoutSec.Resolve(models.DefaultJobTimeoutSec)
 	var library *models.Script
 	var params map[string]string
 	switch {
@@ -1796,9 +2054,9 @@ func (s *Server) createBulkJob(w http.ResponseWriter, r *http.Request) {
 	var batches []jobs.BatchInfo
 	var err error
 	if library != nil {
-		batches, err = s.jobs.ProposeBulkScript(r.Context(), ids, library, params, in.Description, actorOf(r))
+		batches, err = s.jobs.ProposeBulkScript(r.Context(), ids, library, params, in.Description, actorOf(r), timeoutSec)
 	} else {
-		batches, err = s.jobs.ProposeBulk(r.Context(), ids, in.Shell, in.Script, in.Description, actorOf(r))
+		batches, err = s.jobs.ProposeBulk(r.Context(), ids, in.Shell, in.Script, in.Description, actorOf(r), timeoutSec)
 	}
 	if err != nil {
 		writeErr(w, httpStatusFor(err), err.Error())
@@ -2144,8 +2402,21 @@ func (s *Server) createChatSession(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Title string `json:"title"`
 	}
-	_ = decode(r, &in)
-	sess, err := s.store.CreateChatSession(r.Context(), in.Title, actorOf(r))
+	if err := decode(r, &in); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(w, http.StatusBadRequest, "invalid chat session")
+		return
+	}
+	// New chats can start without a title. The first message names them.
+	title := strings.TrimSpace(in.Title)
+	if title != "" {
+		var err error
+		title, err = normalizeChatTitle(title)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	sess, err := s.store.CreateChatSession(r.Context(), title, actorOf(r))
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -2180,6 +2451,57 @@ func (s *Server) listChatMessages(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
 }
 
+const maxChatTitleLength = 120
+
+func normalizeChatTitle(raw string) (string, error) {
+	title := strings.TrimSpace(raw)
+	if title == "" {
+		return "", errors.New("title must not be empty")
+	}
+	// PostgreSQL text cannot hold a NUL, so the update would fail as a 500.
+	if strings.ContainsRune(title, 0) {
+		return "", errors.New("title must not contain a null character")
+	}
+	if len([]rune(title)) > maxChatTitleLength {
+		return "", fmt.Errorf("title must be at most %d characters", maxChatTitleLength)
+	}
+	return title, nil
+}
+
+func (s *Server) updateChatSession(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if !s.requireChatOwner(w, r, id) {
+		return
+	}
+	var in struct {
+		Title  *string `json:"title"`
+		Pinned *bool   `json:"pinned"`
+	}
+	if err := decode(r, &in); err != nil || (in.Title == nil && in.Pinned == nil) {
+		writeErr(w, http.StatusBadRequest, "title or pinned is required")
+		return
+	}
+	var title *string
+	if in.Title != nil {
+		normalized, err := normalizeChatTitle(*in.Title)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		title = &normalized
+	}
+	sess, err := s.store.UpdateChatSession(r.Context(), id, title, in.Pinned)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "chat session not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, sess)
+}
+
 func (s *Server) deleteChatSession(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if !s.requireChatOwner(w, r, id) {
@@ -2208,7 +2530,7 @@ func (s *Server) authorizeChat(token string) ai.AuthorizeFunc {
 		if !set[models.PermAIChatUse] {
 			return ai.ToolIdentity{}, errors.New("chat permission revoked")
 		}
-		return ai.ToolIdentity{Actor: identity.actor, ScopeUserID: identity.scopeUser, Permissions: set}, nil
+		return ai.ToolIdentity{Actor: identity.proposalActor, ScopeUserID: identity.scopeUser, Permissions: set}, nil
 	}
 }
 
@@ -2230,7 +2552,7 @@ func (s *Server) postChatMessage(w http.ResponseWriter, r *http.Request) {
 		title = string(rs[:60]) + "…"
 	}
 	_ = s.store.MaybeTitleChatSession(r.Context(), sessionID, title)
-	reply, err := s.chat.Respond(r.Context(), sessionID, in.Content, actorOf(r), s.scopeUserID(r), permissionsOf(r), s.authorizeChat(bearer(r)))
+	reply, err := s.chat.Respond(r.Context(), sessionID, in.Content, proposalActorOf(r), s.scopeUserID(r), permissionsOf(r), s.authorizeChat(bearer(r)))
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return

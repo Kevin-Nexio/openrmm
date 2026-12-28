@@ -43,23 +43,36 @@ function scheduleZone(tz) { return tz || 'UTC'; }
 
 /* --------------------------- query / mutation ----------------------------- */
 function useQuery(deps, fn, opts = {}) {
-  const [state, setState] = useState({ data: opts.initial, loading: true, error: null });
+  const pending = { data: opts.initial, loading: true, error: null };
+  const [state, setState] = useState(pending);
+  const activeDeps = useRef(deps);
   const fnRef = useRef(fn); fnRef.current = fn;
   const mounted = useRef(true);
-  const load = useCallback(async (silent) => {
-    if (!silent) setState((s) => ({ ...s, loading: s.data === undefined }));
-    try { const d = await fnRef.current(); if (mounted.current) setState({ data: d, loading: false, error: null }); }
-    catch (e) { if (mounted.current) setState((s) => ({ ...s, loading: false, error: e })); }
+  const seqRef = useRef(0);
+  const inFlightRef = useRef(false);
+  const load = useCallback(async (silent, skipIfBusy) => {
+    if (skipIfBusy && inFlightRef.current) return;
+    const seq = ++seqRef.current;
+    inFlightRef.current = true;
+    if (opts.clearOnLoad) setState(pending);
+    else if (!silent) setState((s) => ({ ...s, loading: s.data === undefined }));
+    try { const d = await fnRef.current(); if (mounted.current && seq === seqRef.current) setState({ data: d, loading: false, error: null }); }
+    catch (e) { if (mounted.current && seq === seqRef.current) setState((s) => ({ ...s, loading: false, error: e })); }
+    finally { if (seq === seqRef.current) inFlightRef.current = false; }
   }, []);
   useEffect(() => {
+    activeDeps.current = deps;
     mounted.current = true; load();
     const invalidate = opts.invalidateOn;
     const off = window.dataBus.sub((k) => { if (k === '*' || !invalidate || invalidate.includes(k)) load(true); });
-    let timer; if (opts.poll) timer = setInterval(() => load(true), opts.poll);
+    let timer; if (opts.poll) timer = setInterval(() => load(true, true), opts.poll);
     return () => { mounted.current = false; off(); if (timer) clearInterval(timer); };
     // eslint-disable-next-line
   }, deps);
-  return { ...state, refetch: () => load(true) };
+  // The new report's headers render before the effect starts its request.
+  // Hide the old rows on that render too, even if the old request succeeded.
+  const changed = opts.clearOnLoad && deps.some((d, i) => !Object.is(d, activeDeps.current[i]));
+  return { ...(changed ? pending : state), refetch: () => load(true) };
 }
 
 function useMutation(fn) {
@@ -91,7 +104,7 @@ function ToastProvider({ children }) {
           const c = note.kind === 'success' ? 'ok' : note.kind === 'error' ? 'bad' : 'run';
           const icon = note.kind === 'success' ? 'approve' : note.kind === 'error' ? 'alert' : 'info';
           return (
-            <div key={note.id} className="animate-slide-in flex gap-3 items-start rounded-xl border border-line bg-elevated/95 backdrop-blur-sm px-3.5 py-3 shadow-2xl shadow-black/40">
+            <div key={note.id} className="animate-slide-in flex gap-3 items-start rounded-xl border border-line bg-raised px-3.5 py-3 shadow-2xl shadow-black/40">
               <span className={`mt-0.5 text-${c}`}><Icon name={icon} size={17} /></span>
               <div className="min-w-0 flex-1">
                 <div className="text-[13px] font-semibold text-ink">{note.title}</div>
@@ -107,15 +120,15 @@ function ToastProvider({ children }) {
 
 /* -------------------------------- buttons --------------------------------- */
 function Button({ variant = 'secondary', size = 'md', icon, iconRight, children, className = '', loading, ...rest }) {
-  const base = 'inline-flex items-center justify-center gap-2 font-medium rounded-lg transition-all duration-150 select-none disabled:opacity-45 disabled:pointer-events-none whitespace-nowrap focus:outline-hidden focus-visible:ring-2 focus-visible:ring-brand/60';
+  const base = 'inline-flex items-center justify-center gap-2 font-medium rounded-lg transition-all duration-150 select-none disabled:opacity-45 disabled:pointer-events-none whitespace-nowrap focus:outline-hidden focus-visible:border-transparent focus-visible:ring-2 focus-visible:ring-run/70';
   const sizes = { sm: 'h-7 px-2.5 text-[12.5px]', md: 'h-9 px-3.5 text-[13px]', lg: 'h-11 px-5 text-[14px]', icon: 'h-9 w-9' };
   const variants = {
     primary: 'bg-brand text-white hover:bg-brandhi shadow-xs shadow-brand/30',
-    secondary: 'bg-elevated text-ink border border-line2 hover:border-faint hover:bg-card',
+    secondary: 'bg-raised text-ink border border-line2 hover:border-faint hover:bg-card',
     ghost: 'text-muted hover:text-ink hover:bg-elevated',
     subtle: 'bg-elevated/60 text-muted hover:text-ink hover:bg-elevated border border-line',
-    danger: 'bg-bad/15 text-bad border border-bad/30 hover:bg-bad/25',
-    success: 'bg-ok text-[#04130c] hover:brightness-110 shadow-xs shadow-ok/30 font-semibold',
+    danger: 'bg-bad/15 text-bad border border-bad/30 hover:border-bad hover:bg-bad/25',
+    success: 'bg-ok text-onok hover:brightness-110 shadow-xs shadow-ok/30 font-semibold',
   };
   return (
     <button className={cx(base, sizes[size], variants[variant], className)} {...rest}>
@@ -148,7 +161,7 @@ function StatusPill({ status, label, size = 'md', pulse }) {
   const colorMap = {
     ok: 'text-ok bg-oksoft border-ok/25', warn: 'text-warn bg-warnsoft border-warn/25',
     run: 'text-run bg-runsoft border-run/25', bad: 'text-bad bg-badsoft border-bad/25',
-    muted: 'text-faint bg-elevated border-line2',
+    muted: 'text-faint bg-raised border-line2',
   };
   return (
     <span className={cx('inline-flex items-center gap-1.5 rounded-full border font-medium whitespace-nowrap', colorMap[c], size === 'sm' ? 'px-1.5 py-0.5 text-[10.5px]' : 'px-2 py-[3px] text-[11.5px]')}>
@@ -213,23 +226,56 @@ function Tabs({ tabs, value, onChange, className = '' }) {
 }
 
 /* ------------------------------ form controls ----------------------------- */
-function Field({ label, hint, children, className = '' }) {
+// group is for a field with several controls: a label around them would press the
+// first one when someone clicks beside another.
+function Field({ label, hint, children, className = '', group = false }) {
+  const Box = group ? 'div' : 'label';
   return (
-    <label className={cx('block', className)}>
+    <Box className={cx('block', className)} {...(group ? { role: 'group', 'aria-label': label } : {})}>
       {label && <div className="text-[12px] font-medium text-muted mb-1.5">{label}</div>}
       {children}
       {hint && <div className="text-[11.5px] text-faint mt-1">{hint}</div>}
-    </label>
+    </Box>
   );
 }
-const inputCls = 'w-full h-9 rounded-lg bg-app border border-line2 px-3 text-[13px] text-ink placeholder:text-faint focus:outline-hidden focus:border-brand focus:ring-2 focus:ring-brand/25 transition';
-function Input(props) { return <input {...props} className={cx(inputCls, props.className)} />; }
-function Textarea(props) { return <textarea {...props} className={cx('w-full rounded-lg bg-app border border-line2 px-3 py-2 text-[13px] text-ink placeholder:text-faint focus:outline-hidden focus:border-brand focus:ring-2 focus:ring-brand/25 transition resize-none', props.className)} />; }
-function Select({ children, ...props }) {
+const inputCoreCls = 'w-full rounded-lg bg-app border text-ink placeholder:text-faint focus:outline-hidden focus:border-transparent focus:ring-2 transition';
+const inputBaseCls = `${inputCoreCls} h-9 px-3 text-[13px]`;
+const inputCls = `${inputBaseCls} border-line2 focus:ring-run/70`;
+// Swap out border-line2 and focus:ring-run/70 when aria-invalid is true: in
+// Tailwind 4 .border-bad and .focus\:ring-bad\/70 emit before them and lose the
+// cascade when both classes sit on the same input.
+function Input(props) {
+  const invalid = props['aria-invalid'] === true || props['aria-invalid'] === 'true';
+  return <input {...props} className={cx(inputBaseCls, invalid ? 'border-bad focus:ring-bad/70' : 'border-line2 focus:ring-run/70', props.className)} />;
+}
+// JobTimeoutField is the time limit a job or task gets on the device, in
+// seconds, with the limit spelled out beside it. An invalid value is marked and
+// its form keeps the submit button off (jobTimeoutValid) instead of sending it.
+function JobTimeoutField({ value, onChange, className }) {
+  const ok = jobTimeoutValid(value);
+  return (
+    <Field label={t('jobs.timeoutLabel')} hint={t('jobs.timeoutHint')} className={className}>
+      <div className="flex items-center gap-2">
+        <Input type="number" min="5" max="86400" step="1" aria-label={t('jobs.timeoutLabel')} aria-invalid={!ok} value={value} onChange={(e) => onChange(e.target.value)} className={cx('w-32', !ok && 'border-bad')} />
+        {ok && <span className="text-[12px] text-faint tabular">{fmtDuration(Number(value))}</span>}
+      </div>
+    </Field>
+  );
+}
+function Textarea(props) { return <textarea {...props} className={cx('w-full rounded-lg bg-app border border-line2 px-3 py-2 text-[13px] text-ink placeholder:text-faint focus:outline-hidden focus:border-transparent focus:ring-2 focus:ring-run/70 transition resize-none', props.className)} />; }
+// Swap out the default size/padding/font utilities when compact is set: in
+// Tailwind 4 .h-9 and .text-[13px] emit after .h-8 and .text-[12px] and would
+// otherwise win the cascade.
+function Select({ children, compact, className, ...props }) {
   return (
     <div className="relative">
-      <select {...props} className={cx(inputCls, 'appearance-none pr-8 cursor-pointer', props.className)}>{children}</select>
-      <Icon name="chevdown" size={14} className="absolute right-2.5 top-1/2 -translate-y-1/2 text-faint pointer-events-none" />
+      <select {...props} className={cx(
+        inputCoreCls,
+        compact ? 'h-8 pl-2.5 pr-7 text-[12px]' : 'h-9 px-3 pr-8 text-[13px]',
+        'border-line2 focus:ring-run/70 appearance-none cursor-pointer',
+        className,
+      )}>{children}</select>
+      <Icon name="chevdown" size={14} className={cx('absolute top-1/2 -translate-y-1/2 text-faint pointer-events-none', compact ? 'right-2' : 'right-2.5')} />
     </div>
   );
 }
@@ -291,7 +337,7 @@ function Combobox({ value, onChange, options = [], placeholder = t('ui.select'),
       </button>
       <Icon name="chevdown" size={14} className="absolute right-2.5 top-1/2 -translate-y-1/2 text-faint pointer-events-none" />
       {open && (
-        <div className="absolute z-30 mt-1 w-full rounded-lg bg-elevated border border-line shadow-xl overflow-hidden">
+        <div className="absolute z-30 mt-1 w-full rounded-lg bg-raised border border-line shadow-xl overflow-hidden">
           <div className="p-1.5 border-b border-line">
             <div className="relative">
               <Icon name="search" size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-faint" />
@@ -309,7 +355,7 @@ function Combobox({ value, onChange, options = [], placeholder = t('ui.select'),
             {groups.length === 0 && !canCreate && <div className="px-3 py-2 text-[12px] text-faint">{t('ui.noMatches')}</div>}
             {canCreate && (
               <button type="button" onClick={() => pick(typed)}
-                className="w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2 text-brandhi hover:bg-app transition">
+                className="w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2 text-brandhi hover:bg-app [.light_&]:hover:bg-elevated transition">
                 <Icon name="plus" size={14} className="shrink-0" />
                 <span className="truncate">{t('ui.createNamed', { name: typed })}</span>
               </button>
@@ -320,7 +366,7 @@ function Combobox({ value, onChange, options = [], placeholder = t('ui.select'),
                 {g.name && <div className="px-3 pt-1.5 pb-0.5 text-[10.5px] font-semibold uppercase tracking-wide text-faint">{g.name}</div>}
                 {g.items.map((o) => (
                   <button key={o.value} type="button" onClick={() => pick(o.value)}
-                    className={cx('w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2 hover:bg-app transition', o.value === value ? 'text-brandhi' : 'text-ink')}>
+                    className={cx('w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2 hover:bg-app [.light_&]:hover:bg-elevated transition', o.value === value ? 'text-brandhi' : 'text-ink')}>
                     <span className="truncate flex-1">{o.label}</span>
                     {o.value === value && <Icon name="check" size={14} className="text-brandhi shrink-0" />}
                   </button>
@@ -349,11 +395,11 @@ function Avatar({ name, size = 28 }) {
   return <span className={cx('inline-flex items-center justify-center rounded-full font-semibold text-white shrink-0', `avatar-${size}`, `avatar-tone-${tone}`)}>{initials}</span>;
 }
 function RoleBadge({ role }) {
-  const map = { admin: 'text-brandhi bg-brandsoft border-brand/30', tech: 'text-run bg-runsoft border-run/25', readonly: 'text-faint bg-elevated border-line2' };
+  const map = { admin: 'text-brandhi bg-brandsoft border-brand/30', tech: 'text-run bg-runsoft border-run/25', readonly: 'text-faint bg-raised border-line2' };
   const builtin = role === 'admin' || role === 'tech' || role === 'readonly';
   return <span className={cx('inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10.5px] font-semibold uppercase tracking-wide', map[role] || map.readonly)}>{builtin ? t('role.' + role) : role}</span>;
 }
-function Kbd({ children }) { return <kbd className="inline-flex items-center h-5 px-1.5 rounded-sm border border-line2 bg-elevated text-[10.5px] text-muted font-sans">{children}</kbd>; }
+function Kbd({ children }) { return <kbd className="inline-flex items-center h-5 px-1.5 rounded-sm border border-line2 bg-raised text-[10.5px] text-muted font-sans">{children}</kbd>; }
 
 function Skeleton({ className = '' }) { return <div className={cx('relative overflow-hidden rounded-md bg-elevated', className)}><div className="absolute inset-0 -translate-x-full animate-[shimmer_1.4s_infinite] bg-gradient-to-r from-transparent via-white/[0.04] to-transparent" /></div>; }
 
@@ -379,7 +425,7 @@ class ErrorBoundary extends React.Component {
 function EmptyState({ icon = 'info', title, msg, action }) {
   return (
     <div className="flex flex-col items-center justify-center text-center py-16 px-6">
-      <div className="h-12 w-12 rounded-2xl bg-elevated border border-line flex items-center justify-center text-faint mb-3.5"><Icon name={icon} size={22} /></div>
+      <div className="h-12 w-12 rounded-2xl bg-raised border border-line flex items-center justify-center text-faint mb-3.5"><Icon name={icon} size={22} /></div>
       <div className="text-[14px] font-semibold text-ink">{title}</div>
       {msg && <div className="text-[13px] text-muted mt-1 max-w-sm">{msg}</div>}
       {action && <div className="mt-4">{action}</div>}
@@ -387,11 +433,16 @@ function EmptyState({ icon = 'info', title, msg, action }) {
   );
 }
 
-function Tip({ children, label }) {
+// Tip labels its child on hover, centred above it. The hidden label still takes
+// up room, so a control at the top right of the screen uses place="bottom-end":
+// centred above, the label would leave the window at the top and widen a phone's
+// page past its right edge.
+function Tip({ children, label, place = 'top' }) {
   return (
     <span className="relative group inline-flex">
       {children}
-      <span className="pointer-events-none absolute bottom-full left-1/2 -translate-x-1/2 mb-1.5 whitespace-nowrap rounded-md bg-elevated border border-line2 px-2 py-1 text-[11px] text-ink opacity-0 group-hover:opacity-100 transition-opacity z-50 shadow-lg">{label}</span>
+      <span className={cx('pointer-events-none absolute whitespace-nowrap rounded-md bg-raised border border-line2 px-2 py-1 text-[11px] text-ink opacity-0 group-hover:opacity-100 transition-opacity z-50 shadow-lg',
+        place === 'bottom-end' ? 'top-full right-0 mt-1.5' : 'bottom-full left-1/2 -translate-x-1/2 mb-1.5')}>{label}</span>
     </span>
   );
 }
@@ -484,6 +535,15 @@ function tokenizeLine(line, shell) {
   return nodes;
 }
 
+// CodeBlock, CodeEditor and OutputBlock are dark in both themes, so a line
+// inside one takes the dark palette's line colour: border-line follows the
+// theme and is near-white on them in the light one. Only their outer edge,
+// which sits against the page, follows the theme.
+const CODE_SURFACE_LINE = 'border-[#24262f]';
+// Status text inside them takes the dark palette's colours for the same
+// reason: the light theme's are darker, for contrast on white, and dim here.
+const CODE_SURFACE_TEXT = { ok: 'text-[#34d399]', warn: 'text-[#fbbf24]', bad: 'text-[#f87171]' };
+
 // wrap soft-wraps long lines instead of scrolling them sideways. Off by default:
 // a script is easier to read when its indentation is literal and a long line is
 // visibly long. It is for the one-line commands an operator has to read and copy
@@ -494,11 +554,11 @@ function CodeBlock({ code = '', shell = 'bash', maxHeight = 320, showCopy = true
   return (
     <div className="rounded-xl border border-line2 bg-[#0a0b0e] overflow-hidden">
       {(label || dryRun || showCopy) && (
-        <div className="flex items-center justify-between px-3 h-9 border-b border-line bg-elevated/40">
+        <div className={cx('flex items-center justify-between px-3 h-9 border-b bg-elevated/40', CODE_SURFACE_LINE)}>
           <div className="flex items-center gap-2 min-w-0">
             <Icon name="terminal" size={13} className="text-faint" />
             <span className="text-[11.5px] text-muted font-medium">{label || shell}</span>
-            {dryRun && <span className="inline-flex items-center gap-1 rounded-md bg-warnsoft border border-warn/25 text-warn px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide whitespace-nowrap"><Icon name="eye" size={11} />{t('ui.dryRun')}</span>}
+            {dryRun && <span className={cx('inline-flex items-center gap-1 rounded-md bg-warnsoft border border-transparent px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide whitespace-nowrap', CODE_SURFACE_TEXT.warn)}><Icon name="eye" size={11} />{t('ui.dryRun')}</span>}
           </div>
           {showCopy && <CopyButton value={code} variant="ghost" size="sm" />}
         </div>
@@ -526,8 +586,8 @@ function CodeEditor({ value, onChange, shell = 'bash', minHeight = 200, placehol
   const preRef = useRef(null);
   const sync = (e) => { if (preRef.current) { preRef.current.scrollTop = e.target.scrollTop; preRef.current.scrollLeft = e.target.scrollLeft; } };
   return (
-    <div className="rounded-xl border border-line2 bg-[#0a0b0e] overflow-hidden focus-within:border-brand focus-within:ring-2 focus-within:ring-brand/25 transition">
-      <div className="flex items-center gap-2 px-3 h-8 border-b border-line bg-elevated/40">
+    <div className="rounded-xl border border-line2 bg-[#0a0b0e] overflow-hidden focus-within:border-transparent focus-within:ring-2 focus-within:ring-run/70 transition">
+      <div className={cx('flex items-center gap-2 px-3 h-8 border-b bg-elevated/40', CODE_SURFACE_LINE)}>
         <Icon name="terminal" size={12} className="text-faint" />
         <span className="text-[11px] text-muted font-medium">{shell}</span>
         <span className="ml-auto text-[10.5px] text-faint">{lines.length} lines</span>
@@ -548,13 +608,13 @@ function OutputBlock({ stdout, stderr, exitCode }) {
   const has = stdout || stderr;
   return (
     <div className="rounded-xl border border-line2 bg-[#0a0b0e] overflow-hidden">
-      <div className="flex items-center justify-between px-3 h-8 border-b border-line bg-elevated/40">
+      <div className={cx('flex items-center justify-between px-3 h-8 border-b bg-elevated/40', CODE_SURFACE_LINE)}>
         <span className="text-[11.5px] text-muted font-medium flex items-center gap-1.5"><Icon name="terminal" size={12} />{t('ui.output')}</span>
-        {exitCode != null && <span className={cx('text-[11px] font-semibold mono', exitCode === 0 ? 'text-ok' : 'text-bad')}>exit {exitCode}</span>}
+        {exitCode != null && <span className={cx('text-[11px] font-semibold mono', exitCode === 0 ? CODE_SURFACE_TEXT.ok : CODE_SURFACE_TEXT.bad)}>exit {exitCode}</span>}
       </div>
       <div className="p-3 mono text-[12px] leading-relaxed max-h-64 overflow-auto scroll-area whitespace-pre-wrap">
         {stdout && <div className="text-[#c8d0e0]">{stdout}</div>}
-        {stderr && <div className="text-bad mt-1">{stderr}</div>}
+        {stderr && <div className={cx('mt-1', CODE_SURFACE_TEXT.bad)}>{stderr}</div>}
         {!has && <div className="text-faint">{t('ui.noOutput')}</div>}
       </div>
     </div>
@@ -705,9 +765,82 @@ function ConfirmDialog({ open, onClose, onConfirm, title, body, confirmLabel = t
   );
 }
 
+/* ------------------------------ list paging ------------------------------- */
+// Shared pagination controls across operator lists, matching Reports and
+// Patches: 50, 100 (default), 250 or 500 items per page, remembered per list in
+// localStorage. Tampered or unexpected values always fall back to 100.
+const LIST_PAGE_SIZES = [50, 100, 250, 500];
+const MIN_LIST_PAGE_SIZE = LIST_PAGE_SIZES[0];
+function shouldShowListPager(info) {
+  return !!info && (info.total > MIN_LIST_PAGE_SIZE || info.pageCount > 1 || info.current > 0);
+}
+function readListPageSize(key) {
+  try {
+    const n = Number(localStorage.getItem(key));
+    return LIST_PAGE_SIZES.includes(n) ? n : 100;
+  } catch (e) {
+    return 100;
+  }
+}
+function saveListPageSize(key, n) {
+  const size = LIST_PAGE_SIZES.includes(Number(n)) ? Number(n) : 100;
+  try { localStorage.setItem(key, String(size)); } catch (e) {}
+  return size;
+}
+function pageMeta(total, page, pageSize) {
+  const size = LIST_PAGE_SIZES.includes(Number(pageSize)) ? Number(pageSize) : 100;
+  const count = Math.max(0, Math.floor(Number(total) || 0));
+  const pageCount = Math.max(1, Math.ceil(count / size));
+  const current = Math.min(Math.max(0, Math.floor(Number(page) || 0)), pageCount - 1);
+  const first = count ? current * size + 1 : 0;
+  const last = Math.min(count, (current + 1) * size);
+  return { total: count, first, last, current, pageCount, pageSize: size };
+}
+function pageList(items, page, pageSize) {
+  const list = Array.isArray(items) ? items : [];
+  const meta = pageMeta(list.length, page, pageSize);
+  return {
+    ...meta,
+    items: list.slice(meta.current * meta.pageSize, (meta.current + 1) * meta.pageSize),
+  };
+}
+function useListPaging(storageKey, resetKey) {
+  const [pageSize, setPageSize] = useState(() => readListPageSize(storageKey));
+  const key = String(resetKey ?? '') + '\n' + pageSize;
+  const [paging, setPaging] = useState({ key, page: 0 });
+  // Forget the old page synchronously when filters, search, tab or page size
+  // change, so returning to an earlier filter always opens at page 1.
+  if (paging.key !== key) setPaging({ key, page: 0 });
+  const page = paging.key === key ? paging.page : 0;
+  const setPage = (next) => setPaging({ key, page: Math.max(0, Math.floor(Number(next) || 0)) });
+  const onPageSize = (n) => setPageSize(saveListPageSize(storageKey, n));
+  return { page, pageSize, setPage, onPageSize };
+}
+function ListPager({ name, pageSize, onPageSize, info, onPage, standalone = false }) {
+  if (!shouldShowListPager(info)) return null;
+  const bar = (
+    <div data-pager={name} className={cx('flex flex-wrap items-center justify-between gap-3 px-4 min-h-11 py-1.5', !standalone && 'border-t border-line')}>
+      <div className="flex items-center gap-2 text-[12px] text-muted">
+        <span>{t('rep.rowsPerPage')}</span>
+        <Select aria-label={t('rep.rowsPerPage')} value={String(pageSize)} onChange={(e) => onPageSize(Number(e.target.value))} className="h-7 w-[84px] text-[12px]">
+          {LIST_PAGE_SIZES.map((n) => <option key={n} value={String(n)}>{n}</option>)}
+        </Select>
+        <span className="text-faint tabular">{t('rep.showing', { range: `${info.first}–${info.last}`, total: info.total })}</span>
+      </div>
+      <div className="flex items-center gap-1.5 text-[12px] text-muted">
+        <Button size="icon" variant="ghost" icon="chevleft" disabled={info.current === 0} onClick={() => onPage(info.current - 1)} title={t('rep.prevPage')} />
+        <span className="tabular px-1">{t('audit.pageOf', { page: info.current + 1, pages: info.pageCount })}</span>
+        <Button size="icon" variant="ghost" icon="chevright" disabled={info.current >= info.pageCount - 1} onClick={() => onPage(info.current + 1)} title={t('rep.nextPage')} />
+      </div>
+    </div>
+  );
+  return standalone ? <Card className="mt-4 overflow-hidden">{bar}</Card> : bar;
+}
+
 Object.assign(window, {
   cx, timeAgo, fmtTime, fmtClock, minuteToHHMM, browserTimezone, scheduleZone, TimezoneSelect, useQuery, useMutation, useToast, ToastProvider,
-  Button, Spinner, StatusPill, STATUS_META, statusLabel, Card, Drawer, Modal, Tabs, Field, Input, Textarea, Select, Combobox, Toggle, inputCls,
+  Button, Spinner, StatusPill, STATUS_META, statusLabel, Card, Drawer, Modal, Tabs, Field, Input, JobTimeoutField, Textarea, Select, Combobox, Toggle, inputCls,
   Avatar, RoleBadge, Kbd, Skeleton, EmptyState, ErrorBoundary, Tip, CopyButton, CodeBlock, CodeEditor, OutputBlock, Sparkline, ConfirmDialog, FormDialog,
   csvEscape, toCSV, downloadText,
+  LIST_PAGE_SIZES, MIN_LIST_PAGE_SIZE, shouldShowListPager, readListPageSize, saveListPageSize, pageMeta, pageList, useListPaging, ListPager,
 });

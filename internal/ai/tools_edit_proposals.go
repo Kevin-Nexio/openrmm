@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/p1ngu/rmm/internal/autonomy"
@@ -58,6 +59,17 @@ var assignmentItems = `{"type":"object","properties":{
 	"os":{"type":"string","enum":["","windows","macos","linux"]},
 	"role":{"type":"string","enum":["","workstation","server"]}
 },"additionalProperties":false}`
+var exceptionItems = `{"type":"object","properties":{
+	"scope_type":{"type":"string","enum":["client","site","group","agent"],"description":"group is a department, agent a device"},
+	"scope_id":{"type":"string"}
+},"required":["scope_type","scope_id"],"additionalProperties":false}`
+
+// exceptionProps are the exceptions a policy or patch policy edit can add and
+// take back.
+var exceptionProps = `"exclude_devices":{"type":"array","maxItems":50,"items":{"type":"string"},"description":"device ids to leave out"},
+		"include_devices":{"type":"array","maxItems":50,"items":{"type":"string"},"description":"excluded device ids to take back"},
+		"exclude_scopes":{"type":"array","maxItems":50,"description":"clients, sites, departments or devices to leave out; a client, site or department covers every device in it, including devices that join later","items":` + exceptionItems + `},
+		"include_scopes":{"type":"array","maxItems":50,"description":"exceptions to take back","items":` + exceptionItems + `}`
 
 func editToolDef(name, what, fields, extra string) Tool {
 	props := `"id":{"type":"string","description":"the ` + what + ` to change"},
@@ -83,7 +95,7 @@ var editToolDefs = []Tool{
 	}},
 	{Type: "function", Function: FunctionDef{
 		Name:        "get_editable_object",
-		Description: "Read what an edit proposal can change of a library script, check, task, policy or patch policy: its editable fields, where a check or task applies (attachments as policy:<id> or agent:<id>), and a policy's assignments and excluded devices, with names. Base propose_*_edit on this.",
+		Description: "Read what an edit proposal can change of a library script, check, task, policy or patch policy: its editable fields, where a check or task applies (attachments as policy:<id> or agent:<id>), and a policy's assignments and exceptions (exclusions are device ids, excluded_scopes clients, sites and departments), with names. Base propose_*_edit on this.",
 		Parameters: json.RawMessage(`{"type":"object","properties":{
 			"kind":{"type":"string","enum":["script","check","task","policy","patch_policy"]},
 			"id":{"type":"string"}
@@ -93,19 +105,17 @@ var editToolDefs = []Tool{
 	editToolDef("propose_check_edit", "check", "name, config, warn_threshold, err_threshold, interval_sec, failure_count, recovery_count, hysteresis, cooldown_sec, timeout_sec, timeout_policy (count or ignore), enabled",
 		`"attach":{"type":"array","maxItems":50,"description":"policies or devices to apply it to as well","items":`+attachmentItems+`},
 		"detach":{"type":"array","maxItems":50,"description":"policies or devices to take it off","items":`+attachmentItems+`}`),
-	editToolDef("propose_task_edit", "scheduled task", "name, script_id, shell, script, schedule_kind, interval_sec, run_at_minute, days_of_week, run_at_minutes, timezone, enabled",
+	editToolDef("propose_task_edit", "scheduled task", "name, script_id, shell, script, schedule_kind, interval_sec, run_at_minute, days_of_week, run_at_minutes, timezone, timeout_sec, enabled, trigger_check_ids, trigger_on_warning, trigger_cooldown_sec, trigger_max_runs",
 		`"attach":{"type":"array","maxItems":50,"items":`+attachmentItems+`},
 		"detach":{"type":"array","maxItems":50,"items":`+attachmentItems+`}`),
 	editToolDef("propose_policy_edit", "policy", "name, description, and enabled only to switch it off (switching it on goes through its activation review)",
 		`"add_assignments":{"type":"array","maxItems":50,"items":`+assignmentItems+`},
 		"remove_assignments":{"type":"array","maxItems":50,"items":`+assignmentItems+`},
-		"exclude_devices":{"type":"array","maxItems":50,"items":{"type":"string"},"description":"device ids to leave out"},
-		"include_devices":{"type":"array","maxItems":50,"items":{"type":"string"},"description":"excluded device ids to take back"}`),
+		`+exceptionProps),
 	editToolDef("propose_patch_policy_edit", "patch policy", "name, enabled, auto_approve, auto_approve_age_days, exclusions, window_days, window_start_min, window_end_min, timezone, reboot",
 		`"add_assignments":{"type":"array","maxItems":50,"items":`+assignmentItems+`},
 		"remove_assignments":{"type":"array","maxItems":50,"items":`+assignmentItems+`},
-		"exclude_devices":{"type":"array","maxItems":50,"items":{"type":"string"}},
-		"include_devices":{"type":"array","maxItems":50,"items":{"type":"string"}}`),
+		`+exceptionProps),
 }
 
 // editToolPermission is the static permission of the edit tools; the object
@@ -201,6 +211,21 @@ func (tc ToolContext) editTarget(ctx context.Context, kind, id string, manage bo
 			return nil, fmt.Errorf("%s %s not found", kind, id)
 		}
 	case models.EditCheck, models.EditTask:
+		if kind == models.EditTask {
+			if sk, _ := t.Object["schedule_kind"].(string); sk == models.ScheduleCheckFailure {
+				visible, manageable, err := tc.taskTriggerAccess(ctx, id)
+				if err != nil {
+					return nil, err
+				}
+				if !visible {
+					return nil, fmt.Errorf("%s %s not found", kind, id)
+				}
+				if manage && !manageable {
+					return nil, errors.New("it applies outside the user's scope or through a policy; only an unrestricted administrator may change it")
+				}
+				return t, nil
+			}
+		}
 		visible, all := false, true
 		for _, k := range t.View.Attachments {
 			agentID, isAgent := strings.CutPrefix(k, "agent:")
@@ -258,6 +283,20 @@ func getEditableObject(ctx context.Context, tc ToolContext, args json.RawMessage
 		return nil, err
 	}
 	view := t.View
+	if tc.ScopeUserID != "" && in.Kind == models.EditTask {
+		if ids, ok := t.View.Fields["trigger_check_ids"].([]string); ok && len(ids) > 0 {
+			kept, err := tc.visibleTriggerCheckIDs(ctx, ids)
+			if err != nil {
+				return nil, err
+			}
+			fields := make(map[string]any, len(t.View.Fields))
+			for k, v := range t.View.Fields {
+				fields[k] = v
+			}
+			fields["trigger_check_ids"] = kept
+			view.Fields = fields
+		}
+	}
 	if tc.ScopeUserID != "" && (in.Kind == models.EditPolicy || in.Kind == models.EditPatchPolicy) {
 		// Keep EditTarget canonical for review hashes. Only project the read
 		// result, using the same scope intersection as the REST reviews.
@@ -275,6 +314,16 @@ func getEditableObject(ctx context.Context, tc ToolContext, args json.RawMessage
 		for _, id := range t.View.Exclusions {
 			if tc.allows(ctx, id) {
 				view.Exclusions = append(view.Exclusions, id)
+			}
+		}
+		view.ExcludedScopes = nil
+		for _, e := range t.View.ExcludedScopes {
+			ok, err := tc.Store.ExceptionVisibleToUser(ctx, tc.ScopeUserID, e)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				view.ExcludedScopes = append(view.ExcludedScopes, e)
 			}
 		}
 	}
@@ -331,12 +380,85 @@ func proposeEdit(ctx context.Context, tc ToolContext, kind string, args json.Raw
 			return nil, errors.New("only an unrestricted administrator may attach to a policy")
 		}
 	}
+	// A scope to leave out must exist, so the model corrects a wrong id now
+	// instead of the person finding out when the edit is applied.
+	for _, e := range in.ExcludeScopes {
+		ok, err := tc.Store.ScopeExists(ctx, e.ScopeType, e.ScopeID)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, fmt.Errorf("exclude_scopes: scope not found: %s %s", e.ScopeType, e.ScopeID)
+		}
+	}
+	if kind == models.EditCheck && len(in.Attach) > 0 {
+		linkedTasks, err := tc.Store.CheckTriggerTasks(ctx, in.ID)
+		if err != nil {
+			return nil, err
+		}
+		if len(linkedTasks) > 0 {
+			if !tc.hasPermission(models.PermTasksManage) {
+				return nil, fmt.Errorf("missing permission: %s", models.PermTasksManage)
+			}
+			for _, lt := range linkedTasks {
+				_, manageable, err := tc.taskTriggerAccess(ctx, lt.ID)
+				if err != nil {
+					return nil, err
+				}
+				if !manageable {
+					return nil, errors.New("a task linked to this check applies outside the user's scope or through a policy; only an unrestricted administrator may expand it")
+				}
+			}
+		}
+	}
+	if kind == models.EditTask {
+		resultingKind, _ := t.Object["schedule_kind"].(string)
+		if rawKind, ok := in.Fields["schedule_kind"]; ok {
+			var k string
+			if json.Unmarshal(rawKind, &k) == nil {
+				resultingKind = k
+			}
+		}
+		if resultingKind == models.ScheduleCheckFailure {
+			if len(in.Attach) > 0 {
+				return nil, errors.New("a task that runs on check failure has no targets of its own; it runs where its checks fail")
+			}
+			if raw, ok := in.Fields["trigger_check_ids"]; ok {
+				var triggerIDs []string
+				if err := json.Unmarshal(raw, &triggerIDs); err != nil {
+					return nil, fmt.Errorf("trigger_check_ids: %w", err)
+				}
+				if err := tc.requireTriggerChecks(ctx, triggerIDs); err != nil {
+					return nil, err
+				}
+			} else if len(in.Fields) > 0 && !tc.hasPermission(models.PermChecksView) {
+				return nil, fmt.Errorf("missing permission: %s", models.PermChecksView)
+			}
+		}
+	}
 	p, err := tc.Store.CreateEditProposal(ctx, &models.EditProposal{
 		Kind: kind, TargetID: in.ID, BaseHash: t.View.Hash(), Changes: changes, Reason: in.Reason, ProposedBy: tc.proposalActor(),
 	})
 	if err != nil {
 		return nil, err
 	}
+	editedFields := make([]string, 0, len(in.Fields))
+	for k := range in.Fields {
+		editedFields = append(editedFields, k)
+	}
+	sort.Strings(editedFields)
+	detail := map[string]any{"name": t.Name, "target_id": in.ID, "fields": editedFields}
+	for key, n := range map[string]int{
+		"attach": len(in.Attach), "detach": len(in.Detach),
+		"add_assignments": len(in.AddAssignments), "remove_assignments": len(in.RemoveAssignments),
+		"exclude_devices": len(in.ExcludeDevices), "include_devices": len(in.IncludeDevices),
+		"exclude_scopes": len(in.ExcludeScopes), "include_scopes": len(in.IncludeScopes),
+	} {
+		if n > 0 {
+			detail[key] = n
+		}
+	}
+	tc.auditProposal(ctx, tc.Store, kind+".edit.propose", p.ID, detail)
 	return map[string]any{"proposal_id": p.ID, "kind": kind, "target_id": in.ID, "name": t.Name, "status": models.EditPending, "message": editProposalNotice}, nil
 }
 
@@ -378,6 +500,11 @@ func validateEditedObject(kind string, object map[string]any, fields map[string]
 		var t models.Task
 		if err := decode(&t); err != nil {
 			return err
+		}
+		if _, set := fields["timeout_sec"]; set {
+			if err := models.ValidateJobTimeout(t.TimeoutSec); err != nil {
+				return err
+			}
 		}
 		if t.ScheduleKind == "" {
 			t.ScheduleKind = models.ScheduleInterval

@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
 import { transformSync } from 'esbuild';
+import { scopeGlobals } from './scope-tree-helpers.mjs';
 
 // Deploy to many runs either typed text or a saved library script. A saved
 // script runs by id on every device, with its parameters and script variables,
@@ -23,9 +24,10 @@ const fleet = [{ id: 'dev-1', hostname: 'PC-01', status: 'online', os: 'windows'
 function harness({ perms } = {}) {
   const states = [], calls = []; let cursor = 0, tree;
   const sandbox = {
+    ...scopeGlobals(),
     React: { createElement(type, props, ...children) { return typeof type === 'function' ? type({ ...props, children }) : { type, props: props || {}, children }; }, Fragment: 'Fragment' },
     useState(initial) { const i = cursor++; if (!(i in states)) states[i] = typeof initial === 'function' ? initial() : initial; return [states[i], (v) => { states[i] = typeof v === 'function' ? v(states[i]) : v; }]; },
-    useEffect() {},
+    useEffect() {}, useMemo: (fn) => fn(),
     useAuth: () => ({ can: (p) => !perms || perms.includes(p) }),
     useToast: () => ({ success() {}, error(...a) { calls.push({ name: 'toast.error', args: a }); } }),
     useQuery: (key) => ({ data: key[0] === 'scripts-pick' ? { scripts } : { groups: [] } }),
@@ -33,7 +35,8 @@ function harness({ perms } = {}) {
     tn: (key, n) => key + ':' + n,
     cx: (...v) => v.filter(Boolean).join(' '),
     api: { async createBulkJob(body) { calls.push({ name: 'createBulkJob', body: JSON.parse(JSON.stringify(body)) }); return { count: 2, companies: 1 }; } },
-    ...Object.fromEntries(['Modal', 'Field', 'Select', 'Input', 'Button', 'Icon', 'OsIcon', 'CodeEditor', 'CodeBlock', 'Combobox'].map((n) => [n, n])),
+    jobTimeoutValid: () => true,
+    ...Object.fromEntries(['Modal', 'Field', 'Select', 'Input', 'Button', 'Icon', 'OsIcon', 'CodeEditor', 'CodeBlock', 'Combobox', 'JobTimeoutField'].map((n) => [n, n])),
   };
   vm.createContext(sandbox);
   vm.runInContext(transformSync(source, { loader: 'jsx' }).code, sandbox);
@@ -44,7 +47,7 @@ function harness({ perms } = {}) {
   render();
   const ui = {
     calls, find, render,
-    selectAll() { find((n) => n.type === 'input' && n.props.type === 'checkbox').forEach((c) => c.props.onChange()); render(); },
+    selectAll() { find((n) => n.type === 'ScopeTree')[0].props.onChange(['agent:dev-1', 'agent:dev-2']); render(); },
     source(v) { find((n) => n.type === 'button' && n.props['aria-pressed'] !== undefined && n.children.flat(Infinity).includes('deploy.source.' + v))[0].props.onClick(); render(); },
     picker() { return find((n) => n.type === 'Combobox' && n.props.placeholder === 'deploy.pickScript')[0]; },
     pick(id) { ui.picker().props.onChange(id); render(); },
@@ -55,6 +58,18 @@ function harness({ perms } = {}) {
   };
   return ui;
 }
+
+test('the devices are chosen in the tree of clients and sites, and one that is gone is left out', async () => {
+  const ui = harness();
+  const tree = () => ui.find((n) => n.type === 'ScopeTree')[0].props;
+  assert.equal(tree().cascade, true, 'a client stands for its devices');
+  assert.deepEqual([...tree().org.index.nodes.values()].filter((n) => tree().pickable(n)).map((n) => n.id), ['dev-1', 'dev-2']);
+  assert.equal(tree().org.index.nodes.get('agent:dev-1').parent.name, 'HQ');
+  ui.find((n) => n.type === 'CodeEditor')[0].props.onChange('echo hi');
+  tree().onChange(['agent:dev-2', 'agent:removed']); ui.render();
+  await ui.submit();
+  assert.deepEqual(ui.calls.find((c) => c.name === 'createBulkJob').body.agent_ids, ['dev-2']);
+});
 
 test('typed text is still sent as before', async () => {
   const ui = harness();

@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
 import { transformSync } from 'esbuild';
+import { scopeGlobals } from './scope-tree-helpers.mjs';
 
 // What AI Chat or MCP proposes is reviewed in the console: a badge, an Approve
 // button, and nothing that would use the proposal before it is approved.
@@ -16,6 +17,7 @@ const variables = [
 function harness(code, component, props, permissions = null) {
   const states = []; const calls = []; let cursor = 0; let tree;
   const sandbox = {
+    ...scopeGlobals(),
     React: { createElement(type, p, ...children) { return typeof type === 'function' ? type({ ...p, children }) : { type, props: p || {}, children }; } },
     useState(initial) { const i = cursor++; if (!(i in states)) states[i] = typeof initial === 'function' ? initial() : initial; return [states[i], (v) => { states[i] = typeof v === 'function' ? v(states[i]) : v; }]; },
     useEffect() {}, useToast: () => ({ success() {}, error() {}, info() {} }), useAuth: () => ({ can: (permission) => permissions === null || permissions.includes(permission) }), useDeviceMap: () => ({}),

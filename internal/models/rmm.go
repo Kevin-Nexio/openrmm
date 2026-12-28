@@ -2,6 +2,7 @@ package models
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/p1ngu/rmm/internal/protocol"
@@ -63,6 +64,26 @@ const (
 	ScheduleInterval = "interval"
 	ScheduleDaily    = "daily"
 	ScheduleWeekly   = "weekly"
+	// ScheduleCheckFailure has no schedule and no targets: the task runs on
+	// the device whose linked check failed (TriggerCheckIDs).
+	ScheduleCheckFailure = "on_check_failure"
+)
+
+// Limits of a task that runs on check failure.
+const (
+	DefaultTriggerCooldownSec = 900
+	MinTriggerCooldownSec     = 60
+	MaxTriggerCooldownSec     = 86400
+	DefaultTriggerMaxRuns     = 3
+	MaxTriggerMaxRuns         = 100
+	MaxTriggerChecks          = 50
+)
+
+// Outcomes of a task_check_runs decision.
+const (
+	CheckRunStarted = "started" // the job was created
+	CheckRunLimit   = "limit"   // trigger_max_runs reached in 24 hours
+	CheckRunFailed  = "failed"  // the job could not be created
 )
 
 // Policy scope types.
@@ -101,6 +122,9 @@ const (
 	AlertEventReopened     = "reopened"
 	AlertEventSuppressed   = "suppressed"
 	AlertEventUnsuppressed = "unsuppressed"
+	// AlertEventTaskRun records a task that runs on check failure being
+	// started, or not, for the alert.
+	AlertEventTaskRun = "task_run"
 )
 
 const (
@@ -161,25 +185,28 @@ type APITokenInfo struct {
 // DeviceGroup is a department under a site (Company > Site > Department).
 // SiteID binds it to the hierarchy so a group never spans companies/sites.
 type DeviceGroup struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	SiteID    *string   `json:"site_id,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
+	ID                     string    `json:"id"`
+	Name                   string    `json:"name"`
+	SiteID                 *string   `json:"site_id,omitempty"`
+	RemoteApprovalRequired *bool     `json:"remote_approval_required"`
+	CreatedAt              time.Time `json:"created_at"`
 }
 
 // Client is the top of the org hierarchy (Client -> Site -> Agent).
 type Client struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	CreatedAt time.Time `json:"created_at"`
+	ID                     string    `json:"id"`
+	Name                   string    `json:"name"`
+	RemoteApprovalRequired *bool     `json:"remote_approval_required"`
+	CreatedAt              time.Time `json:"created_at"`
 }
 
 // Site belongs to a client and groups agents.
 type Site struct {
-	ID        string    `json:"id"`
-	ClientID  string    `json:"client_id"`
-	Name      string    `json:"name"`
-	CreatedAt time.Time `json:"created_at"`
+	ID                     string    `json:"id"`
+	ClientID               string    `json:"client_id"`
+	Name                   string    `json:"name"`
+	RemoteApprovalRequired *bool     `json:"remote_approval_required"`
+	CreatedAt              time.Time `json:"created_at"`
 }
 
 // DeviceOperation is a request to move or delete several devices at once,
@@ -204,6 +231,44 @@ const (
 	DeviceOpMove   = "move"
 	DeviceOpDelete = "delete"
 )
+
+// RemoteApprovalProposalAgent describes one target device inside an agent-scoped
+// remote approval proposal so human reviewers can verify exact device identity,
+// location, and current effective state before approving.
+type RemoteApprovalProposalAgent struct {
+	ID                      string `json:"id"`
+	Hostname                string `json:"hostname"`
+	SiteName                string `json:"site_name,omitempty"`
+	EffectiveRemoteApproval bool   `json:"effective_remote_approval"`
+	Missing                 bool   `json:"missing,omitempty"`
+}
+
+// RemoteApprovalProposal is a human-reviewed request (from built-in AI chat or
+// an MCP client) to change remote access approval on a client, site,
+// department (group), or set of devices. Nothing takes effect until an
+// authorized person approves it in the console.
+type RemoteApprovalProposal struct {
+	ID               string                        `json:"id"`
+	ScopeType        string                        `json:"scope_type"` // client | site | group | agent
+	TargetID         *string                       `json:"target_id,omitempty"`
+	TargetName       string                        `json:"target_name,omitempty"`
+	CurrentRequired  *bool                         `json:"current_required,omitempty"`
+	AncestorRequired bool                          `json:"ancestor_required,omitempty"`
+	AffectedDevices  int                           `json:"affected_devices,omitempty"`
+	LowerLevelOff    int                           `json:"lower_level_off,omitempty"`
+	AgentIDs         []string                      `json:"agent_ids"`
+	AgentNames       []string                      `json:"agent_names,omitempty"`
+	Agents           []RemoteApprovalProposalAgent `json:"agents,omitempty"`
+	Required         *bool                         `json:"required"` // true=required, false=not_required override, nil=inherit/off
+	Reason           string                        `json:"reason"`
+	Status           string                        `json:"status"` // awaiting_approval | approved | completed | failed | rejected
+	ProposedBy       string                        `json:"proposed_by"`
+	DecidedBy        string                        `json:"decided_by"`
+	Result           json.RawMessage               `json:"result"`
+	CreatedAt        time.Time                     `json:"created_at"`
+	ExpiresAt        time.Time                     `json:"expires_at"`
+	DecidedAt        *time.Time                    `json:"decided_at,omitempty"`
+}
 
 // Script is a reusable script in the library.
 type Script struct {
@@ -371,6 +436,7 @@ type CheckState struct {
 	LastResultAt         *time.Time `json:"last_result_at,omitempty"`
 	LastDispatchAt       *time.Time `json:"last_dispatch_at,omitempty"`
 	ReconciledAt         *time.Time `json:"reconciled_at,omitempty"`
+	LastTimedOut         bool       `json:"last_timed_out,omitempty"`
 	UpdatedAt            time.Time  `json:"updated_at"`
 }
 
@@ -413,7 +479,19 @@ type Task struct {
 	// are in, daylight saving included. A task created without one is UTC;
 	// an edit that sends none keeps the zone it had.
 	Timezone string `json:"timezone"`
-	Enabled  bool   `json:"enabled"`
+	// TimeoutSec is the maximum execution time in seconds for each job this
+	// task creates (5..86400, default 600).
+	TimeoutSec int  `json:"timeout_sec"`
+	Enabled    bool `json:"enabled"`
+	// TriggerCheckIDs are the checks a task whose ScheduleKind is
+	// ScheduleCheckFailure runs for. TriggerOnWarning also starts it on a
+	// warning; TriggerCooldownSec is the least time between two runs for the
+	// same check on the same device, and TriggerMaxRuns caps those runs in 24
+	// hours. Other kinds leave them at their zero value and the defaults.
+	TriggerCheckIDs    []string `json:"trigger_check_ids"`
+	TriggerOnWarning   bool     `json:"trigger_on_warning"`
+	TriggerCooldownSec int      `json:"trigger_cooldown_sec"`
+	TriggerMaxRuns     int      `json:"trigger_max_runs"`
 	// ProposedBy names the AI actor that authored this task, empty when a person
 	// did. It is permanent provenance and survives review. ApprovedBy names the
 	// person who released it. An unreviewed proposal cannot be enabled — the
@@ -423,57 +501,78 @@ type Task struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
+// TaskCheckRun is the decision, once per task and alert, on running a task
+// when its check failed on a device: started (with the job), limit, or failed.
+// The check's name, type, status and output are as they were then.
+type TaskCheckRun struct {
+	ID          string    `json:"id"`
+	TaskID      string    `json:"task_id"`
+	CheckID     string    `json:"check_id"`
+	AgentID     string    `json:"agent_id"`
+	AlertID     string    `json:"alert_id"`
+	JobID       *string   `json:"job_id,omitempty"`
+	Outcome     string    `json:"outcome"`
+	Detail      string    `json:"detail,omitempty"`
+	CheckName   string    `json:"check_name"`
+	CheckType   string    `json:"check_type"`
+	CheckStatus string    `json:"check_status"`
+	CheckOutput string    `json:"check_output"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
 // Notification is one queued outbound message. It is a row rather than an
 // in-process job so a server restart — which tends to happen exactly when
 // things are going wrong — does not drop the alert nobody has read yet.
 type Notification struct {
-	ID         string  `json:"id"`
-	EventType  string  `json:"event_type"`
-	AlertID    *string `json:"alert_id,omitempty"`
-	AgentID    *string `json:"agent_id,omitempty"`
-	UserID     *string `json:"user_id,omitempty"`
-	Recipient  string  `json:"recipient"`
-	Subject    string  `json:"subject"`
-	Body       string  `json:"body"`
-	Attempts   int     `json:"attempts"`
-	DedupeKey  string  `json:"dedupe_key,omitempty"`
-	LeaseToken *string `json:"lease_token,omitempty"`
+	DeliveryContext json.RawMessage `json:"-"`
+	ID              string          `json:"id"`
+	EventType       string          `json:"event_type"`
+	AlertID         *string         `json:"alert_id,omitempty"`
+	AgentID         *string         `json:"agent_id,omitempty"`
+	UserID          *string         `json:"user_id,omitempty"`
+	Recipient       string          `json:"recipient"`
+	Subject         string          `json:"subject"`
+	Body            string          `json:"body"`
+	Attempts        int             `json:"attempts"`
+	DedupeKey       string          `json:"dedupe_key,omitempty"`
+	LeaseToken      *string         `json:"lease_token,omitempty"`
 }
 
 // Alert is a notification raised by a failing check/task or an offline agent.
 type Alert struct {
-	ID                  string     `json:"id"`
-	AgentID             *string    `json:"agent_id,omitempty"`
-	SourceType          string     `json:"source_type"`
-	SourceID            *string    `json:"source_id,omitempty"`
-	ConditionKey        string     `json:"condition_key"`
-	AgentSnapshotID     *string    `json:"agent_snapshot_id,omitempty"`
-	AgentHostname       string     `json:"agent_hostname"`
-	SiteID              *string    `json:"site_id,omitempty"`
-	ClientID            *string    `json:"client_id,omitempty"`
-	GroupID             *string    `json:"group_id,omitempty"`
-	Severity            string     `json:"severity"`
-	Message             string     `json:"message"`
-	Status              string     `json:"status"`
-	CreatedAt           time.Time  `json:"created_at"`
-	FirstSeenAt         time.Time  `json:"first_seen_at"`
-	LastSeenAt          time.Time  `json:"last_seen_at"`
-	UpdatedAt           time.Time  `json:"updated_at"`
-	ResolvedAt          *time.Time `json:"resolved_at,omitempty"`
-	OccurrenceCount     int64      `json:"occurrence_count"`
-	ObservedValue       *float64   `json:"observed_value,omitempty"`
-	ThresholdValue      *float64   `json:"threshold_value,omitempty"`
-	Output              string     `json:"output"`
-	Version             int64      `json:"version"`
-	AckedAt             *time.Time `json:"acked_at,omitempty"`
-	AckedBy             string     `json:"acked_by,omitempty"`
-	ResolvedBy          string     `json:"resolved_by,omitempty"`
-	ResolutionKind      string     `json:"resolution_kind,omitempty"`
-	ResolutionNote      string     `json:"resolution_note,omitempty"`
-	ReopenedFrom        *string    `json:"reopened_from,omitempty"`
-	LastNotifiedAt      *time.Time `json:"last_notified_at,omitempty"`
-	NotificationPending bool       `json:"notification_pending,omitempty"`
-	NotificationKind    string     `json:"notification_kind,omitempty"`
+	NotificationRouteSnapshot NotificationRouteSnapshot `json:"-"`
+	ID                        string                    `json:"id"`
+	AgentID                   *string                   `json:"agent_id,omitempty"`
+	SourceType                string                    `json:"source_type"`
+	SourceID                  *string                   `json:"source_id,omitempty"`
+	ConditionKey              string                    `json:"condition_key"`
+	AgentSnapshotID           *string                   `json:"agent_snapshot_id,omitempty"`
+	AgentHostname             string                    `json:"agent_hostname"`
+	SiteID                    *string                   `json:"site_id,omitempty"`
+	ClientID                  *string                   `json:"client_id,omitempty"`
+	GroupID                   *string                   `json:"group_id,omitempty"`
+	Severity                  string                    `json:"severity"`
+	Message                   string                    `json:"message"`
+	Status                    string                    `json:"status"`
+	CreatedAt                 time.Time                 `json:"created_at"`
+	FirstSeenAt               time.Time                 `json:"first_seen_at"`
+	LastSeenAt                time.Time                 `json:"last_seen_at"`
+	UpdatedAt                 time.Time                 `json:"updated_at"`
+	ResolvedAt                *time.Time                `json:"resolved_at,omitempty"`
+	OccurrenceCount           int64                     `json:"occurrence_count"`
+	ObservedValue             *float64                  `json:"observed_value,omitempty"`
+	ThresholdValue            *float64                  `json:"threshold_value,omitempty"`
+	Output                    string                    `json:"output"`
+	Version                   int64                     `json:"version"`
+	AckedAt                   *time.Time                `json:"acked_at,omitempty"`
+	AckedBy                   string                    `json:"acked_by,omitempty"`
+	ResolvedBy                string                    `json:"resolved_by,omitempty"`
+	ResolutionKind            string                    `json:"resolution_kind,omitempty"`
+	ResolutionNote            string                    `json:"resolution_note,omitempty"`
+	ReopenedFrom              *string                   `json:"reopened_from,omitempty"`
+	LastNotifiedAt            *time.Time                `json:"last_notified_at,omitempty"`
+	NotificationPending       bool                      `json:"notification_pending,omitempty"`
+	NotificationKind          string                    `json:"notification_kind,omitempty"`
 	// LastObservationID is the identity of the observation that last changed this
 	// alert. A caller that can be retried supplies one so the repeat is
 	// recognised; it is bookkeeping, not something an API client should see.
@@ -538,6 +637,9 @@ const (
 	PatchClassModerate  = "moderate"
 	PatchClassOptional  = "optional"
 	PatchClassOther     = "other"
+	// PatchClassUpgrade is a Windows feature update (a new Windows version). It
+	// is never approved automatically: only a recorded approval installs it.
+	PatchClassUpgrade = "upgrade"
 
 	PatchStatusMissing    = "missing"
 	PatchStatusApproved   = "approved"
@@ -563,6 +665,16 @@ type Patch struct {
 	RebootRequired bool      `json:"reboot_required"`
 	FirstSeen      time.Time `json:"first_seen"`
 	LastSeen       time.Time `json:"last_seen"`
+}
+
+// InstallsOSVersion reports whether the update installs a version of the
+// operating system itself: a Windows feature update or an update of macOS.
+// `softwareupdate -l` labels the latter "macOS ...", both for the next update
+// of the installed macOS and for a newer macOS, and the same label can be
+// either, depending on the Mac. A Linux package manager lists updates within
+// the installed release only.
+func (p Patch) InstallsOSVersion() bool {
+	return p.Classification == PatchClassUpgrade || (p.OS == "darwin" && strings.HasPrefix(p.Identifier, "macOS "))
 }
 
 // AgentPatch is a patch's state on one device (joined with catalog fields for
@@ -623,18 +735,72 @@ type PatchPolicyAssignment struct {
 
 // ComplianceRow is a per-device patch-compliance summary.
 type ComplianceRow struct {
-	AgentID       string     `json:"agent_id"`
-	Hostname      string     `json:"hostname"`
-	Description   string     `json:"description"`
-	OS            string     `json:"os"`
-	Client        string     `json:"client"`
-	Site          string     `json:"site"`
-	Department    string     `json:"department"`
-	MissingTotal  int        `json:"missing_total"`
-	MissingSec    int        `json:"missing_security"`
-	Approved      int        `json:"approved"`
-	Failed        int        `json:"failed"`
-	RebootPending bool       `json:"reboot_pending"`
-	LastScan      *time.Time `json:"last_scan,omitempty"`
-	Status        string     `json:"status"` // compliant|at_risk|critical|unknown
+	AgentStatus            string          `json:"agent_status"`
+	AgentID                string          `json:"agent_id"`
+	Hostname               string          `json:"hostname"`
+	Description            string          `json:"description"`
+	OS                     string          `json:"os"`
+	ClientID               string          `json:"client_id"`
+	SiteID                 string          `json:"site_id"`
+	GroupID                string          `json:"group_id"`
+	Client                 string          `json:"client"`
+	Site                   string          `json:"site"`
+	Department             string          `json:"department"`
+	MissingTotal           int             `json:"missing_total"`
+	MissingSec             int             `json:"missing_security"`
+	Approved               int             `json:"approved"`
+	Failed                 int             `json:"failed"`
+	RebootPending          bool            `json:"reboot_pending"`
+	RebootStatus           string          `json:"reboot_status"`
+	RebootReason           string          `json:"reboot_reason"`
+	RebootCheckedAt        *time.Time      `json:"reboot_checked_at,omitempty"`
+	RebootObservationFresh *bool           `json:"reboot_observation_fresh,omitempty"`
+	RebootPendingSince     *time.Time      `json:"reboot_pending_since,omitempty"`
+	RebootRequestedAt      *time.Time      `json:"reboot_requested_at,omitempty"`
+	RebootObservedAt       *time.Time      `json:"reboot_observed_at,omitempty"`
+	LastScan               *time.Time      `json:"last_scan,omitempty"`
+	Status                 string          `json:"status"` // compliant|at_risk|critical|unknown
+	ScanState              *PatchScanState `json:"scan_state,omitempty"`
+}
+
+// PatchScanState retains attempt outcomes separately from the last successful inventory.
+type PatchScanState struct {
+	RequestID           string     `json:"request_id,omitempty"`
+	RefreshMetadata     bool       `json:"refresh_metadata"`
+	Status              string     `json:"status"`
+	LastAttempt         *time.Time `json:"last_attempt,omitempty"`
+	Deadline            *time.Time `json:"deadline,omitempty"`
+	LastSuccess         *time.Time `json:"last_success,omitempty"`
+	LastMetadataRefresh *time.Time `json:"last_metadata_refresh,omitempty"`
+	ScanMode            string     `json:"scan_mode"`
+	ErrorCode           string     `json:"error_code,omitempty"`
+	ConsecutiveFailures int        `json:"consecutive_failures"`
+	Freshness           string     `json:"freshness"`
+}
+
+// PatchFreshness applies to the current report. An older verified refresh does
+// not confer freshness on a subsequent cached or legacy report.
+func PatchFreshness(s *PatchScanState, now time.Time) string {
+	if s == nil {
+		return "unknown"
+	}
+	if s.Status == "pending" && s.Deadline != nil && now.Before(*s.Deadline) {
+		return "pending"
+	}
+	if s.Status != "succeeded" {
+		return "unverified"
+	}
+	if s.LastSuccess == nil {
+		return "unknown"
+	}
+	if now.Sub(*s.LastSuccess) > 24*time.Hour {
+		return "stale"
+	}
+	if s.ScanMode == "native" {
+		return "native"
+	}
+	if s.ScanMode == "refreshed" && s.LastMetadataRefresh != nil && s.LastMetadataRefresh.Equal(*s.LastSuccess) {
+		return "verified"
+	}
+	return "unverified"
 }

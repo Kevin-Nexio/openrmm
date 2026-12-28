@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/p1ngu/rmm/internal/config"
 	"github.com/p1ngu/rmm/internal/jobs"
@@ -87,7 +88,8 @@ func Tools() []Tool {
 				"agent_id":{"type":"string","description":"target device id"},
 				"shell":{"type":"string","enum":["bash","sh","powershell","cmd","python"],"description":"interpreter for the script"},
 				"script":{"type":"string","description":"the full script source to run"},
-				"description":{"type":"string","description":"one-line human summary of what this does"}
+				"description":{"type":"string","description":"one-line human summary of what this does"},
+				"timeout_sec":{"type":"integer","minimum":5,"maximum":86400,"description":"optional execution timeout in seconds (5-86400, default 600)"}
 			},"required":["agent_id","shell","script","description"],"additionalProperties":false}`),
 		}},
 		{Type: "function", Function: FunctionDef{
@@ -102,7 +104,7 @@ func Tools() []Tool {
 		}},
 		{Type: "function", Function: FunctionDef{
 			Name:        "list_patches",
-			Description: "List the OS patches/updates currently missing on a device (Windows KBs, Linux advisories) with their classification (security/critical/...), status and whether a reboot is needed. Read-only — installing patches is a human/policy action.",
+			Description: "List the OS patches/updates currently missing on a device (Windows KBs, Linux advisories) with their classification (security/critical/...; upgrade is a Windows feature update, a new Windows version, which installs only once a person approves it), status, reboot requirement and scan_state freshness/last attempt/error, plus the device's reboot status (required/not_required/unknown; observation_fresh=false means it is the last known state, not a current one). Cached, legacy, failed or stale scans do not prove compliance; OS packages exclude Docker images and locally installed applications. Read-only — installing patches is a human/policy action.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"agent_id":{"type":"string","description":"target device id"}},"required":["agent_id"],"additionalProperties":false}`),
 		}},
 		{Type: "function", Function: FunctionDef{
@@ -144,24 +146,30 @@ func Tools() []Tool {
 				"group_id":{"type":"string","description":"optional: also target every device of this department (group)"},
 				"shell":{"type":"string","enum":["bash","sh","powershell","cmd","python"],"description":"interpreter for the script"},
 				"script":{"type":"string","description":"the full script source to run on every target"},
-				"description":{"type":"string","description":"one-line human summary of the deployment"}
+				"description":{"type":"string","description":"one-line human summary of the deployment"},
+				"timeout_sec":{"type":"integer","minimum":5,"maximum":86400,"description":"optional execution timeout in seconds per device (5-86400, default 600)"}
 			},"required":["shell","script","description"],"additionalProperties":false}`),
 		}},
 		{Type: "function", Function: FunctionDef{
 			Name:        "propose_task",
-			Description: "Propose a SCHEDULED task (a script that runs on a schedule) for one device or for a policy. This DOES NOT create working automation: the task is created DISABLED and never runs until a person reviews and enables it in the console. Always tell the user their review is required. Use propose_script instead for something that should run once.",
+			Description: "Propose a SCHEDULED task (a script that runs on a schedule) for one device or for a policy, or a task that runs ON CHECK FAILURE (schedule_kind on_check_failure): it runs on the device where one of its checks fails, once per alert, and has no targets of its own. Its script gets RMM_CHECK_ID, RMM_CHECK_NAME, RMM_CHECK_TYPE, RMM_CHECK_STATUS, RMM_CHECK_OUTPUT (one line) and RMM_ALERT_ID as environment variables (not in cmd). Server alert rules cannot be linked; get check ids from list_checks. This DOES NOT create working automation: the task is created DISABLED and never runs until a person reviews and enables it in the console. Always tell the user their review is required. Use propose_script instead for something that should run once.",
 			Parameters: json.RawMessage(`{"type":"object","properties":{
-				"agent_id":{"type":"string","description":"target device id; give this OR policy_id, never both"},
+				"agent_id":{"type":"string","description":"target device id; give this OR policy_id, never both; leave both out for on_check_failure"},
 				"policy_id":{"type":"string","description":"target policy id; the task then applies to every device the policy is assigned to"},
 				"name":{"type":"string","description":"short name for the task"},
 				"shell":{"type":"string","enum":["bash","sh","powershell","cmd","python"],"description":"interpreter for the script"},
 				"script":{"type":"string","description":"the full script source"},
-				"schedule_kind":{"type":"string","enum":["interval","daily","weekly"],"description":"how it repeats"},
+				"schedule_kind":{"type":"string","enum":["interval","daily","weekly","on_check_failure"],"description":"how it repeats, or on_check_failure to run where one of its checks fails"},
 				"interval_sec":{"type":"integer","description":"interval schedules: seconds between runs"},
 				"run_at_minute":{"type":"integer","description":"daily schedules: minutes since midnight in timezone (0-1439)"},
 				"days_of_week":{"type":"integer","description":"weekly schedules: bitmask, bit 0 = Sunday, in timezone"},
 				"run_at_minutes":{"type":"array","items":{"type":"integer"},"description":"weekly schedules: times of day, minutes since midnight in timezone"},
-				"timezone":{"type":"string","description":"IANA time zone the times of day are in, daylight saving included, such as America/New_York. Default UTC. When the user gives a local time without a zone, ask for it rather than guess"}
+				"timezone":{"type":"string","description":"IANA time zone the times of day are in, daylight saving included, such as America/New_York. Default UTC. When the user gives a local time without a zone, ask for it rather than guess"},
+				"timeout_sec":{"type":"integer","minimum":5,"maximum":86400,"description":"optional execution timeout in seconds per run (5-86400, default 600)"},
+				"trigger_check_ids":{"type":"array","items":{"type":"string"},"maxItems":50,"description":"on_check_failure: ids of the checks it runs for (1-50); each must apply only to devices the user may change"},
+				"trigger_on_warning":{"type":"boolean","description":"on_check_failure: also run when a check reaches warning (default false: failing only)"},
+				"trigger_cooldown_sec":{"type":"integer","minimum":60,"maximum":86400,"description":"on_check_failure: least time between two runs for the same check and device (60-86400, default 900)"},
+				"trigger_max_runs":{"type":"integer","minimum":1,"maximum":100,"description":"on_check_failure: most runs for the same check and device in 24 hours (1-100, default 3)"}
 			},"required":["name","shell","script","schedule_kind"],"additionalProperties":false}`),
 		}},
 		{Type: "function", Function: FunctionDef{
@@ -181,7 +189,7 @@ func Tools() []Tool {
 		}},
 		{Type: "function", Function: FunctionDef{
 			Name:        "propose_policy",
-			Description: "Propose a policy in ONE call: its name, where it applies (clients, sites, departments or devices), and the scheduled tasks and monitoring checks or server alert rules it carries (same fields as propose_task and propose_check). EVERYTHING IS CREATED SWITCHED OFF: nothing in it applies to any device until a person reviews all of it in Policies and activates it with one confirmation. Get ids from list_org and list_devices. An assignment can be narrowed to one OS (windows, macos, linux) and/or one role (workstation, server) of its scope, or cover every device (global); exclude_devices leaves chosen devices out. Policies add up: a device gets every policy that reaches it. Tasks need the tasks.manage permission and checks checks.manage. Only unrestricted administrators may create policies. You cannot assign or activate an existing policy, and there is no tool to do so.",
+			Description: "Propose a policy in ONE call: its name, where it applies (clients, sites, departments or devices), and the scheduled tasks and monitoring checks or server alert rules it carries (same fields as propose_task and propose_check). EVERYTHING IS CREATED SWITCHED OFF: nothing in it applies to any device until a person reviews all of it in Policies and activates it with one confirmation. Get ids from list_org and list_devices. An assignment can be narrowed to one OS (windows, macos, linux) and/or one role (workstation, server) of its scope, or cover every device (global); exclude_scopes leaves whole clients, sites or departments out and exclude_devices single devices, and an exception always wins over an assignment. Policies add up: a device gets every policy that reaches it. Tasks need the tasks.manage permission and checks checks.manage. Only unrestricted administrators may create policies. You cannot assign or activate an existing policy, and there is no tool to do so.",
 			Parameters: json.RawMessage(`{"type":"object","properties":{
 				"name":{"type":"string","description":"policy name"},
 				"description":{"type":"string","description":"what this policy is for"},
@@ -192,6 +200,10 @@ func Tools() []Tool {
 					"role":{"type":"string","enum":["","workstation","server"],"description":"only devices of this role (list_devices shows it); empty = any"}
 				},"required":["scope_type"],"additionalProperties":false}},
 				"exclude_devices":{"type":"array","maxItems":100,"items":{"type":"string"},"description":"device ids the policy leaves out even where an assignment reaches them"},
+				"exclude_scopes":{"type":"array","maxItems":100,"description":"clients, sites, departments or devices the policy leaves out even where an assignment reaches them; a client, site or department covers every device in it, including devices that join later","items":{"type":"object","properties":{
+					"scope_type":{"type":"string","enum":["client","site","group","agent"],"description":"group is a department, agent a device"},
+					"scope_id":{"type":"string"}
+				},"required":["scope_type","scope_id"],"additionalProperties":false}},
 				"tasks":{"type":"array","maxItems":25,"items":{"type":"object","properties":{
 						"name":{"type":"string","description":"short name for the task"},
 						"shell":{"type":"string","enum":["bash","sh","powershell","cmd","python"]},
@@ -201,7 +213,8 @@ func Tools() []Tool {
 						"run_at_minute":{"type":"integer","description":"daily: minutes since midnight in timezone (0-1439)"},
 						"days_of_week":{"type":"integer","description":"weekly: bitmask, bit 0 = Sunday"},
 						"run_at_minutes":{"type":"array","items":{"type":"integer"}},
-						"timezone":{"type":"string","description":"IANA zone, default UTC; ask the user rather than guess"}
+						"timezone":{"type":"string","description":"IANA zone, default UTC; ask the user rather than guess"},
+						"timeout_sec":{"type":"integer","minimum":5,"maximum":86400,"description":"optional execution timeout in seconds per run (5-86400, default 600)"}
 					},"required":["name","shell","script","schedule_kind"],"additionalProperties":false}},
 				"checks":{"type":"array","maxItems":25,"items":{"type":"object","properties":{
 						"type":{"type":"string","enum":["diskspace","memory","cpuload","ping","winservice","linuxservice","macservice","dockercontainer","script","connectivity","job_failure","patch_failure","reboot_pending","agent_outdated"]},
@@ -248,10 +261,10 @@ func Tools() []Tool {
 		}},
 		{Type: "function", Function: FunctionDef{
 			Name:        "propose_patch_policy",
-			Description: "Propose a patch policy: which classifications to auto-approve and after how many days, exclusions, the maintenance window (weekdays and minutes of the day in an IANA time zone), reboot behaviour, and the clients, sites or devices it covers (each assignment can be narrowed to one OS and/or role, or cover every device; exclude_devices leaves chosen devices out). It is CREATED SWITCHED OFF: it approves, installs and reboots nothing until a person reviews it in Patches > Policies and activates it. Only unrestricted administrators may create one. Ask for the time zone rather than guess.",
+			Description: "Propose a patch policy: which classifications to auto-approve and after how many days, exclusions, the maintenance window (weekdays and minutes of the day in an IANA time zone), reboot behaviour, and the clients, sites or devices it covers (each assignment can be narrowed to one OS and/or role, or cover every device; exclude_scopes leaves whole clients, sites or departments out and exclude_devices single devices). It is CREATED SWITCHED OFF: it approves, installs and reboots nothing until a person reviews it in Patches > Policies and activates it. Only unrestricted administrators may create one. Ask for the time zone rather than guess.",
 			Parameters: json.RawMessage(`{"type":"object","properties":{
 				"name":{"type":"string"},
-				"auto_approve":{"type":"array","items":{"type":"string","enum":["security","critical","important","moderate","optional","other"]},"description":"classifications approved automatically once old enough; empty = approve nothing automatically"},
+				"auto_approve":{"type":"array","items":{"type":"string","enum":["security","critical","important","moderate","optional","other"]},"description":"classifications approved automatically once old enough; empty = approve nothing automatically. Windows feature updates (\"upgrade\") are never approved automatically"},
 				"auto_approve_age_days":{"type":"integer","description":"days a patch must be known before it is auto-approved (default 7)"},
 				"exclusions":{"type":"array","items":{"type":"string"},"description":"patch identifiers or classifications never to install"},
 				"window_days":{"type":"array","items":{"type":"integer"},"description":"weekdays installs may run, 0 = Sunday; empty = any day"},
@@ -265,7 +278,11 @@ func Tools() []Tool {
 					"os":{"type":"string","enum":["","windows","macos","linux"],"description":"only devices of this OS; empty = any"},
 					"role":{"type":"string","enum":["","workstation","server"],"description":"only devices of this role; empty = any"}
 				},"required":["scope_type"],"additionalProperties":false}},
-				"exclude_devices":{"type":"array","maxItems":100,"items":{"type":"string"},"description":"device ids the patch policy leaves out"}
+				"exclude_devices":{"type":"array","maxItems":100,"items":{"type":"string"},"description":"device ids the patch policy leaves out"},
+				"exclude_scopes":{"type":"array","maxItems":100,"description":"clients, sites, departments or devices the patch policy leaves out; a client, site or department covers every device in it, including devices that join later","items":{"type":"object","properties":{
+					"scope_type":{"type":"string","enum":["client","site","group","agent"],"description":"group is a department, agent a device"},
+					"scope_id":{"type":"string"}
+				},"required":["scope_type","scope_id"],"additionalProperties":false}}
 			},"required":["name"],"additionalProperties":false}`),
 		}},
 		{Type: "function", Function: FunctionDef{
@@ -320,7 +337,7 @@ func Tools() []Tool {
 			},"additionalProperties":false}`),
 		}},
 	}
-	return append(append(append(append(base, highLevelTools()...), deviceToolDefs...), autonomyToolDefs...), editToolDefs...)
+	return append(append(append(append(append(base, highLevelTools()...), deviceToolDefs...), remoteApprovalToolDefs...), autonomyToolDefs...), editToolDefs...)
 }
 
 func ToolsForPermissions(perms map[string]bool) []Tool {
@@ -343,6 +360,9 @@ func toolPermission(name string) string {
 		return models.PermJobsCreate
 	}
 	if permission, ok := deviceToolPermission(name); ok {
+		return permission
+	}
+	if permission, ok := remoteApprovalToolPermission(name); ok {
 		return permission
 	}
 	if permission, ok := autonomyToolPermission(name); ok {
@@ -419,6 +439,9 @@ func Execute(ctx context.Context, tc ToolContext, name string, args json.RawMess
 		return res
 	}
 	if res, ok := executeDeviceTool(ctx, tc, name, args); ok {
+		return res
+	}
+	if res, ok := executeRemoteApprovalTool(ctx, tc, name, args); ok {
 		return res
 	}
 	if res, ok := executeEditTool(ctx, tc, name, args); ok {
@@ -515,13 +538,16 @@ func listDevices(ctx context.Context, tc ToolContext) (any, error) {
 		Role string `json:"role"`
 		// LoggedInUser is who is logged in interactively ("" when no one),
 		// so "which machine is Maria on?" has an answer. Device data.
-		LoggedInUser string `json:"logged_in_user"`
+		LoggedInUser            string `json:"logged_in_user"`
+		RemoteApprovalRequired  *bool  `json:"remote_approval_required,omitempty"`
+		EffectiveRemoteApproval bool   `json:"effective_remote_approval"`
+		RemoteApprovalSource    string `json:"remote_approval_source,omitempty"`
 	}
 	out := make([]dev, 0, len(agents))
 	for _, a := range agents {
-		out = append(out, dev{a.ID, a.Hostname, a.OS, a.Arch, a.Status, a.SiteID, a.GroupID, a.Role, a.LoggedInUser})
+		out = append(out, dev{a.ID, a.Hostname, a.OS, a.Arch, a.Status, a.SiteID, a.GroupID, a.Role, a.LoggedInUser, a.RemoteApprovalRequired, a.EffectiveRemoteApproval, a.RemoteApprovalSource})
 	}
-	return map[string]any{"devices": out}, nil
+	return map[string]any{"devices": out, "note": untrustedNote}, nil
 }
 
 func getInventory(ctx context.Context, tc ToolContext, args json.RawMessage) (any, error) {
@@ -555,40 +581,81 @@ func listPatches(ctx context.Context, tc ToolContext, args json.RawMessage) (any
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"patches": ps}, nil
+	state, err := tc.Store.GetPatchScanState(ctx, in.AgentID)
+	if err != nil {
+		return nil, err
+	}
+	agent, err := tc.Store.GetAgent(ctx, in.AgentID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"patches": ps, "scan_state": state, "reboot": deviceRebootStatus(agent)}, nil
+}
+
+// rebootStatus is the device's last operating-system reboot observation, the
+// same fields the console's reboot badge reads. observation_fresh is false when
+// the device is offline or has not reported recently, so a stale "not_required"
+// is never presented as a current fact.
+type rebootStatus struct {
+	Status           string     `json:"status"`
+	Reason           string     `json:"reason,omitempty"`
+	CheckedAt        *time.Time `json:"checked_at,omitempty"`
+	ObservationFresh bool       `json:"observation_fresh"`
+	Pending          bool       `json:"pending"`
+	PendingSince     *time.Time `json:"pending_since,omitempty"`
+	RequestedAt      *time.Time `json:"requested_at,omitempty"`
+	ObservedAt       *time.Time `json:"observed_at,omitempty"`
+}
+
+func deviceRebootStatus(a *models.Agent) rebootStatus {
+	out := rebootStatus{Status: a.RebootStatus, Reason: a.RebootReason, CheckedAt: a.RebootCheckedAt,
+		Pending: a.RebootPending, PendingSince: a.RebootPendingSince, RequestedAt: a.RebootRequestedAt, ObservedAt: a.RebootObservedAt}
+	if out.Status == "" {
+		out.Status = "unknown"
+	}
+	if a.RebootObservationFresh != nil {
+		out.ObservationFresh = *a.RebootObservationFresh
+	}
+	return out
 }
 
 func proposeScript(ctx context.Context, tc ToolContext, args json.RawMessage) ToolResult {
 	var in struct {
-		AgentID     string `json:"agent_id"`
-		Shell       string `json:"shell"`
-		Script      string `json:"script"`
-		Description string `json:"description"`
+		AgentID     string                    `json:"agent_id"`
+		Shell       string                    `json:"shell"`
+		Script      string                    `json:"script"`
+		Description string                    `json:"description"`
+		TimeoutSec  models.OptionalTimeoutSec `json:"timeout_sec"`
 	}
 	if err := json.Unmarshal(args, &in); err != nil {
 		return ToolResult{Output: fmt.Sprintf(`{"error":%q}`, err.Error())}
 	}
-	return proposeJob(ctx, tc, in.AgentID, in.Shell, in.Script, in.Description)
+	return proposeJobWithTimeout(ctx, tc, in.AgentID, in.Shell, in.Script, in.Description, in.TimeoutSec.Resolve(models.DefaultJobTimeoutSec))
 }
 
 // proposeJob creates an approval-gated job from a tool and returns the standard
 // "awaiting approval" tool result. Shared by propose_script and every
 // high-level tool so the guardrail is identical across all of them.
 func proposeJob(ctx context.Context, tc ToolContext, agentID, shell, script, desc string) ToolResult {
+	return proposeJobWithTimeout(ctx, tc, agentID, shell, script, desc, models.DefaultJobTimeoutSec)
+}
+
+func proposeJobWithTimeout(ctx context.Context, tc ToolContext, agentID, shell, script, desc string, timeoutSec int) ToolResult {
 	if !tc.hasPermission(models.PermJobsCreate) {
 		return errResult("missing permission: " + models.PermJobsCreate)
 	}
 	if !tc.allows(ctx, agentID) {
 		return errResult("device is outside your access scope")
 	}
-	job, err := tc.Jobs.Propose(ctx, agentID, shell, script, desc, "ai:"+tc.Actor, true)
+	job, err := tc.Jobs.Propose(ctx, agentID, shell, script, desc, "ai:"+tc.Actor, true, timeoutSec)
 	if err != nil {
 		return errResult(err.Error())
 	}
 	out, _ := json.Marshal(map[string]any{
-		"job_id":  job.ID,
-		"status":  job.Status,
-		"message": "Job created and is AWAITING HUMAN APPROVAL. It will not run until a person approves it in the UI.",
+		"job_id":      job.ID,
+		"status":      job.Status,
+		"timeout_sec": job.TimeoutSec,
+		"message":     "Job created and is AWAITING HUMAN APPROVAL. It will not run until a person approves it in the UI.",
 	})
 	return ToolResult{Output: string(out), CreatedJobIDs: []string{job.ID}}
 }
@@ -599,16 +666,18 @@ func proposeJob(ctx context.Context, tc ToolContext, agentID, shell, script, des
 // one approval-gated batch per company. Nothing runs until a human approves.
 func proposeBulkDeploy(ctx context.Context, tc ToolContext, args json.RawMessage) ToolResult {
 	var in struct {
-		AgentIDs    []string `json:"agent_ids"`
-		SiteID      string   `json:"site_id"`
-		GroupID     string   `json:"group_id"`
-		Shell       string   `json:"shell"`
-		Script      string   `json:"script"`
-		Description string   `json:"description"`
+		AgentIDs    []string                  `json:"agent_ids"`
+		SiteID      string                    `json:"site_id"`
+		GroupID     string                    `json:"group_id"`
+		Shell       string                    `json:"shell"`
+		Script      string                    `json:"script"`
+		Description string                    `json:"description"`
+		TimeoutSec  models.OptionalTimeoutSec `json:"timeout_sec"`
 	}
 	if err := json.Unmarshal(args, &in); err != nil {
 		return errResult(err.Error())
 	}
+	timeoutSec := in.TimeoutSec.Resolve(models.DefaultJobTimeoutSec)
 	if in.Script == "" {
 		return errResult("script is required")
 	}
@@ -662,7 +731,7 @@ func proposeBulkDeploy(ctx context.Context, tc ToolContext, args json.RawMessage
 	for id := range targets {
 		ids = append(ids, id)
 	}
-	batches, err := tc.Jobs.ProposeBulk(ctx, ids, in.Shell, in.Script, in.Description, "ai:"+tc.Actor)
+	batches, err := tc.Jobs.ProposeBulk(ctx, ids, in.Shell, in.Script, in.Description, "ai:"+tc.Actor, timeoutSec)
 	if err != nil {
 		return errResult(err.Error())
 	}
@@ -671,9 +740,10 @@ func proposeBulkDeploy(ctx context.Context, tc ToolContext, args json.RawMessage
 		jobIDs = append(jobIDs, b.JobIDs...)
 	}
 	out, _ := json.Marshal(map[string]any{
-		"batches": len(batches),
-		"jobs":    len(jobIDs),
-		"message": fmt.Sprintf("Prepared a bulk deployment: %d job(s) split into %d company batch(es). ALL are AWAITING HUMAN APPROVAL — nothing runs until a person approves each batch in the UI.", len(jobIDs), len(batches)),
+		"batches":     len(batches),
+		"jobs":        len(jobIDs),
+		"timeout_sec": timeoutSec,
+		"message":     fmt.Sprintf("Prepared a bulk deployment: %d job(s) split into %d company batch(es). ALL are AWAITING HUMAN APPROVAL — nothing runs until a person approves each batch in the UI.", len(jobIDs), len(batches)),
 	})
 	return ToolResult{Output: string(out), CreatedJobIDs: jobIDs}
 }
@@ -810,7 +880,7 @@ func jobForModel(j *models.Job) map[string]any {
 	stderr, cutErr := redactForModel(j.Stderr)
 	out := map[string]any{
 		"id": j.ID, "agent_id": j.AgentID, "type": j.Type, "description": j.Description, "shell": j.Shell,
-		"script": j.Script, "status": j.Status, "requires_approval": j.RequiresApproval, "created_by": j.CreatedBy,
+		"script": j.Script, "timeout_sec": j.TimeoutSec, "status": j.Status, "requires_approval": j.RequiresApproval, "created_by": j.CreatedBy,
 		"created_at": j.CreatedAt, "updated_at": j.UpdatedAt,
 	}
 	if j.ApprovedBy != nil {

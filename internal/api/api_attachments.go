@@ -142,7 +142,8 @@ func (s *Server) redactCheck(r *http.Request, c *models.Check) error {
 	return nil
 }
 
-// redactTask limits a task's attachments to what the caller may see.
+// redactTask limits a task's attachments and trigger check ids to what the
+// caller may see.
 func (s *Server) redactTask(r *http.Request, t *models.Task) error {
 	atts, err := s.visibleAttachments(r, t.Attachments)
 	if err != nil {
@@ -150,6 +151,13 @@ func (s *Server) redactTask(r *http.Request, t *models.Task) error {
 	}
 	t.Attachments = atts
 	t.SingleAgentID, t.SinglePolicyID = models.SingleTarget(atts)
+	if len(t.TriggerCheckIDs) > 0 && s.scopeUserID(r) != "" {
+		visible, err := s.visibleTriggerCheckIDs(r, t.TriggerCheckIDs)
+		if err != nil {
+			return err
+		}
+		t.TriggerCheckIDs = visible
+	}
 	return nil
 }
 
@@ -288,12 +296,38 @@ func (s *Server) attachCheck(w http.ResponseWriter, r *http.Request) {
 	if !ok || !s.lockAttachmentAgent(w, r, a) || !s.requireAttachmentTarget(w, r, a) {
 		return
 	}
+	linkedTasks, err := s.store.CheckTriggerTasks(r.Context(), c.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if len(linkedTasks) > 0 {
+		// Attaching a check that triggers on_check_failure tasks expands
+		// automated script execution onto every newly reached device.
+		if !hasPermission(r, models.PermTasksManage) {
+			writeErr(w, http.StatusForbidden, "missing permission: "+models.PermTasksManage)
+			return
+		}
+		for i := range linkedTasks {
+			if !s.requireTaskAccess(w, r, &linkedTasks[i], true) {
+				return
+			}
+		}
+	}
 	a.AddedBy = actorOf(r)
 	if err := s.store.AttachCheck(r.Context(), c.ID, a); err != nil {
 		attachmentError(w, err)
 		return
 	}
-	_ = s.store.AddAudit(r.Context(), actorOf(r), "check.attach", c.ID, alertAuditDetail(attachmentAudit(a)))
+	detail := attachmentAudit(a)
+	if len(linkedTasks) > 0 {
+		ids := make([]string, len(linkedTasks))
+		for i, lt := range linkedTasks {
+			ids[i] = lt.ID
+		}
+		detail["trigger_task_ids"] = ids
+	}
+	_ = s.store.AddAudit(r.Context(), actorOf(r), "check.attach", c.ID, alertAuditDetail(detail))
 	s.writeCheck(w, r, c.ID, http.StatusOK)
 }
 
@@ -360,7 +394,11 @@ func (s *Server) listTaskAttachments(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	reach, err := s.store.AgentIDsForTask(r.Context(), t.ID)
+	lookup := s.store.AgentIDsForTask
+	if t.ScheduleKind == models.ScheduleCheckFailure {
+		lookup = s.store.AgentIDsForTaskTriggers
+	}
+	reach, err := lookup(r.Context(), t.ID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

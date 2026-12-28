@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os/exec"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/text/encoding"
@@ -119,12 +122,42 @@ const psUTF8Output = "try { [Console]::OutputEncoding = New-Object System.Text.U
 // "Instalação" in an event message arrived as "Instala\ufffd\ufffdo". Customer
 // scripts do not get this request: it also changes how PowerShell reads the
 // output of the programs a script runs, and a script parsing that could break.
+//
+// When the program fails, the error carries what it wrote to stderr (its last
+// stderrLimit bytes): "exit status 1" alone said nothing about why.
 func agentPowerShell(ctx context.Context, script string) (string, error) {
-	out, err := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", psUTF8Output+script).Output()
-	if err != nil {
-		return "", err
+	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", psUTF8Output+script)
+	cmd.WaitDelay = scriptOutputWait // a program it started may keep the output open
+	out, err := cmd.Output()
+	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
+		return "", withStderr(err)
 	}
 	return strings.TrimPrefix(decodeConsoleOutput(out), "\ufeff"), nil
+}
+
+// stderrLimit bounds the stderr text withStderr adds to an error.
+const stderrLimit = 800
+
+// withStderr adds a failed program's stderr, decoded and on one line, to its
+// error. exec's Output collects stderr into the *exec.ExitError.
+func withStderr(err error) error {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return err
+	}
+	text := strings.ToValidUTF8(strings.TrimPrefix(decodeConsoleOutput(exit.Stderr), "\ufeff"), "")
+	msg := strings.Join(strings.FieldsFunc(text, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }), " ")
+	if msg == "" {
+		return err
+	}
+	if len(msg) > stderrLimit {
+		cut := len(msg) - stderrLimit
+		for cut < len(msg) && !utf8.RuneStart(msg[cut]) {
+			cut++
+		}
+		msg = "…" + msg[cut:]
+	}
+	return fmt.Errorf("%w: %s", err, msg)
 }
 
 // truncateRunes caps output without splitting a character in half.
@@ -141,5 +174,37 @@ func truncateRunes(s string, n int) string {
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}
-	return s[:cut] + "…(truncated)"
+	return s[:cut] + truncatedMark
+}
+
+// truncatedMark ends output that was cut short.
+const truncatedMark = "…(truncated)"
+
+// dropTail removes the last n bytes of s, backing off to a rune boundary.
+func dropTail(s string, n int) string {
+	if n <= 0 {
+		return s
+	}
+	if n >= len(s) {
+		return ""
+	}
+	cut := len(s) - n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// dropPartialRune removes an incomplete UTF-8 sequence from the end of b, as a
+// cut at a byte limit leaves one. Bytes that are not UTF-8 at all are kept.
+func dropPartialRune(b []byte) []byte {
+	for i := len(b) - 1; i >= 0 && i >= len(b)-utf8.UTFMax; i-- {
+		if utf8.RuneStart(b[i]) {
+			if !utf8.FullRune(b[i:]) {
+				return b[:i]
+			}
+			break
+		}
+	}
+	return b
 }

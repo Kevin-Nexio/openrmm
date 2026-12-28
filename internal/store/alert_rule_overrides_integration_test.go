@@ -70,11 +70,11 @@ func TestExplicitRuleOverridesIntegration(t *testing.T) {
 	winner(child.ID) // Site explicit beats Client explicit, even ignore
 	create(site, models.CheckPatchFailure, `{"override_parent":true}`, true)
 	winner(child.ID)
-	if err := f.store.AddExclusion(ctx, false, site.ID, f.agent.ID, "test"); err != nil {
+	if err := f.store.AddExclusion(ctx, false, site.ID, models.DeviceScope(f.agent.ID), "test"); err != nil {
 		t.Fatal(err)
 	}
 	winner(parent.ID)
-	if _, err := f.store.RemoveExclusion(ctx, false, site.ID, f.agent.ID); err != nil {
+	if _, err := f.store.RemoveExclusion(ctx, false, site.ID, models.DeviceScope(f.agent.ID)); err != nil {
 		t.Fatal(err)
 	}
 	winner(child.ID)

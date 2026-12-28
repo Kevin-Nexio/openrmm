@@ -3,11 +3,15 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 
+	"github.com/p1ngu/rmm/internal/hub"
 	"github.com/p1ngu/rmm/internal/models"
 	"github.com/p1ngu/rmm/internal/patches"
 	"github.com/p1ngu/rmm/internal/store"
@@ -25,7 +29,12 @@ func (s *Server) listDevicePatches(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"patches": ps})
+	state, err := s.store.GetPatchScanState(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "unable to read scan state")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"patches": ps, "scan_state": state})
 }
 
 func (s *Server) scanDevicePatches(w http.ResponseWriter, r *http.Request) {
@@ -33,16 +42,40 @@ func (s *Server) scanDevicePatches(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAgent(w, r, id) {
 		return
 	}
-	if err := s.patches.DispatchScan(id); err != nil {
-		if errors.Is(err, patches.ErrOffline) {
-			writeCodedErr(w, http.StatusServiceUnavailable, "device_offline", "device is offline")
-		} else {
-			writeErr(w, http.StatusServiceUnavailable, err.Error())
-		}
+	var in struct {
+		RefreshMetadata bool `json:"refresh_metadata"`
+	}
+	if err := decode(r, &in); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(w, http.StatusBadRequest, "invalid scan options")
 		return
 	}
-	_ = s.store.AddAudit(r.Context(), actorOf(r), "patch.scan", id, s.deviceAuditLabel(r, id))
-	writeJSON(w, http.StatusAccepted, map[string]any{"status": "scanning"})
+	requestID, err := s.patches.DispatchScan(r.Context(), id, in.RefreshMetadata)
+	if err != nil {
+		if errors.Is(err, store.ErrPatchScanBusy) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "patch scan already pending", "dispatched": 0, "busy": 1, "offline": 0})
+			return
+		}
+		if errors.Is(err, patches.ErrOffline) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "device is offline", "code": "device_offline", "dispatched": 0, "busy": 0, "offline": 1})
+			return
+		}
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	_ = s.store.AddAudit(r.Context(), actorOf(r), "patch.scan", id, s.patchScanAuditDetail(r, id, in.RefreshMetadata))
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "scanning", "request_id": requestID, "dispatched": 1, "busy": 0, "offline": 0})
+}
+
+// patchScanAuditDetail names the device, as deviceAuditLabel does, and records
+// whether the scan refreshes the package catalog: that runs apt-get update as
+// root on the endpoint, so the audit log says who asked for it.
+func (s *Server) patchScanAuditDetail(r *http.Request, agentID string, refresh bool) []byte {
+	detail := map[string]any{"refresh_metadata": refresh}
+	if a, err := s.store.GetAgent(r.Context(), agentID); err == nil && a != nil {
+		detail["hostname"] = a.Hostname
+	}
+	b, _ := json.Marshal(detail)
+	return b
 }
 
 func (s *Server) installDevicePatches(w http.ResponseWriter, r *http.Request) {
@@ -78,28 +111,50 @@ func (s *Server) rebootDevice(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Force bool `json:"force"`
 	}
-	_ = decode(r, &in)
-	if !in.Force {
-		live, err := s.store.HasLiveNativeRemoteSession(r.Context(), id)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		if live {
-			writeErr(w, http.StatusConflict, "an active remote session is using this device; end it first or retry with force=true")
-			return
-		}
+	if err := decode(r, &in); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	live, err := s.hasLiveNativeRemoteSession(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if live && !in.Force {
+		writeErr(w, http.StatusConflict, "an active remote session is using this device; end it first or retry with force=true")
+		return
 	}
 	if err := s.patches.DispatchReboot(r.Context(), id, 60); err != nil {
+		if errors.Is(err, patches.ErrRebootRequested) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
 		if errors.Is(err, patches.ErrOffline) {
-			writeErr(w, http.StatusServiceUnavailable, "device is offline")
+			writeCodedErr(w, http.StatusServiceUnavailable, "device_offline", "device is offline")
+			return
+		}
+		if errors.Is(err, hub.ErrQueueFull) {
+			writeCodedErr(w, http.StatusServiceUnavailable, "device_busy", "device command queue is full; try again shortly")
 			return
 		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	_ = s.store.AddAudit(r.Context(), actorOf(r), "reboot", id, s.deviceAuditLabel(r, id))
-	writeJSON(w, http.StatusAccepted, map[string]any{"status": "rebooting"})
+	detail := s.deviceAuditLabel(r, id)
+	if in.Force {
+		meta := map[string]any{"force": true, "interrupted_remote_session": live}
+		if len(detail) > 0 {
+			var existing map[string]any
+			if json.Unmarshal(detail, &existing) == nil {
+				for k, v := range existing {
+					meta[k] = v
+				}
+			}
+		}
+		detail, _ = json.Marshal(meta)
+	}
+	_ = s.store.AddAudit(r.Context(), actorOf(r), "reboot", id, detail)
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "requested"})
 }
 
 // ---- catalog + approval ----
@@ -124,34 +179,85 @@ func (s *Server) listPatchCatalog(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"patches": rows})
 }
 
-func (s *Server) approvePatch(w http.ResponseWriter, r *http.Request) {
+// decidesForFleet reports whether the caller may approve or decline a patch for
+// the whole fleet. A restricted principal decides within its own scopes.
+func (s *Server) decidesForFleet(r *http.Request) bool { return s.scopeUserID(r) == "" }
+
+// requirePatch writes the error and returns false when the caller cannot see
+// the patch.
+func (s *Server) requirePatch(w http.ResponseWriter, r *http.Request, patchID string) bool {
+	visible, err := s.store.PatchAllowedForUser(r.Context(), s.scopeUserID(r), patchID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return false
+	}
+	if !visible {
+		writeErr(w, http.StatusForbidden, "patch is outside your access scope")
+	}
+	return visible
+}
+
+// listPatchDevices lists the in-scope devices that have a patch, with the
+// client and site of each, so the console can show whom a decision reaches.
+func (s *Server) listPatchDevices(w http.ResponseWriter, r *http.Request) {
 	patchID := chi.URLParam(r, "id")
-	patchVisible, err := s.store.PatchAllowedForUser(r.Context(), s.scopeUserID(r), patchID)
+	if !s.requirePatch(w, r, patchID) {
+		return
+	}
+	rows, err := s.store.PatchDevices(r.Context(), s.scopeUserID(r), patchID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if !patchVisible {
-		writeErr(w, http.StatusForbidden, "patch is outside your access scope")
+	decisions, err := s.store.PatchDecisions(r.Context(), s.scopeUserID(r), patchID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	var in struct {
-		ScopeType string `json:"scope_type"` // ""=global | client|site|agent
-		ScopeID   string `json:"scope_id"`
-		Decision  string `json:"decision"` // approve|decline
+	writeJSON(w, http.StatusOK, map[string]any{"devices": rows, "decisions": decisions, "decide_fleet": s.decidesForFleet(r)})
+}
+
+// patchDecisionBody is the body of an approval or decline.
+type patchDecisionBody struct {
+	ScopeType string `json:"scope_type"` // ""=global | client|site|group|agent
+	ScopeID   string `json:"scope_id"`
+	Decision  string `json:"decision"` // approve|decline
+	// ConfirmFleet is required to approve a version of the operating system
+	// for the whole fleet.
+	ConfirmFleet bool `json:"confirm_fleet"`
+	// ExceptAgentIDs are devices inside the scope where an approval declines
+	// the patch instead.
+	ExceptAgentIDs []string `json:"except_agent_ids"`
+}
+
+func (s *Server) approvePatch(w http.ResponseWriter, r *http.Request) {
+	patchID := chi.URLParam(r, "id")
+	if !s.requirePatch(w, r, patchID) {
+		return
 	}
-	_ = decode(r, &in)
-	if in.Decision != "decline" {
+	var in patchDecisionBody
+	if err := decode(r, &in); err != nil {
+		// Never act on the part that was read: an approval whose
+		// except_agent_ids is malformed would reach the devices left out.
+		writeErr(w, http.StatusBadRequest, "invalid patch decision")
+		return
+	}
+	switch in.Decision {
+	case "":
 		in.Decision = "approve"
+	case "approve", "decline":
+	default:
+		writeErr(w, http.StatusBadRequest, "decision must be approve or decline")
+		return
 	}
 	switch in.ScopeType {
-	case "", "client", "site", "agent":
+	case "", models.ScopeClient, models.ScopeSite, models.ScopeGroup, models.ScopeAgent:
 	default:
 		writeErr(w, http.StatusBadRequest, "invalid scope_type")
 		return
 	}
 	// A restricted principal may not approve fleet-wide.
-	if s.scopeUserID(r) != "" && in.ScopeType == "" {
+	if in.ScopeType == "" && !s.decidesForFleet(r) {
 		writeErr(w, http.StatusForbidden, "scoped users must approve within a client/site/device")
 		return
 	}
@@ -167,15 +273,89 @@ func (s *Server) approvePatch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "scope_id requires scope_type")
 		return
 	}
-	changed, err := s.store.SetApproval(r.Context(), patchID, in.ScopeType, in.ScopeID, in.Decision, "manual", actorOf(r))
+	// A console page opened before the server was updated still approves with
+	// one click, without asking whom a new version of the system is for.
+	if in.Decision == "approve" && in.ScopeType == "" && !in.ConfirmFleet {
+		osVersion, err := s.store.PatchInstallsOSVersion(r.Context(), patchID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if osVersion {
+			writeCodedErr(w, http.StatusConflict, "fleet_confirmation_required",
+				"this update installs a version of the operating system: reload the page to choose which devices it is for, or send confirm_fleet to approve it for every device")
+			return
+		}
+	}
+	if msg := checkPatchExceptions(in.Decision, in.ScopeType, in.ExceptAgentIDs); msg != "" {
+		writeErr(w, http.StatusBadRequest, msg)
+		return
+	}
+	changed, err := s.store.SetApprovalExcept(r.Context(), patchID, in.ScopeType, in.ScopeID, in.Decision, "manual", actorOf(r), in.ExceptAgentIDs)
+	if errors.Is(err, store.ErrPatchExceptionScope) {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	_ = s.store.AddAudit(r.Context(), actorOf(r), "patch."+in.Decision, patchID, nil)
+	_ = s.store.AddAudit(r.Context(), actorOf(r), "patch."+in.Decision, patchID, s.patchDecisionAuditDetail(r, in.ScopeType, in.ScopeID, changed, in.ExceptAgentIDs))
 	// devices is how many changed state now; devices that report the patch
 	// later take the decision when they do.
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "devices": changed})
+}
+
+// maxPatchExceptions bounds the devices one approval can leave out: each is a
+// decision of its own, and all of them are named in the audit log.
+const maxPatchExceptions = 500
+
+// checkPatchExceptions returns why an approval cannot leave these devices out,
+// or "" when it can.
+func checkPatchExceptions(decision, scopeType string, except []string) string {
+	switch {
+	case len(except) == 0:
+		return ""
+	case decision != "approve" || scopeType == models.ScopeAgent:
+		return "except_agent_ids is only for approving a patch for more than one device"
+	case len(except) > maxPatchExceptions:
+		return fmt.Sprintf("except_agent_ids can list at most %d devices", maxPatchExceptions)
+	}
+	for _, id := range except {
+		if _, err := uuid.Parse(id); err != nil {
+			return "except_agent_ids must be device ids"
+		}
+	}
+	return ""
+}
+
+// patchDecisionAuditDetail records whom an approval or decline was for, by name,
+// how many devices it changed, and the devices an approval left out.
+func (s *Server) patchDecisionAuditDetail(r *http.Request, scopeType, scopeID string, changed int, except []string) []byte {
+	detail := map[string]any{"scope": scopeType, "devices": changed}
+	if len(except) > 0 {
+		names := make([]string, 0, len(except))
+		for _, id := range except {
+			if a, err := s.store.GetAgent(r.Context(), id); err == nil && a != nil {
+				names = append(names, a.Hostname)
+			}
+		}
+		detail["declined_on"] = names
+	}
+	switch scopeType {
+	case "":
+		detail["scope"] = "global"
+	case models.ScopeAgent:
+		if a, err := s.store.GetAgent(r.Context(), scopeID); err == nil && a != nil {
+			detail["name"] = a.Hostname
+		}
+	default:
+		if name, err := s.store.ScopeName(r.Context(), scopeType, scopeID); err == nil {
+			detail["name"] = name
+		}
+	}
+	b, _ := json.Marshal(detail)
+	return b
 }
 
 func (s *Server) reportCompliance(w http.ResponseWriter, r *http.Request) {
@@ -194,6 +374,11 @@ func (s *Server) reportCompliance(w http.ResponseWriter, r *http.Request) {
 // ---- patch policies (admin) ----
 
 func (s *Server) listPatchPolicies(w http.ResponseWriter, r *http.Request) {
+	p, errMsg := parseListQuery(r, 0)
+	if errMsg != "" {
+		writeErr(w, http.StatusBadRequest, errMsg)
+		return
+	}
 	pols, err := s.store.ListPatchPolicies(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -213,7 +398,22 @@ func (s *Server) listPatchPolicies(w http.ResponseWriter, r *http.Request) {
 		}
 		pols = filtered
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"policies": pols})
+	if p.Q != "" {
+		matched := pols[:0]
+		for _, pol := range pols {
+			if anyContainsFold(p.Q, pol.Name, pol.Reboot, pol.Timezone, pol.ProposedBy, strings.Join(pol.AutoApprove, " "), strings.Join(pol.Exclusions, " ")) {
+				matched = append(matched, pol)
+			}
+		}
+		pols = matched
+	}
+	pols, total := slicePage(pols, p.Limit, p.Offset)
+	resp := map[string]any{"policies": pols, "total": total}
+	if p.HasPagination {
+		resp["limit"] = p.Limit
+		resp["offset"] = p.Offset
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) requirePatchPolicy(w http.ResponseWriter, r *http.Request, policyID string, manage bool) bool {
@@ -359,13 +559,10 @@ func (s *Server) reviewPatchPolicy(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		review.Assignments, review.Fingerprint = visible, ""
-		excluded := review.Exclusions[:0]
-		for _, e := range review.Exclusions {
-			if s.agentAllowed(r, e.AgentID) {
-				excluded = append(excluded, e)
-			}
+		if review.Exclusions, err = s.visibleExclusions(r, review.Exclusions); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
 		}
-		review.Exclusions = excluded
 	}
 	writeJSON(w, http.StatusOK, review)
 }
@@ -476,4 +673,62 @@ func (s *Server) deletePatchPolicyAssignment(w http.ResponseWriter, r *http.Requ
 	_ = s.store.AddAudit(r.Context(), actorOf(r), "patch.policy.unassign", a.PolicyID,
 		targetAuditDetail("", assignmentTarget{ScopeType: a.ScopeType, ScopeID: a.ScopeID, OS: a.OS, Role: a.Role}))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// scanFleetPatches dispatches only to authorized devices and reports each outcome.
+func (s *Server) scanFleetPatches(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		AgentIDs        []string `json:"agent_ids"`
+		RefreshMetadata bool     `json:"refresh_metadata"`
+	}
+	if err := decode(r, &in); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(w, http.StatusBadRequest, "invalid scan options")
+		return
+	}
+	f, ok := s.checkedReportFilter(w, r)
+	if !ok {
+		return
+	}
+	rows, err := s.store.ComplianceReport(r.Context(), f)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "unable to list devices")
+		return
+	}
+	allowed := map[string]bool{}
+	for _, row := range rows {
+		allowed[row.AgentID] = true
+	}
+	ids := in.AgentIDs
+	if len(ids) == 0 {
+		for _, row := range rows {
+			ids = append(ids, row.AgentID)
+		}
+	}
+	for _, id := range ids {
+		if !allowed[id] {
+			writeErr(w, http.StatusForbidden, "device is outside your access scope")
+			return
+		}
+	}
+	counts := map[string]int{"dispatched": 0, "busy": 0, "offline": 0, "failed": 0}
+	seen := map[string]bool{}
+	for _, id := range ids {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		_, err := s.patches.DispatchScan(r.Context(), id, in.RefreshMetadata)
+		switch {
+		case err == nil:
+			counts["dispatched"]++
+			_ = s.store.AddAudit(r.Context(), actorOf(r), "patch.scan", id, s.patchScanAuditDetail(r, id, in.RefreshMetadata))
+		case errors.Is(err, store.ErrPatchScanBusy):
+			counts["busy"]++
+		case errors.Is(err, patches.ErrOffline):
+			counts["offline"]++
+		default:
+			counts["failed"]++
+		}
+	}
+	writeJSON(w, http.StatusAccepted, counts)
 }

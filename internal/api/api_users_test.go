@@ -116,6 +116,34 @@ func (f *usersFixture) audit(action string) *models.AuditEntry {
 	return nil
 }
 
+// auditFor returns the most recent entry with the given action and target, or nil.
+func (f *usersFixture) auditFor(action, target string) *models.AuditEntry {
+	f.t.Helper()
+	entries, _, err := f.store.ListAudit(context.Background(), store.AuditFilter{Limit: 200})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	for i := range entries {
+		if entries[i].Action == action && entries[i].Target == target {
+			return &entries[i]
+		}
+	}
+	return nil
+}
+
+// auditDetail decodes an entry's detail, failing the test when there is none.
+func (f *usersFixture) auditDetail(entry *models.AuditEntry, what string) map[string]any {
+	f.t.Helper()
+	if entry == nil {
+		f.t.Fatalf("no %s audit entry", what)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(entry.Detail, &raw); err != nil {
+		f.t.Fatal(err)
+	}
+	return raw
+}
+
 // The console's Disable button is the whole point of the endpoint, so the round
 // trip is asserted end to end: the flag lands, live sessions die, the audit
 // records who did it, and Enable puts it back.
@@ -362,5 +390,86 @@ func TestSetUserScopesRejectsUnknownScopeIntegration(t *testing.T) {
 				t.Errorf("a rejected update changed the stored scopes to %#v", scopes)
 			}
 		})
+	}
+}
+
+// Creating and deleting an account grant and withdraw access just as role and
+// scope changes do, so both say who did it. A new account with no scopes has
+// full fleet access, and its entry says so; refused requests write nothing.
+func TestCreateAndDeleteUserAreAuditedIntegration(t *testing.T) {
+	f := newUsersFixture(t)
+	ctx := context.Background()
+	client, err := f.store.CreateClient(ctx, "acme-"+uuid.NewString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	suffix := uuid.NewString()
+	create := func(body string) models.User {
+		t.Helper()
+		rec := f.do(http.MethodPost, "/api/users", body)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create status = %d, body=%s", rec.Code, rec.Body.String())
+		}
+		var u models.User
+		if err := json.Unmarshal(rec.Body.Bytes(), &u); err != nil || u.ID == "" {
+			t.Fatalf("create response %s: %v", rec.Body.String(), err)
+		}
+		return u
+	}
+	scopedBody := `{"username":"scoped-` + suffix + `","password":"Correct horse battery staple!","role":"tech","scopes":[{"scope_type":"client","scope_id":"` + client.ID + `"}]}`
+	scoped := create(scopedBody)
+	entry := f.auditFor("user.create", scoped.ID)
+	raw := f.auditDetail(entry, "user.create")
+	if entry.Actor != f.admin.ID {
+		t.Errorf("user.create actor = %q, want %q", entry.Actor, f.admin.ID)
+	}
+	if raw["username"] != scoped.Username || raw["role"] != models.RoleTech || raw["scopes"] != float64(1) || raw["full_access"] != false {
+		t.Errorf("scoped user.create detail = %v", raw)
+	}
+	if _, leaked := raw["password"]; leaked {
+		t.Error("user.create detail carries the password")
+	}
+
+	full := create(`{"username":"full-` + suffix + `","password":"Correct horse battery staple!","role":"admin"}`)
+	raw = f.auditDetail(f.auditFor("user.create", full.ID), "user.create")
+	if raw["role"] != models.RoleAdmin || raw["scopes"] != float64(0) || raw["full_access"] != true {
+		t.Errorf("unrestricted user.create detail = %v, want full_access true", raw)
+	}
+
+	// The name is taken: the request fails and no second entry appears.
+	if rec := f.do(http.MethodPost, "/api/users", scopedBody); rec.Code != http.StatusBadRequest {
+		t.Fatalf("duplicate create status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	entries, _, err := f.store.ListAudit(ctx, store.AuditFilter{Limit: 200})
+	if err != nil {
+		t.Fatal(err)
+	}
+	named := 0
+	for _, e := range entries {
+		var d map[string]any
+		if e.Action == "user.create" && json.Unmarshal(e.Detail, &d) == nil && d["username"] == scoped.Username {
+			named++
+		}
+	}
+	if named != 1 {
+		t.Errorf("user.create entries for %s = %d, want 1", scoped.Username, named)
+	}
+
+	if rec := f.do(http.MethodDelete, "/api/users/"+scoped.ID, ""); rec.Code != http.StatusOK {
+		t.Fatalf("delete status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	entry = f.auditFor("user.delete", scoped.ID)
+	raw = f.auditDetail(entry, "user.delete")
+	if entry.Actor != f.admin.ID || raw["username"] != scoped.Username {
+		t.Errorf("user.delete actor/detail = %q/%v, want %q and the deleted name", entry.Actor, raw, f.admin.ID)
+	}
+
+	// Deleting an account that does not exist changes nothing and records nothing.
+	missing := uuid.NewString()
+	if rec := f.do(http.MethodDelete, "/api/users/"+missing, ""); rec.Code == http.StatusOK {
+		t.Fatalf("deleting an unknown account succeeded: %s", rec.Body.String())
+	}
+	if f.auditFor("user.delete", missing) != nil {
+		t.Error("a refused delete was audited")
 	}
 }

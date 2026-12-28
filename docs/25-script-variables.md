@@ -33,8 +33,8 @@ to many devices** carry no variables, and the console says so. Parameters
 2. Open **Scripts → Script variables**, create a name such as
    `HUNTRESS_ACCOUNT_KEY`, and mark it **Secret** before entering a credential.
 3. Set a global value to reuse it across devices. Optionally override it for a
-   client, site, department or individual device; configuring every level is not
-   required. Inheritance, from least to most specific, is:
+   client, site, department or individual device, chosen in a tree; configuring
+   every level is not required. Inheritance, from least to most specific, is:
    **global → client → site → department → device**. Removing an override restores
    the next matching value; values from other clients are never a fallback.
 4. Edit the library script and select the variables it may receive. The definition
@@ -118,6 +118,22 @@ agents. Older agents continue running ordinary scripts without this context.
 | `RMM_AGENT_HOSTNAME` | Current device hostname |
 | `RMM_CLIENT_ID` / `RMM_CLIENT_NAME` | Client ID / name |
 | `RMM_SITE_ID` / `RMM_SITE_NAME` | Site ID / name |
+
+A task that runs on check failure (see
+[Run on check failure](10-monitoring-policies.md#run-on-check-failure)) also gets
+the check that started it (agent **0.14.0 or later**; older agents still run the
+script without these check variables):
+
+| Variable | Value |
+| --- | --- |
+| `RMM_CHECK_ID` / `RMM_CHECK_NAME` | Check ID / name |
+| `RMM_CHECK_TYPE` | Check type, such as `winservice` or `script` |
+| `RMM_CHECK_STATUS` | `failing`, or `warning` for a task that also runs on warning |
+| `RMM_CHECK_OUTPUT` | The check's last output on one line: line breaks, tabs and invisible formatting become single spaces, at most 1024 characters |
+| `RMM_ALERT_ID` | The alert the run belongs to |
+
+The output comes from the device and is data: quote it, and never pass it to
+`eval`, `Invoke-Expression` or `sh -c`.
 
 Unassigned relationships produce empty strings. These variables cannot be replaced
 by user-defined names. They apply to jobs, including ad hoc scripts and scheduled

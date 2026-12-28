@@ -35,6 +35,30 @@ var editPermissions = map[string]struct{ view, manage string }{
 	models.EditPatchPolicy: {models.PermPatchPoliciesManage, models.PermPatchPoliciesManage},
 }
 
+func isCheckFailureTaskTarget(kind string, t *store.EditTarget) bool {
+	if kind != models.EditTask || t == nil {
+		return false
+	}
+	sk, _ := t.Object["schedule_kind"].(string)
+	return sk == models.ScheduleCheckFailure
+}
+
+func stringSliceField(raw any) []string {
+	switch xs := raw.(type) {
+	case []string:
+		return xs
+	case []any:
+		out := make([]string, 0, len(xs))
+		for _, item := range xs {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
 // editTargetVisible reports whether the caller may see the object a proposal
 // is about, as its own screen would show it.
 func (s *Server) editTargetVisible(r *http.Request, kind string, t *store.EditTarget) (bool, error) {
@@ -45,7 +69,15 @@ func (s *Server) editTargetVisible(r *http.Request, kind string, t *store.EditTa
 	switch kind {
 	case models.EditScript:
 		return true, nil // the library is global and read by anyone with scripts.view
-	case models.EditCheck, models.EditTask:
+	case models.EditCheck:
+		visible, _, err := s.attachmentAccess(r, attachmentsOf(t))
+		return visible, err
+	case models.EditTask:
+		if isCheckFailureTaskTarget(kind, t) {
+			id, _ := t.Object["id"].(string)
+			visible, _, err := s.taskAccess(r, &models.Task{ID: id, ScheduleKind: models.ScheduleCheckFailure})
+			return visible, err
+		}
 		visible, _, err := s.attachmentAccess(r, attachmentsOf(t))
 		return visible, err
 	}
@@ -55,8 +87,9 @@ func (s *Server) editTargetVisible(r *http.Request, kind string, t *store.EditTa
 	return false, nil
 }
 
-// redactEditView keeps, for a restricted caller, only the attachments and
-// excluded devices it may see; an unrestricted one sees the view as it is.
+// redactEditView keeps, for a restricted caller, only the attachments,
+// exceptions and trigger checks it may see; an unrestricted one sees the
+// view as it is.
 func (s *Server) redactEditView(r *http.Request, v *models.EditView) {
 	uid := s.scopeUserID(r)
 	if uid == "" || v == nil {
@@ -81,6 +114,25 @@ func (s *Server) redactEditView(r *http.Request, v *models.EditView) {
 		}
 	}
 	v.Exclusions = excl
+	scopes := v.ExcludedScopes[:0:0]
+	for _, e := range v.ExcludedScopes {
+		if ok, err := s.store.ExceptionVisibleToUser(r.Context(), uid, e); err == nil && ok {
+			scopes = append(scopes, e)
+		}
+	}
+	v.ExcludedScopes = scopes
+	if ids := stringSliceField(v.Fields["trigger_check_ids"]); len(ids) > 0 {
+		fields := make(map[string]any, len(v.Fields))
+		for k, val := range v.Fields {
+			fields[k] = val
+		}
+		if visible, err := s.visibleTriggerCheckIDs(r, ids); err == nil {
+			fields["trigger_check_ids"] = visible
+		} else {
+			fields["trigger_check_ids"] = []string{}
+		}
+		v.Fields = fields
+	}
 }
 
 // attachmentsOf rebuilds a check's or task's attachments from its view.
@@ -278,7 +330,11 @@ func (s *Server) editNames(r *http.Request, views ...models.EditView) map[string
 		for _, id := range v.Exclusions {
 			agent(id)
 		}
+		scopes := make([]models.ScopeRef, 0, len(v.Assignments)+len(v.ExcludedScopes))
 		for _, a := range v.Assignments {
+			scopes = append(scopes, models.ScopeRef{ScopeType: a.ScopeType, ScopeID: a.ScopeID})
+		}
+		for _, a := range append(scopes, v.ExcludedScopes...) {
 			if a.ScopeType == models.ScopeAgent {
 				agent(a.ScopeID)
 				continue
@@ -286,7 +342,25 @@ func (s *Server) editNames(r *http.Request, views ...models.EditView) map[string
 			if uid != "" || a.ScopeID == "" {
 				continue // scope names are an administrator's view; policies are global
 			}
-			add(a.ScopeType+":"+a.ScopeID, a.ScopeID, func() (string, error) { return s.store.ScopeName(ctx, a.ScopeType, a.ScopeID) })
+			add(a.String(), a.ScopeID, func() (string, error) { return s.store.ScopeName(ctx, a.ScopeType, a.ScopeID) })
+		}
+		if hasPermission(r, models.PermChecksView) {
+			for _, id := range stringSliceField(v.Fields["trigger_check_ids"]) {
+				id := id
+				add("check:"+id, id, func() (string, error) {
+					c, err := s.store.GetCheck(ctx, id)
+					if err != nil {
+						return "", err
+					}
+					if uid != "" {
+						ok, _, err := s.attachmentAccess(r, c.Attachments)
+						if err != nil || !ok {
+							return "", err
+						}
+					}
+					return c.Name, nil
+				})
+			}
 		}
 	}
 	return names
@@ -332,8 +406,14 @@ func (s *Server) lockEditDecision(w http.ResponseWriter, r *http.Request) (*mode
 		if err != nil {
 			return nil, nil, err
 		}
-		if scoped && !s.requireAttachments(w, r, attachmentsOf(target), true) {
-			return nil, nil, errConfigResponse
+		if scoped {
+			if isCheckFailureTaskTarget(p.Kind, target) {
+				if !s.requireTaskAccess(w, r, &models.Task{ID: p.TargetID, ScheduleKind: models.ScheduleCheckFailure}, true) {
+					return nil, nil, errConfigResponse
+				}
+			} else if !s.requireAttachments(w, r, attachmentsOf(target), true) {
+				return nil, nil, errConfigResponse
+			}
 		}
 	}
 	if target != nil && !s.requireEditDestinations(w, r, p, target) {
@@ -357,11 +437,45 @@ func (s *Server) requireEditDestinations(w http.ResponseWriter, r *http.Request,
 			return false
 		}
 	}
+	c, cErr := decodeEditChanges(p)
+	if p.Kind == models.EditCheck && cErr == nil && len(c.Attach) > 0 {
+		linkedTasks, err := s.store.CheckTriggerTasks(r.Context(), p.TargetID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return false
+		}
+		if len(linkedTasks) > 0 {
+			if !hasPermission(r, models.PermTasksManage) {
+				writeErr(w, http.StatusForbidden, "missing permission: "+models.PermTasksManage)
+				return false
+			}
+			for i := range linkedTasks {
+				if !s.requireTaskAccess(w, r, &linkedTasks[i], true) {
+					return false
+				}
+			}
+		}
+	}
+	if p.Kind == models.EditTask && cErr == nil && len(c.Fields) > 0 {
+		resultingKind, _ := target.Object["schedule_kind"].(string)
+		if rawKind, ok := c.Fields["schedule_kind"]; ok {
+			var k string
+			if json.Unmarshal(rawKind, &k) == nil {
+				resultingKind = k
+			}
+		}
+		_, setsTriggers := c.Fields["trigger_check_ids"]
+		if setsTriggers || resultingKind == models.ScheduleCheckFailure {
+			if !hasPermission(r, models.PermChecksView) {
+				writeErr(w, http.StatusForbidden, "missing permission: "+models.PermChecksView)
+				return false
+			}
+		}
+	}
 	if s.scopeUserID(r) == "" {
 		return true
 	}
-	c, err := decodeEditChanges(p)
-	if err != nil {
+	if cErr != nil {
 		writeErr(w, http.StatusUnprocessableEntity, "invalid proposal changes")
 		return false
 	}
@@ -372,6 +486,30 @@ func (s *Server) requireEditDestinations(w http.ResponseWriter, r *http.Request,
 			}
 			if !s.lockAttachmentAgent(w, r, a) || !s.requireAttachmentTarget(w, r, a) {
 				return false
+			}
+		}
+	}
+	if p.Kind == models.EditTask {
+		if raw, ok := c.Fields["trigger_check_ids"]; ok {
+			var ids []string
+			if json.Unmarshal(raw, &ids) == nil && len(ids) > 0 {
+				if err := s.store.LockTriggerChecks(r.Context(), ids, true); err != nil {
+					writeConfigError(w, err)
+					return false
+				}
+				for _, id := range ids {
+					chk, err := s.store.GetCheck(r.Context(), id)
+					if errors.Is(err, store.ErrNotFound) {
+						continue // deleted check is not an out-of-scope violation; reject stays possible
+					}
+					if err != nil {
+						writeErr(w, http.StatusInternalServerError, err.Error())
+						return false
+					}
+					if !s.requireAttachments(w, r, chk.Attachments, true) {
+						return false
+					}
+				}
 			}
 		}
 	}
@@ -595,15 +733,15 @@ func (s *Server) editSteps(p *models.EditProposal, t *store.EditTarget, c *model
 			}
 			steps = append(steps, editStep{name, delAsg, map[string]string{"aid": aid}, nil})
 		}
-		for _, agentID := range c.IncludeDevices {
-			steps = append(steps, editStep{"include " + agentID, delExcl, map[string]string{"id": id, "agentID": agentID}, nil})
+		for _, e := range c.Inclusions() {
+			steps = append(steps, editStep{"include " + e.String(), delExcl, map[string]string{"id": id, "scopeType": e.ScopeType, "scopeID": e.ScopeID}, nil})
 		}
 		for _, a := range c.AddAssignments {
 			steps = append(steps, editStep{"assign " + a.ScopeType + ":" + a.ScopeID, addAsg, map[string]string{"id": id},
 				assignmentTarget{ScopeType: a.ScopeType, ScopeID: a.ScopeID, OS: a.OS, Role: a.Role}})
 		}
-		for _, agentID := range c.ExcludeDevices {
-			steps = append(steps, editStep{"exclude " + agentID, addExcl, map[string]string{"id": id}, map[string]string{"agent_id": agentID}})
+		for _, e := range c.Exclusions() {
+			steps = append(steps, editStep{"exclude " + e.String(), addExcl, map[string]string{"id": id}, e})
 		}
 	}
 	return steps

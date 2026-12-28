@@ -114,7 +114,18 @@ known egress IPs; leave it empty for cloud connectors with dynamic egress.
    [07-guardrails-security](07-guardrails-security.md).
 5. **Least privilege.** The `/mcp` group requires `mcp.use`, not broad admin
    access.
-6. **Single replica.** MCP requests can use durable PostgreSQL state, but the
+6. **Rate limits.** Each bearer token may make `RMM_MCP_RATE_LIMIT` requests a
+   minute (default 300), counted after authentication, so one busy consumer
+   cannot spend another's budget. In front of authentication, each source
+   address may make `RMM_MCP_IP_RATE_LIMIT` requests a minute (default 600).
+   Over either limit the server answers `429`. One tool call through a gateway
+   costs about three requests (`initialize`, `notifications/initialized`,
+   `tools/call`), and every consumer behind an aggregating gateway (LiteLLM, for
+   example) shares the gateway's address. If such a gateway reaches the
+   per-address limit, raise `RMM_MCP_IP_RATE_LIMIT` and set
+   `RMM_MCP_ALLOWED_IPS` to the gateway's address: a request with an unknown
+   token costs database lookups before it is refused.
+7. **Single replica.** MCP requests can use durable PostgreSQL state, but the
    wider control plane's hub/relay/scheduler are not distributed. The supported
    deployment is one server replica.
 
@@ -155,6 +166,7 @@ known egress IPs; leave it empty for cloud connectors with dynamic egress.
 | Enable a task, check or policy it proposed | ❌ the database refuses an unreviewed proposal |
 | Execute a script directly | ❌ |
 | Move or delete devices | ⚠️ propose only, with `clients.manage` / `devices.delete`; a person approves it, and a deletion needs the device count typed |
+| Change who must approve remote desktop sessions | ⚠️ propose only, with `devices.remote.approval`; a signed-in person approves it in the console |
 | Delete a group, site or company | ❌ |
 
 ### Proposing script variables and library scripts
@@ -164,6 +176,16 @@ over MCP as in the chat: proposals wait for an unrestricted operator to approve
 them in Scripts, a proposed variable never takes a value from the model, and a
 proposed library script cannot run, be scheduled or be released for AI autonomy
 before approval. See [25-script-variables](25-script-variables.md#ai-chat-and-mcp).
+
+### Proposing remote access approval
+
+`propose_remote_approval` works over MCP as in the chat
+([06-ai-chat](06-ai-chat.md#changing-remote-access-approval)). The connector's
+token cannot approve its own proposal, over MCP or REST. The same token could
+still change the setting directly through REST
+(`PUT /api/devices/{id}/remote-approval` and its siblings), as with every
+permission a role carries, so give a connector `devices.remote.approval` only if
+you want proposals from it.
 
 ### Proposing policies and patch policies
 

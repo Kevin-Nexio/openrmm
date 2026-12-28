@@ -211,6 +211,23 @@ daily-at-time; enabled toggle). Show last run + link to the jobs it produced
   agent. Communicate clearly that assigning to a client/site pushes these
   checks/tasks to **all agents in scope** (inheritance).
 
+### Choosing where something applies
+A client, site, department or device is always chosen in the same tree
+(`openrmm/src/scope-tree.jsx`), the one of a user's **Access scope**: Client ▸
+Site ▸ Department ▸ device, so two sites of the same name are told apart by the
+client they are under. Do not list clients, sites or devices in a flat select.
+
+- `ScopeTree` is the tree: a search that keeps the branches of what it finds,
+  "N selected" to see only what is chosen, and 100 rows per branch before "Show
+  more". `single` takes one place, `cascade` turns a branch into the devices
+  under it now, `pickable` limits what can be chosen, and `taken` locks what is
+  already in use.
+- `ScopeAdder` is a button that opens the tree and adds what was chosen to a
+  list: assignments and exceptions.
+- `ScopePlace` writes a place in a list, in a review or in a history as
+  "Acme ▸ Main ▸ Finance", and a device in no site as "No site ▸ PC-1".
+- `useScopeOrg` loads the organization within the permissions of the user.
+
 ### 10.6 Alerts center ⭐
 - Dashboard-prominent. Table of alerts: severity (info/warning/error), source
   (check/task/agent), status (new/acked/resolved), message, device, time.

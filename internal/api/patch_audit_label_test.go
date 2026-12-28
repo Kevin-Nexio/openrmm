@@ -12,8 +12,8 @@ import (
 	"github.com/p1ngu/rmm/internal/protocol"
 )
 
-// A patch approval is audited against the patch's id with an empty detail, so
-// the audit screen's Target column showed a bare UUID. The audit list now names
+// A patch approval is audited against the patch's id, so the audit screen's
+// Target column showed a bare UUID. The audit list now names
 // the patch, as it does for legacy alert actions, without touching the stored
 // entry.
 func TestPatchDecisionsAreNamedInTheAuditLogIntegration(t *testing.T) {
@@ -75,8 +75,13 @@ func TestPatchDecisionsAreNamedInTheAuditLogIntegration(t *testing.T) {
 		if e.TargetLabel != label {
 			t.Errorf("%s on %s is labelled %q, want %q", e.Action, e.Target, e.TargetLabel, label)
 		}
-		if string(e.Detail) != "{}" {
-			t.Errorf("the stored detail of %s changed: %s", e.Action, e.Detail)
+		// The decision's own detail, and nothing for the entry added above.
+		var detail map[string]any
+		if err := json.Unmarshal(e.Detail, &detail); err != nil {
+			t.Fatal(err)
+		}
+		if decided := e.Target != gone; decided != (detail["scope"] == "global" && detail["devices"] == 1.0) || (!decided && len(detail) != 0) {
+			t.Errorf("the stored detail of %s on %s: %s", e.Action, e.Target, e.Detail)
 		}
 	}
 	if len(seen) != len(want) {

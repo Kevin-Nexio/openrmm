@@ -1,6 +1,6 @@
 # 09 — Roadmap
 
-Phased plan toward a complete RMM, and where it stands at v0.13.0. Phases 0–4 are
+Phased plan toward a complete RMM, and where it stands at v0.15.1. Phases 0–4 are
 **done**; what remains is listed under each phase and at the end.
 
 ## ✅ Phase 0 — Skeleton (done)
@@ -26,7 +26,7 @@ circuit breaker and a global pause ([23-ai-autonomy](23-ai-autonomy.md)).
   with thresholds, history, and a server-driven scheduler.
 - **Scheduled tasks** (interval/daily/weekly) dispatched as pre-approved automation.
 - **Policies** assigned to client/site/department/agent or every device, narrowed
-  by OS and device role, with per-device exceptions and an on/off switch; agents
+  by OS and device role, with exceptions and an on/off switch; agents
   inherit checks/tasks ([10](10-monitoring-policies.md)).
 - **Alerts** with auto-raise/auto-resolve, dedup, ack/resolve, offline detection.
 - **Rich inventory** via gopsutil (CPU, memory, disks, platform, uptime).
@@ -97,7 +97,7 @@ service restart on Windows). Publish with `make agent-dist`; tune with
 A first-class patch subsystem: **missing-patch inventory** (Windows KBs, Linux
 advisories/CVEs), a **catalog with per-patch approval + classification**,
 **patch policies** (maintenance windows, auto-approve security after N days,
-KB exclusions, OS/role filters and device exceptions), Pending/Approved/Declined
+KB exclusions, OS/role filters and exceptions), Pending/Approved/Declined
 catalog lists, **post-patch reboot orchestration**, and **compliance reporting** —
 all behind the existing approval/scope/audit guardrails, with a Patches tab, a
 device-drawer Patches view and a read-only `list_patches` AI tool. Requires agent

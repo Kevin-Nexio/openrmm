@@ -16,3 +16,9 @@ e-mail address out: this file is public.
 - Miquéias Gonçalves (GitHub: @P1N-GU) — project owner
 
 - Kevin Zimmermann (GitHub: @Kevin-Nexio) — signed 2026-11-20
+
+- Ryan Grimes (GitHub: @ryantgrimes) — signed 2026-11-27
+
+- H4yuk (GitHub: @H4yuk) — signed 2026-12-14
+
+- Miautrix (GitHub: @comarcat) — signed 2026-12-20

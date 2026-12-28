@@ -420,6 +420,49 @@ func TestDurableCheckExecutionDeduplicationAndStaleResults(t *testing.T) {
 	}
 }
 
+// The cadence anchor is the last dispatch, not the later arrival of its
+// result: anchored on the result, a 60-second check ran every 90 seconds.
+func TestLastCheckActivityAnchorsOnTheLastDispatch(t *testing.T) {
+	f := newAlertReliabilityFixture(t, "cadence")
+	ctx := context.Background()
+	if at, err := f.store.LastCheckActivity(ctx, f.check.ID, f.agent.ID); err != nil || !at.IsZero() {
+		t.Fatalf("anchor before any activity = %v, err=%v", at, err)
+	}
+	legacy := &models.CheckResult{CheckID: f.check.ID, AgentID: f.agent.ID, Status: models.CheckPassing, Output: "no execution"}
+	if _, _, err := f.store.RecordCheckResult(ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	if at, err := f.store.LastCheckActivity(ctx, f.check.ID, f.agent.ID); err != nil || !at.Equal(legacy.RanAt) {
+		t.Fatalf("anchor with only a result from before executions = %v, want %v, err=%v", at, legacy.RanAt, err)
+	}
+	dispatched := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Microsecond)
+	e1, created, err := f.store.CreateCheckExecution(ctx, f.check.ID, f.agent.ID, dispatched, 10*time.Second)
+	if err != nil || !created {
+		t.Fatalf("execution = %#v created=%v err=%v", e1, created, err)
+	}
+	result := &models.CheckResult{CheckID: f.check.ID, AgentID: f.agent.ID, ExecutionID: &e1.ID, Status: models.CheckPassing, Output: "ok"}
+	if _, disposition, err := f.store.RecordCheckResult(ctx, result); err != nil || disposition != CheckResultApplied {
+		t.Fatalf("result disposition=%q err=%v", disposition, err)
+	}
+	if !result.RanAt.After(dispatched) {
+		t.Fatalf("result ran_at %v should be after the dispatch %v", result.RanAt, dispatched)
+	}
+	if at, err := f.store.LastCheckActivity(ctx, f.check.ID, f.agent.ID); err != nil || !at.Equal(dispatched) {
+		t.Fatalf("anchor = %v, want the dispatch %v (not the result at %v), err=%v", at, dispatched, result.RanAt, err)
+	}
+	e2, created, err := f.store.CreateCheckExecution(ctx, f.check.ID, f.agent.ID, dispatched.Add(time.Minute), 10*time.Second)
+	if err != nil || !created {
+		t.Fatalf("second execution = %#v created=%v err=%v", e2, created, err)
+	}
+	agentID := f.agent.ID
+	if _, err := f.store.CancelPendingCheckExecutions(ctx, f.check.ID, &agentID); err != nil {
+		t.Fatal(err)
+	}
+	if at, err := f.store.LastCheckActivity(ctx, f.check.ID, f.agent.ID); err != nil || !at.Equal(dispatched) {
+		t.Fatalf("anchor after an undelivered (canceled) dispatch = %v, want %v, err=%v", at, dispatched, err)
+	}
+}
+
 func TestTimeoutCountsOnceAndCanBeIgnored(t *testing.T) {
 	f := newAlertReliabilityFixture(t, "timeout-once")
 	ctx := context.Background()

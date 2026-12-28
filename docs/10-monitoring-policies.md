@@ -112,6 +112,12 @@ agent returns a raw value/output; the server computes `passing`/`warning`/
 `failing`, stores a `check_result`, and raises or resolves the alert. Checks are
 **enabled on creation** by default.
 
+The interval runs from one dispatch to the next, not from the previous result:
+an agent that takes a few seconds to answer does not push the next run back.
+The scheduler looks for due checks every 30 seconds, so an interval that is a
+multiple of 30 seconds runs exactly on time and any other interval runs on the
+first pass after it (a 45-second check every 60 seconds), never earlier.
+
 ### A dispatch is tracked, not fired and forgotten
 
 Each `run_check` becomes a row in `check_executions` with a deadline of
@@ -162,6 +168,7 @@ Rows waiting for review are badged **AI proposal** in the console. See
 | `interval` | `interval_sec` | every N seconds |
 | `daily` | `run_at_minute` (minutes since midnight in `timezone`) | once per day at that time |
 | `weekly` | `days_of_week` (bitmask, bit N = `time.Weekday` N, 0=Sun) + `run_at_minutes[]` | on each selected weekday, at every listed time |
+| `on_check_failure` | `trigger_check_ids[]` + limits (see [Run on check failure](#run-on-check-failure)) | on the device where one of its checks fails, once per alert |
 
 **Time zone.** `timezone` is the IANA zone (`America/New_York`, `Europe/Lisbon`,
 `UTC`) that `run_at_minute`, `run_at_minutes` and the weekdays are read in,
@@ -177,11 +184,90 @@ Weekly is due-computed in `scheduler.taskDue` by finding the most recent
 comparing it to the last run — so every day/time slot fires once and a missed
 slot still runs on the next tick.
 
+**Execution timeout.** `timeout_sec` sets how long each job created by the task
+may run on an agent (`5`–`86400` seconds, default `600` / 10 minutes), covering
+both scheduled runs and manual **Run now** runs. Older agents ignore the new
+wire field and keep their 10-minute default; updated agents enforce the task's
+timeout and report `[timed out after <duration>]` on `stderr` if exceeded.
+
+**One run at a time per device.** The scheduler does not start a task on a
+device while its previous run there may still be going: an unfinished run
+queued or sent less than its timeout (at least the 10 minutes an older agent
+keeps) plus 5 minutes ago. A task whose timeout is longer than its interval
+therefore does not stack up runs; it runs again once the previous run
+finishes. A run whose result never arrives, or one the agent's full queue
+refused (re-sent only when it reconnects), stops holding the task after that
+time. Tasks run only on connected devices, so nothing stacks up for an offline
+one. **Run now** is not held back.
+
 **Run on demand.** `POST /api/tasks/{id}/run` (`tasks.manage`) enqueues the task
 immediately on all its current target agents, outside the schedule (offline
-agents get it on reconnect); `GET /api/tasks/{id}/targets` returns the agent
+agents get it on reconnect), audited as `task.start` with the caller and the
+task's timeout; `GET /api/tasks/{id}/targets` returns the agent
 count so the UI can confirm before firing. Both resolve a policy task's agents
 via `AgentIDsForPolicy` and are narrowed to the caller's access scope.
+
+### Run on check failure
+
+A task with `schedule_kind` `on_check_failure` is a fix that runs where a
+problem is found. It is linked to one or more checks (`trigger_check_ids`, at
+most 50) and has no schedule and **no targets of its own**: when one of those
+checks fails on a device, the task runs on that device, wherever the check
+applies (directly or through a policy). Targets are refused (`400` on create,
+`409` on attach), and so is **Run now** (`409`).
+
+It starts when the check's alert opens, after the check's `failure_count`, and
+once per alert: the decision is stored per task and alert, so the same check
+result processed again does not start it twice, and a check that stays failing
+does not start it again until the alert resolves and a new one opens. It does
+not start:
+
+- while the check is only in **warning**, unless the task has
+  `trigger_on_warning` (off by default);
+- for a check run that **timed out**, even when the timeout counts towards the
+  failure (a later real failure of the same alert does start it);
+- during a **maintenance window** or **alert suppression** (the alert is
+  suppressed);
+- while a previous run of the task may still be going on the device (see *One
+  run at a time per device*);
+- within `trigger_cooldown_sec` (`60`–`86400`, default `900`) of its last run
+  for the same check and device; a later result of the same alert decides;
+- more than `trigger_max_runs` (`1`–`100`, default `3`) times for the same
+  check and device in 24 hours. Over that limit the alert timeline records that
+  the task did not start.
+
+Checks run on the agent, so the device is connected when a failure arrives; if
+it disconnects before the job is sent, the job waits for it like any other job.
+The job is pre-approved, like a scheduled run, and these limits are the task's
+own: the AI autonomy pause switch and circuit breaker do not apply to it.
+
+Server alert rules (`connectivity`, `job_failure`, `patch_failure`,
+`reboot_pending`, `agent_outdated`) cannot be linked; a task linked to the job
+failure rule could start itself. A disabled task, and an AI proposal nobody has
+accepted, never starts.
+
+**What the script gets.** The check, its status and a one-line copy of its last
+output reach the script as environment variables (`RMM_CHECK_ID`,
+`RMM_CHECK_NAME`, `RMM_CHECK_TYPE`, `RMM_CHECK_STATUS`, `RMM_CHECK_OUTPUT`,
+`RMM_ALERT_ID`), on agents 0.14.0 and later and
+never in CMD; see [Script variables](25-script-variables.md).
+
+**Where runs show.** Each start, refusal over the limit or failure to start is
+an event on the alert's timeline (`task_run`, with a link to the job) and an
+audit entry `task.check_failure_run` written by `scheduler`, marked
+`"automatic": true`. Like the other machine-written entries it is removed after
+`RMM_AUDIT_RETENTION_DAYS` (see [Retention](07-guardrails-security.md#retention)).
+Run history is kept in `task_check_runs`.
+
+**Access.** Who may see and change the task follows from its checks, as it
+would from a task's own targets: a restricted user sees it when one of its
+checks reaches a device in their scope, and changes it only when every one of
+them does, directly. Linking a check needs `checks.view`, the right to
+change that check, and an approved check (unreviewed AI check proposals cannot
+be linked). Attaching a check that triggers an `on_check_failure` task also
+requires `tasks.manage` and the right to manage every linked task, and policy
+activation reviews list and seal every `on_check_failure` task linked to the
+policy's checks. A policy cannot include such a task directly.
 
 ## Shared checks and tasks
 
@@ -224,7 +310,8 @@ site, a department, or a specific agent (`policy_assignments`). An agent
 inherits every policy whose scope covers it (its own id, its department, its
 site, or its client). The console's policy drawer assigns to any of the four
 (`POST /api/policies/{id}/assignments`, where a department is `scope_type:
-group`) and shows a department with its site, since two sites may each have one
+group`), chosen in a [tree](14-frontend-design-brief.md#choosing-where-something-applies),
+and lists each with its client and site, since two clients may each have a site
 of the same name. Resolution happens
 in the store (`ChecksForAgent` / `TasksForAgent`), so one policy can push a
 baseline of checks/tasks to a whole client at once.
@@ -277,11 +364,27 @@ policy; they are not an access boundary. Keep a secret for one kind of device
 in the client, site, department or device scope of those devices rather than
 in a global value, and correct the role of devices whose policies matter.
 
-**Exceptions** leave chosen devices out of a policy whichever assignment
-reaches them (`GET/POST /api/policies/{id}/exclusions`,
-`DELETE /api/policies/{id}/exclusions/{agentID}`, `policies.manage`, audited as
-`policy.exclude` / `policy.include`). The Exceptions tab of the policy drawer
-lists them; patch policies have the same in their form.
+**Exceptions** leave a client, a site, a department or a device out of a policy
+(`GET/POST /api/policies/{id}/exclusions`,
+`DELETE /api/policies/{id}/exclusions/{scopeType}/{scopeID}`, `policies.manage`,
+audited as `policy.exclude` / `policy.include`). The Exceptions tab of the
+policy drawer lists them with their kind, client and site, and how many devices
+each leaves out; patch policies have the same in their form.
+
+- An exception always wins, even over an assignment to a narrower scope. With
+  Site A left out, an assignment to one device of Site A does not reach it.
+- An exception for a client, site or department covers every device in it. A
+  device that joins later is left out too. A device that moves elsewhere is no
+  longer covered. So whoever may move devices, for example a user restricted to
+  that client, can take one out of the policy by moving it into a department
+  that is left out. Where that matters, leave out single devices instead.
+- Adding or removing an exception takes the same rights over its scope as an
+  assignment. The list shows only what the reader may see.
+- Deleting a client, site, department or device removes its exceptions. The
+  devices of a deleted client or department stay enrolled without it, so a
+  policy that still reaches them, for example one assigned to every device,
+  applies to them from then on. Move the devices or change the policy first if
+  that is not wanted.
 
 Every query that decides what reaches a device — effective tasks and checks,
 the check scheduler, "run now", check coverage, the governing server rule, the
@@ -333,8 +436,8 @@ with the policy name and the number of tasks and checks approved.
 ### Policies proposed by AI Chat and MCP
 
 `propose_policy` creates a policy **in one piece**: its name, where it applies
-(clients, sites, departments or devices), and the tasks and checks or server
-alert rules it carries, with the same fields and validation as `propose_task`
+and what it leaves out (clients, sites, departments or devices), and the tasks
+and checks or server alert rules it carries, with the same fields and validation as `propose_task`
 and `propose_check` (at most 25 of each). All of it is written in one
 transaction, **switched off** and attributed (`proposed_by`), and a refusal
 anywhere in the request writes nothing. The database refuses to switch on an
@@ -385,7 +488,8 @@ author, without deleting the alert or disabling the check. Silence one alert wit
 with `RMM_ALERT_RETENTION_DAYS`, `RMM_CHECK_RESULT_RETENTION_DAYS` and
 `RMM_NOTIFICATION_RETENTION_DAYS`. The purge never age-deletes an active alert, a
 pending check execution, or queued mail — it trims history, it does not drop work
-still in flight.
+still in flight. What each device's [History tab](29-device-history.md) keeps of
+its own lasts 365 days (`RMM_DEVICE_HISTORY_RETENTION_DAYS`).
 
 ## Endpoint summary
 

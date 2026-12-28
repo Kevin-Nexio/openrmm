@@ -67,7 +67,7 @@ SELECT 'admin', permission FROM (VALUES
     ('policies.view'), ('policies.manage'),
     ('scripts.view'), ('scripts.manage'),
     ('patches.view'), ('patches.manage'), ('patches.policies.manage'),
-    ('devices.view'), ('devices.manage'), ('devices.delete'), ('devices.remote'), ('devices.files'), ('devices.terminal'), ('devices.remote.share'),
+    ('devices.view'), ('devices.manage'), ('devices.delete'), ('devices.remote'), ('devices.files'), ('devices.terminal'), ('devices.remote.share'), ('devices.remote.approval'),
     ('clients.view'), ('clients.manage'),
     ('reports.view'), ('audit.view'),
     ('settings.manage'), ('enrollment.manage'), ('api_tokens.manage'), ('users.manage'), ('users.email.manage'), ('roles.manage'),
@@ -710,7 +710,7 @@ CREATE INDEX IF NOT EXISTS idx_agent_patches_status ON agent_patches(status);
 CREATE TABLE IF NOT EXISTS patch_approvals (
     id          UUID PRIMARY KEY,
     patch_id    UUID NOT NULL REFERENCES patches(id) ON DELETE CASCADE,
-    scope_type  TEXT NOT NULL DEFAULT '',  -- ''=global | client|site|agent
+    scope_type  TEXT NOT NULL DEFAULT '',  -- ''=global | client|site|group|agent
     scope_id    TEXT NOT NULL DEFAULT '',
     decision    TEXT NOT NULL DEFAULT 'approve', -- approve|decline
     source      TEXT NOT NULL DEFAULT 'manual',  -- manual|policy
@@ -828,7 +828,9 @@ CREATE TABLE IF NOT EXISTS notifications (
     dedupe_key      TEXT        NOT NULL DEFAULT '',
     lease_token     UUID,
     lease_until     TIMESTAMPTZ,
-    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    delivery_context JSONB CONSTRAINT notifications_delivery_context_object
+        CHECK (delivery_context IS NULL OR jsonb_typeof(delivery_context) = 'object')
 );
 
 -- Drives the worker's claim query; partial so it stays small as sent rows pile up.
@@ -1458,6 +1460,412 @@ ALTER TABLE agents
     ADD COLUMN IF NOT EXISTS device_key_changed_at TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS device_key_changed_by TEXT NOT NULL DEFAULT '';
 
+-- Migration 045: the last run of a task on a device comes from one index entry.
+CREATE INDEX IF NOT EXISTS idx_jobs_task_agent_created
+    ON jobs (task_id, agent_id, created_at DESC)
+    WHERE task_id IS NOT NULL;
+DROP INDEX IF EXISTS idx_jobs_task;
+
+-- Migration 046: the names a device reports, from which its hostname is chosen.
+ALTER TABLE agents
+    ADD COLUMN IF NOT EXISTS reported_hostname TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS computer_name TEXT NOT NULL DEFAULT '';
+
+-- Migration 047: configurable execution timeout for scheduled tasks and jobs.
+ALTER TABLE tasks
+    ADD COLUMN IF NOT EXISTS timeout_sec INTEGER NOT NULL DEFAULT 600;
+ALTER TABLE tasks
+    DROP CONSTRAINT IF EXISTS tasks_timeout_valid;
+ALTER TABLE tasks
+    ADD CONSTRAINT tasks_timeout_valid
+    CHECK (timeout_sec BETWEEN 5 AND 86400);
+
+ALTER TABLE jobs
+    ADD COLUMN IF NOT EXISTS timeout_sec INTEGER NOT NULL DEFAULT 600;
+ALTER TABLE jobs
+    DROP CONSTRAINT IF EXISTS jobs_timeout_valid;
+ALTER TABLE jobs
+    ADD CONSTRAINT jobs_timeout_valid
+    CHECK (timeout_sec BETWEEN 5 AND 86400);
+
+-- The scheduler asks, every tick and for each task on each online device,
+-- whether the task's previous run there is unfinished. Jobs are kept, so the
+-- index of a task's runs on a device (045) holds every run ever made; this one
+-- holds only the unfinished few.
+CREATE INDEX IF NOT EXISTS idx_jobs_task_unfinished ON jobs (task_id, agent_id)
+    WHERE status IN ('pending', 'sent', 'running');
+
+-- Migration 048: OS reboot observations separated from reboot requests.
+-- Legacy agents retain an unknown observation status.
+ALTER TABLE agents ADD COLUMN reboot_status TEXT NOT NULL DEFAULT 'unknown'
+ CHECK (reboot_status IN ('unknown','required','not_required'));
+ALTER TABLE agents ADD COLUMN reboot_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE agents ADD COLUMN reboot_checked_at TIMESTAMPTZ;
+ALTER TABLE agents ADD COLUMN reboot_boot_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE agents ADD COLUMN reboot_requested_at TIMESTAMPTZ;
+ALTER TABLE agents ADD COLUMN reboot_observed_at TIMESTAMPTZ;
+ALTER TABLE agents ADD COLUMN reboot_request_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE agents ADD COLUMN reboot_request_previous_at TIMESTAMPTZ;
+
+-- Before OS observations, pending flags came from patch installation results.
+ALTER TABLE agents ADD COLUMN reboot_patch_required BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE agents ADD COLUMN reboot_patch_required_at TIMESTAMPTZ;
+UPDATE agents SET reboot_patch_required=TRUE,
+ reboot_patch_required_at=COALESCE(reboot_pending_since, now()) WHERE reboot_pending;
+
+-- Track server-dispatched install request IDs and consumed reboot results:
+-- unsolicited agent IDs cannot grow the table or forge reboot generations, and
+-- delayed A-B-A replays cannot resurrect a cleared flag. Empty IDs share one
+-- conservative lifetime slot per agent.
+CREATE TABLE agent_reboot_patch_results (
+ agent_id UUID NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+ request_id TEXT NOT NULL CHECK (octet_length(request_id)<=128),
+ dispatched_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+ recorded_at TIMESTAMPTZ,
+ PRIMARY KEY (agent_id, request_id)
+);
+CREATE INDEX idx_agent_reboot_patch_results_retention
+ ON agent_reboot_patch_results (COALESCE(recorded_at, dispatched_at))
+ WHERE request_id <> '';
+INSERT INTO agent_reboot_patch_results (agent_id,request_id,recorded_at)
+ SELECT id,'',now() FROM agents WHERE reboot_pending;
+
+-- Migration 049: patch scan attempts and catalog freshness.
+-- Each attempt is reserved before delivery. Server timestamps only.
+CREATE TABLE agent_patch_scan_state (
+ agent_id UUID PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+ request_id TEXT NOT NULL DEFAULT '',
+ refresh_metadata BOOLEAN NOT NULL DEFAULT FALSE,
+ status TEXT NOT NULL DEFAULT 'unknown',
+ last_attempt TIMESTAMPTZ,
+ deadline TIMESTAMPTZ,
+ last_success TIMESTAMPTZ,
+ last_metadata_refresh TIMESTAMPTZ,
+ scan_mode TEXT NOT NULL DEFAULT 'legacy',
+ error_code TEXT NOT NULL DEFAULT '',
+ consecutive_failures INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO agent_patch_scan_state (agent_id, last_success)
+SELECT id, last_patch_scan FROM agents WHERE last_patch_scan IS NOT NULL;
+
+-- An inventory observation predating an install claim must not reopen it.
+ALTER TABLE agent_patches ADD COLUMN install_claimed_at TIMESTAMPTZ;
+ALTER TABLE agent_patches ADD COLUMN install_result_at TIMESTAMPTZ;
+
+-- Migration 050: Client and Site alert email recipient routing.
+CREATE TABLE IF NOT EXISTS notification_routes (
+    id UUID PRIMARY KEY,
+    client_id UUID UNIQUE REFERENCES clients(id) ON DELETE CASCADE,
+    site_id UUID UNIQUE REFERENCES sites(id) ON DELETE CASCADE,
+    mode TEXT NOT NULL CHECK (mode IN ('inherit','selected')),
+    version BIGINT NOT NULL CHECK (version > 0),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    updated_by TEXT NOT NULL,
+    CHECK ((client_id IS NOT NULL)::int + (site_id IS NOT NULL)::int = 1)
+);
+CREATE TABLE IF NOT EXISTS notification_route_users (
+    route_id UUID NOT NULL REFERENCES notification_routes(id) ON DELETE CASCADE,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    PRIMARY KEY (route_id,user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_notification_route_users_user ON notification_route_users (user_id);
+CREATE INDEX IF NOT EXISTS idx_user_scopes_type_id ON user_scopes (scope_type, scope_id);
+ALTER TABLE alerts ADD COLUMN IF NOT EXISTS notification_route_snapshot JSONB NOT NULL DEFAULT '{"mode":"automatic"}'
+    CHECK (jsonb_typeof(notification_route_snapshot) = 'object');
+
+-- Migration 051: tasks that run when a check fails (#350).
+ALTER TABLE tasks
+    ADD COLUMN IF NOT EXISTS trigger_on_warning BOOLEAN NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS trigger_cooldown_sec INTEGER NOT NULL DEFAULT 900,
+    ADD COLUMN IF NOT EXISTS trigger_max_runs INTEGER NOT NULL DEFAULT 3;
+ALTER TABLE tasks DROP CONSTRAINT IF EXISTS tasks_trigger_limits_valid;
+ALTER TABLE tasks ADD CONSTRAINT tasks_trigger_limits_valid CHECK (
+    trigger_cooldown_sec BETWEEN 60 AND 86400 AND trigger_max_runs BETWEEN 1 AND 100);
+
+CREATE TABLE IF NOT EXISTS task_check_triggers (
+    task_id  UUID NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    check_id UUID NOT NULL REFERENCES checks(id) ON DELETE CASCADE,
+    PRIMARY KEY (task_id, check_id)
+);
+CREATE INDEX IF NOT EXISTS idx_task_check_triggers_check ON task_check_triggers (check_id);
+
+-- One decision per task and alert. The unique key is what makes a retried
+-- check state start the task once: the retry finds the row and stops. The
+-- check's name, type, status and output are kept as they were when the task
+-- started, for the job's RMM_CHECK_* variables and the alert timeline.
+CREATE TABLE IF NOT EXISTS task_check_runs (
+    id           UUID PRIMARY KEY,
+    task_id      UUID NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    check_id     UUID NOT NULL REFERENCES checks(id) ON DELETE CASCADE,
+    agent_id     UUID NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    alert_id     UUID NOT NULL REFERENCES alerts(id) ON DELETE CASCADE,
+    job_id       UUID REFERENCES jobs(id) ON DELETE SET NULL,
+    outcome      TEXT NOT NULL,
+    detail       TEXT NOT NULL DEFAULT '',
+    check_name   TEXT NOT NULL,
+    check_type   TEXT NOT NULL,
+    check_status TEXT NOT NULL,
+    check_output TEXT NOT NULL DEFAULT '',
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT task_check_runs_outcome_valid CHECK (outcome IN ('started', 'limit', 'failed')),
+    CONSTRAINT task_check_runs_once_per_alert UNIQUE (task_id, alert_id)
+);
+CREATE INDEX IF NOT EXISTS idx_task_check_runs_recent
+    ON task_check_runs (task_id, check_id, agent_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_task_check_runs_job ON task_check_runs (job_id) WHERE job_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_task_check_runs_alert ON task_check_runs (alert_id);
+
+ALTER TABLE jobs
+    ADD COLUMN IF NOT EXISTS requires_check_vars BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE check_states
+    ADD COLUMN IF NOT EXISTS last_timed_out BOOLEAN NOT NULL DEFAULT false;
+
+CREATE OR REPLACE FUNCTION task_check_trigger_guard() RETURNS TRIGGER AS $$
+DECLARE
+    kind TEXT;
+BEGIN
+    SELECT schedule_kind INTO kind FROM tasks WHERE id = NEW.task_id;
+    IF kind IS DISTINCT FROM 'on_check_failure' THEN
+        RAISE EXCEPTION 'only on_check_failure tasks may have check triggers' USING ERRCODE = '23514';
+    END IF;
+    IF EXISTS (SELECT 1 FROM task_attachments WHERE task_id = NEW.task_id) THEN
+        RAISE EXCEPTION 'an on_check_failure task may not have targets of its own' USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS task_check_triggers_guard ON task_check_triggers;
+CREATE TRIGGER task_check_triggers_guard
+    BEFORE INSERT OR UPDATE ON task_check_triggers
+    FOR EACH ROW EXECUTE FUNCTION task_check_trigger_guard();
+
+CREATE OR REPLACE FUNCTION task_attachment_trigger_guard() RETURNS TRIGGER AS $$
+DECLARE
+    kind TEXT;
+BEGIN
+    SELECT schedule_kind INTO kind FROM tasks WHERE id = NEW.task_id;
+    IF kind = 'on_check_failure' OR EXISTS (SELECT 1 FROM task_check_triggers WHERE task_id = NEW.task_id) THEN
+        RAISE EXCEPTION 'an on_check_failure task may not have targets of its own' USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS task_attachments_trigger_guard ON task_attachments;
+CREATE TRIGGER task_attachments_trigger_guard
+    BEFORE INSERT OR UPDATE ON task_attachments
+    FOR EACH ROW EXECUTE FUNCTION task_attachment_trigger_guard();
+
+CREATE OR REPLACE FUNCTION audit_is_machine_written(action TEXT) RETURNS BOOLEAN AS $$
+    SELECT action IN ('job.automated', 'job.result', 'task.check_failure_run');
+$$ LANGUAGE sql IMMUTABLE;
+
+-- The alert timeline records each decision.
+ALTER TABLE alert_events DROP CONSTRAINT IF EXISTS alert_events_type_valid;
+ALTER TABLE alert_events ADD CONSTRAINT alert_events_type_valid CHECK (
+    event_type IN ('opened', 'occurrence', 'escalated', 'acknowledged',
+                   'resolved', 'reopened', 'suppressed', 'unsuppressed', 'task_run'));
+
+-- Migration 052: hierarchical remote access approval policy and session consent tracking (#370).
+ALTER TABLE clients
+    ADD COLUMN IF NOT EXISTS remote_approval_required BOOLEAN DEFAULT NULL;
+ALTER TABLE sites
+    ADD COLUMN IF NOT EXISTS remote_approval_required BOOLEAN DEFAULT NULL;
+ALTER TABLE device_groups
+    ADD COLUMN IF NOT EXISTS remote_approval_required BOOLEAN DEFAULT NULL;
+ALTER TABLE agents
+    ADD COLUMN IF NOT EXISTS remote_approval_required BOOLEAN DEFAULT NULL;
+
+ALTER TABLE remote_sessions
+    ADD COLUMN IF NOT EXISTS require_approval BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS consent_decision TEXT NOT NULL DEFAULT '';
+
+-- Migration 053: AI/MCP proposals for remote access approval policy changes (#370).
+CREATE TABLE IF NOT EXISTS remote_approval_proposals (
+    id          UUID PRIMARY KEY,
+    scope_type  TEXT NOT NULL CHECK (scope_type IN ('client', 'site', 'group', 'agent')),
+    target_id   UUID,
+    agent_ids   UUID[] NOT NULL DEFAULT '{}',
+    required    BOOLEAN,
+    reason      TEXT NOT NULL DEFAULT '' CHECK (char_length(reason) <= 500),
+    status      TEXT NOT NULL DEFAULT 'awaiting_approval'
+                CHECK (status IN ('awaiting_approval', 'approved', 'completed', 'failed', 'rejected')),
+    proposed_by TEXT NOT NULL CHECK (proposed_by <> ''),
+    decided_by  TEXT NOT NULL DEFAULT '',
+    result      JSONB NOT NULL DEFAULT '{}',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at  TIMESTAMPTZ NOT NULL DEFAULT now() + interval '7 days',
+    decided_at  TIMESTAMPTZ,
+    CHECK (
+        (scope_type IN ('client', 'site', 'group') AND target_id IS NOT NULL AND cardinality(agent_ids) = 0)
+        OR
+        (scope_type = 'agent' AND target_id IS NULL AND cardinality(agent_ids) BETWEEN 1 AND 500)
+    ),
+    CHECK (scope_type <> 'client' OR required IS DISTINCT FROM FALSE),
+    CHECK (status = 'awaiting_approval' OR decided_by <> '')
+);
+
+CREATE INDEX IF NOT EXISTS idx_remote_approval_proposals_awaiting
+    ON remote_approval_proposals (created_at DESC) WHERE status = 'awaiting_approval';
+CREATE INDEX IF NOT EXISTS idx_remote_approval_proposals_proposer_awaiting
+    ON remote_approval_proposals (proposed_by, created_at DESC) WHERE status = 'awaiting_approval';
+CREATE INDEX IF NOT EXISTS idx_remote_approval_proposals_created
+    ON remote_approval_proposals (created_at DESC);
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'openrmm_app') THEN
+        GRANT SELECT, INSERT, UPDATE ON remote_approval_proposals TO openrmm_app;
+    END IF;
+END $$;
+
+-- Migration 054: pin AI chat conversations to the top of the sidebar, and mark
+-- the titles their owner typed so automatic naming leaves them alone.
+ALTER TABLE chat_sessions
+    ADD COLUMN IF NOT EXISTS pinned_at TIMESTAMPTZ;
+ALTER TABLE chat_sessions
+    ADD COLUMN IF NOT EXISTS title_custom BOOLEAN NOT NULL DEFAULT false;
+
+-- ===================== Device history (migration 055) =====================
+
+CREATE TABLE IF NOT EXISTS device_events (
+    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    agent_id    UUID NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    kind        TEXT NOT NULL CONSTRAINT device_events_kind_valid CHECK (kind IN
+                    ('patch_installed', 'patch_failed', 'patch_scan_failed',
+                     'restarted', 'agent_updated', 'online', 'offline')),
+    title       TEXT NOT NULL DEFAULT '',   -- the patch's title, when there is one
+    detail      JSONB NOT NULL DEFAULT '{}',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_device_events_agent ON device_events (agent_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_device_events_created ON device_events (created_at);
+
+-- The History tab reads the audit entries about one device by target.
+CREATE INDEX IF NOT EXISTS idx_audit_target ON audit_log (target, created_at DESC);
+-- … and the alerts raised on it, open or resolved.
+CREATE INDEX IF NOT EXISTS idx_alerts_agent_created ON alerts (agent_id, created_at DESC);
+-- … and its newest jobs. Jobs are never purged, so without the date a page read
+-- every job the device ever had. It also serves whatever read by agent alone.
+CREATE INDEX IF NOT EXISTS idx_jobs_agent_created ON jobs (agent_id, created_at DESC);
+DROP INDEX IF EXISTS idx_jobs_agent;
+
+-- Connection, agent version and restart changes are recorded from the agents
+-- row itself, so every code path that changes them is covered: the socket
+-- attach and detach, the offline sweep, heartbeats, re-registration and the
+-- inventory's boot time.
+CREATE OR REPLACE FUNCTION record_device_event() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.revoked_at IS NOT NULL THEN
+        RETURN NULL;
+    END IF;
+    IF NEW.status IS DISTINCT FROM OLD.status AND NEW.status IN ('online', 'offline') THEN
+        INSERT INTO device_events (agent_id, kind) VALUES (NEW.id, NEW.status);
+    END IF;
+    -- The version is whatever the agent says it is, so only its start is kept.
+    IF OLD.version <> '' AND NEW.version <> '' AND NEW.version IS DISTINCT FROM OLD.version THEN
+        INSERT INTO device_events (agent_id, kind, detail)
+        VALUES (NEW.id, 'agent_updated', jsonb_build_object('from', left(OLD.version, 100), 'to', left(NEW.version, 100)));
+    END IF;
+    -- A delayed inventory can move last_boot_at even on the same boot.
+    -- With a boot ID, only a change from a known ID confirms a restart.
+    IF OLD.reboot_boot_id <> '' AND NEW.reboot_boot_id <> ''
+       AND NEW.reboot_boot_id <> OLD.reboot_boot_id THEN
+        INSERT INTO device_events (agent_id, kind) VALUES (NEW.id, 'restarted');
+    ELSIF OLD.reboot_boot_id = '' AND NEW.reboot_boot_id = ''
+          AND OLD.last_boot_at IS NOT NULL AND NEW.last_boot_at > OLD.last_boot_at THEN
+        INSERT INTO device_events (agent_id, kind, detail, created_at)
+        VALUES (NEW.id, 'restarted', '{"estimated": true}', NEW.last_boot_at);
+    END IF;
+    -- A device causes these by itself, for as long as it keeps reconnecting, so
+    -- only the newest 1,000 of each kind are kept. Counting each kind on its own
+    -- keeps a bad connection from pushing out the restarts.
+    DELETE FROM device_events WHERE id IN (
+        SELECT id FROM (
+            SELECT id, row_number() OVER (PARTITION BY kind ORDER BY created_at DESC, id DESC) AS place
+            FROM device_events
+            WHERE agent_id = NEW.id AND kind IN ('online', 'offline', 'agent_updated', 'restarted')
+        ) ranked WHERE place > 1000);
+    RETURN NULL;
+END
+$$;
+
+DROP TRIGGER IF EXISTS agents_device_events ON agents;
+-- Heartbeats write these columns without changing them; those are left alone.
+CREATE TRIGGER agents_device_events
+    AFTER UPDATE OF status, version, reboot_boot_id, last_boot_at ON agents
+    FOR EACH ROW
+    WHEN (OLD.status IS DISTINCT FROM NEW.status
+          OR OLD.version IS DISTINCT FROM NEW.version
+          OR OLD.reboot_boot_id IS DISTINCT FROM NEW.reboot_boot_id
+          OR (NEW.reboot_boot_id = '' AND OLD.last_boot_at IS DISTINCT FROM NEW.last_boot_at))
+    EXECUTE FUNCTION record_device_event();
+
+-- Associate each approved patch with its outstanding install attempt.
+-- Older claims have no request ID and can still receive a legacy reply.
+ALTER TABLE agent_patches ADD COLUMN install_request_id TEXT;
+
+-- Migration 057: a policy and a patch policy can leave out a client, a site or a department,
+-- not only a device. An exception now names its scope the way an assignment
+-- does, and covers whatever devices the scope holds when the policy is
+-- resolved. Every existing exception stays: it becomes one for its device.
+ALTER TABLE policy_exclusions RENAME COLUMN agent_id TO scope_id;
+ALTER TABLE policy_exclusions
+    ADD COLUMN scope_type TEXT NOT NULL DEFAULT 'agent',
+    DROP CONSTRAINT policy_exclusions_agent_id_fkey,
+    DROP CONSTRAINT policy_exclusions_pkey;
+ALTER TABLE policy_exclusions
+    ALTER COLUMN scope_type DROP DEFAULT,
+    ADD CONSTRAINT policy_exclusions_pkey PRIMARY KEY (policy_id, scope_type, scope_id),
+    ADD CONSTRAINT policy_exclusions_scope_valid CHECK (scope_type IN ('client', 'site', 'group', 'agent'));
+DROP INDEX idx_policy_exclusions_agent;
+CREATE INDEX idx_policy_exclusions_scope ON policy_exclusions (scope_type, scope_id);
+
+ALTER TABLE patch_policy_exclusions RENAME COLUMN agent_id TO scope_id;
+ALTER TABLE patch_policy_exclusions
+    ADD COLUMN scope_type TEXT NOT NULL DEFAULT 'agent',
+    DROP CONSTRAINT patch_policy_exclusions_agent_id_fkey,
+    DROP CONSTRAINT patch_policy_exclusions_pkey;
+ALTER TABLE patch_policy_exclusions
+    ALTER COLUMN scope_type DROP DEFAULT,
+    ADD CONSTRAINT patch_policy_exclusions_pkey PRIMARY KEY (policy_id, scope_type, scope_id),
+    ADD CONSTRAINT patch_policy_exclusions_scope_valid CHECK (scope_type IN ('client', 'site', 'group', 'agent'));
+DROP INDEX idx_patch_policy_exclusions_agent;
+CREATE INDEX idx_patch_policy_exclusions_scope ON patch_policy_exclusions (scope_type, scope_id);
+
+-- scope_id points at one of four tables, so no foreign key can cover it. A
+-- device's exceptions went away with the device; these triggers keep that, and
+-- do the same for the other scopes. A trigger rather than the delete handlers,
+-- because deleting a client removes its sites and departments by cascade.
+CREATE OR REPLACE FUNCTION prune_policy_exclusions() RETURNS TRIGGER AS $$
+BEGIN
+    DELETE FROM policy_exclusions WHERE scope_type = TG_ARGV[0] AND scope_id = OLD.id;
+    DELETE FROM patch_policy_exclusions WHERE scope_type = TG_ARGV[0] AND scope_id = OLD.id;
+    RETURN OLD;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_prune_policy_exclusions_agent ON agents;
+CREATE TRIGGER trg_prune_policy_exclusions_agent
+    AFTER DELETE ON agents
+    FOR EACH ROW EXECUTE FUNCTION prune_policy_exclusions('agent');
+
+DROP TRIGGER IF EXISTS trg_prune_policy_exclusions_site ON sites;
+CREATE TRIGGER trg_prune_policy_exclusions_site
+    AFTER DELETE ON sites
+    FOR EACH ROW EXECUTE FUNCTION prune_policy_exclusions('site');
+
+DROP TRIGGER IF EXISTS trg_prune_policy_exclusions_group ON device_groups;
+CREATE TRIGGER trg_prune_policy_exclusions_group
+    AFTER DELETE ON device_groups
+    FOR EACH ROW EXECUTE FUNCTION prune_policy_exclusions('group');
+
+DROP TRIGGER IF EXISTS trg_prune_policy_exclusions_client ON clients;
+CREATE TRIGGER trg_prune_policy_exclusions_client
+    AFTER DELETE ON clients
+    FOR EACH ROW EXECUTE FUNCTION prune_policy_exclusions('client');
+
+-- Migration 058: the latest Docker observation of each device.
 CREATE TABLE docker_inventory (
  agent_id UUID PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
  status TEXT NOT NULL CHECK (status IN ('available','not_installed','unavailable','unsupported')),

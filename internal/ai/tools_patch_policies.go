@@ -29,6 +29,7 @@ func proposePatchPolicy(ctx context.Context, tc ToolContext, args json.RawMessag
 		Reboot             string          `json:"reboot"`
 		Assignments        []proposedScope `json:"assignments"`
 		ExcludeDevices     []string        `json:"exclude_devices"`
+		ExcludeScopes      []proposedScope `json:"exclude_scopes"`
 	}
 	if err := json.Unmarshal(args, &in); err != nil {
 		return nil, err
@@ -65,7 +66,7 @@ func proposePatchPolicy(ctx context.Context, tc ToolContext, args json.RawMessag
 	if err != nil {
 		return nil, err
 	}
-	excluded, err := proposalExclusions(ctx, tc, in.ExcludeDevices)
+	excluded, err := proposalExclusions(ctx, tc, in.ExcludeDevices, in.ExcludeScopes)
 	if err != nil {
 		return nil, err
 	}
@@ -77,6 +78,9 @@ func proposePatchPolicy(ctx context.Context, tc ToolContext, args json.RawMessag
 	if err != nil {
 		return nil, err
 	}
+	tc.auditProposal(ctx, tc.Store, "patch.policy.propose", review.Policy.ID, map[string]any{
+		"name": review.Policy.Name, "scopes": len(review.Assignments), "excluded": len(review.Exclusions),
+	})
 	return map[string]any{
 		"id":       review.Policy.ID,
 		"kind":     "patch_policy",

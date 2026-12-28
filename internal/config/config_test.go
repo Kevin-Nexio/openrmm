@@ -50,6 +50,33 @@ func TestConsoleIngressEnforcementRequiresTrustedProxy(t *testing.T) {
 	}
 }
 
+// The example values are public and long enough to pass the length check.
+func TestLoadRefusesTheExampleAdminToken(t *testing.T) {
+	example, err := os.ReadFile("../../.env.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rest, found := strings.Cut(string(example), "\nRMM_ADMIN_TOKEN=")
+	if !found {
+		t.Fatal(".env.example has no RMM_ADMIN_TOKEN")
+	}
+	fromExample, _, _ := strings.Cut(rest, "\n")
+	for _, token := range []string{
+		fromExample,
+		"change-me-to-a-long-random-string-min32", // docker-compose.yml's old default
+		"CHANGE-ME-TO-A-LONG-RANDOM-STRING",
+	} {
+		t.Setenv("RMM_ADMIN_TOKEN", token)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "example value") {
+			t.Errorf("RMM_ADMIN_TOKEN=%q: err = %v, want the example value refused", token, err)
+		}
+	}
+	t.Setenv("RMM_ADMIN_TOKEN", strings.Repeat("a", 32))
+	if _, err := Load(); err != nil {
+		t.Fatalf("a token of its own: %v", err)
+	}
+}
+
 func TestLoadReadsFileBackedSecrets(t *testing.T) {
 	dir := t.TempDir()
 	writeSecret := func(name, value string) string {
@@ -421,6 +448,48 @@ func TestRemoteE2EPolicy(t *testing.T) {
 		t.Setenv("RMM_REMOTE_E2E_POLICY", bad)
 		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "RMM_REMOTE_E2E_POLICY") {
 			t.Errorf("RMM_REMOTE_E2E_POLICY=%q: err = %v, want refusal naming RMM_REMOTE_E2E_POLICY", bad, err)
+		}
+	}
+}
+
+func TestMCPRateLimits(t *testing.T) {
+	t.Setenv("RMM_ADMIN_TOKEN", strings.Repeat("a", 32))
+	t.Setenv("RMM_MCP_OAUTH_ENABLED", "false")
+	for _, tc := range []struct {
+		name, token, address string
+		wantToken, wantAddr  int
+	}{
+		{"unset", "", "", 300, 600},
+		{"overrides", "1200", " 4800 ", 1200, 4800},
+		{"zero", "0", "0", 300, 600},
+		{"negative", "-5", "-10", 300, 600},
+		{"not a number", "lots", "1e3", 300, 600},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("RMM_MCP_RATE_LIMIT", tc.token)
+			t.Setenv("RMM_MCP_IP_RATE_LIMIT", tc.address)
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.MCPRateLimit != tc.wantToken || cfg.MCPIPRateLimit != tc.wantAddr {
+				t.Fatalf("MCP limits = %d per token, %d per address; want %d, %d",
+					cfg.MCPRateLimit, cfg.MCPIPRateLimit, tc.wantToken, tc.wantAddr)
+			}
+		})
+	}
+}
+
+func TestDeviceHistoryRetention(t *testing.T) {
+	t.Setenv("RMM_ADMIN_TOKEN", strings.Repeat("a", 32))
+	for env, want := range map[string]int{"": 365, "30": 30} {
+		t.Setenv("RMM_DEVICE_HISTORY_RETENTION_DAYS", env)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.DeviceHistoryRetentionDays != want {
+			t.Errorf("%q keeps device history for %d days, want %d", env, cfg.DeviceHistoryRetentionDays, want)
 		}
 	}
 }

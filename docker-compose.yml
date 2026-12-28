@@ -41,19 +41,14 @@ services:
       RMM_MCP_PUBLIC_URL: "${RMM_MCP_PUBLIC_URL:-http://localhost:3005}"
       RMM_MCP_OAUTH_ENABLED: "${RMM_MCP_OAUTH_ENABLED:-false}"
       RMM_MCP_ALLOWED_IPS: "${RMM_MCP_ALLOWED_IPS:-}"
-      # The restricted role: it can append to and read audit_log and cannot
-      # delete from it, so a compromised server cannot erase what it did.
-      #
-      # Migrations need the OWNER and therefore run separately, before this
-      # starts:
-      #   docker compose run --rm --no-deps \
-      #     -e RMM_DATABASE_URL="postgres://rmm:rmm@postgres:5432/rmm?sslmode=disable" \
-      #     server -migrate-only
-      #
-      # Skipping that on a version with a new migration is not silent: the
-      # server refuses to start and prints the command.
-      RMM_DATABASE_URL: "postgres://openrmm_app:${APP_DB_PASSWORD}@postgres:5432/rmm?sslmode=disable"
-      RMM_ADMIN_TOKEN: "${RMM_ADMIN_TOKEN:-change-me-to-a-long-random-string-min32}"
+      # The database owner, as in deploy/docker-compose.prod.yml, so the server
+      # applies its own migrations and a new checkout starts with one command.
+      # With APP_DB_PASSWORD set it is the restricted openrmm_app role instead,
+      # which cannot delete from audit_log and cannot migrate. That role has no
+      # login until someone gives it one, so it cannot be the default:
+      # docs/02-getting-started.md, "Use the restricted database role".
+      RMM_DATABASE_URL: "${APP_DB_PASSWORD:+postgres://openrmm_app:}${APP_DB_PASSWORD:-postgres://rmm:${POSTGRES_PASSWORD:-rmm}}@postgres:5432/rmm?sslmode=disable"
+      RMM_ADMIN_TOKEN: "${RMM_ADMIN_TOKEN:?copy .env.example to .env and set it there (openssl rand -hex 32)}"
       RMM_AI_BASE_URL: "${RMM_AI_BASE_URL:-https://api.openai.com/v1}"
       RMM_AI_API_KEY: "${RMM_AI_API_KEY:-}"
       RMM_AI_MODEL: "${RMM_AI_MODEL:-gpt-4o-mini}"

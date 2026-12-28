@@ -7,7 +7,7 @@ on:
 permissions: {}
 
 env:
-  GO_VERSION: '1.26.11'
+  GO_VERSION: '1.26.12'
 
 jobs:
   gates:
@@ -72,12 +72,14 @@ jobs:
           for script in deploy/ops/*.sh; do bash -n "$script"; done
       - name: Deployment and frontend gates
         run: |
+          python3 .github/scripts/check-image-pins.py
           docker compose --env-file .env.example -f docker-compose.yml config --quiet
           docker compose --env-file deploy/.env.example -f deploy/docker-compose.prod.yml config --quiet
-          image='nginx:1.27.5-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10'
+          image='nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce'
           docker run --rm --add-host server:127.0.0.1 -v "$PWD/deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro" "$image" nginx -t
           docker run --rm --add-host server:127.0.0.1 -e OPENRMM_BASE_PATH=/ -e EDGE_SUBNET=172.30.240.0/24 -e OPENRMM_TRUSTED_PROXY=127.0.0.1 -e NGINX_ENVSUBST_FILTER='^(OPENRMM_BASE_PATH|EDGE_SUBNET|OPENRMM_TRUSTED_PROXY)$' -v "$PWD/deploy/nginx.prod.conf:/etc/nginx/templates/default.conf.template:ro" "$image" nginx -t
-          npm --prefix openrmm ci
+          npm --prefix openrmm ci --ignore-scripts
+          npm --prefix openrmm audit --omit=dev --audit-level=high
           npm --prefix openrmm test
           npm --prefix openrmm run build
 
@@ -186,6 +188,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    # The jobs after this one take its artifact by ID, not by name: see sbom.
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     env:
       RMM_UPDATE_PUBLIC_KEY: ${{ secrets.RMM_UPDATE_PUBLIC_KEY }}
     steps:
@@ -207,11 +212,16 @@ jobs:
           make dist-clean
           make VERSION="${GITHUB_REF_NAME}" agent-dist
           make remote-dist
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: portable-binaries
+          # The macOS agents come from macos-sidecar, signed there: only a Mac
+          # has codesign. Leaving these unsigned copies out means publish finds
+          # one file of each name.
           path: |
             deploy/public/rmm-agent-*
+            !deploy/public/rmm-agent-darwin-*
             deploy/public/rmm-remote-*
 
   macos-sidecar:
@@ -228,11 +238,17 @@ jobs:
     # left with no remote module at all.
     runs-on: macos-15
     timeout-minutes: 30
+    # The jobs after this one take its artifact by ID, not by name: see sbom.
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     # The certificate and its password reach only the step that imports them;
     # the job itself only learns whether an identity exists.
     env:
       HAS_APPLE_SIGNING: ${{ secrets.APPLE_SIGNING_P12 != '' }}
       RMM_MACOS_CODESIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      # The macOS agents are built here too (see "Build and sign the macOS
+      # agents"), with the same public key portable builds the others with.
+      RMM_UPDATE_PUBLIC_KEY: ${{ secrets.RMM_UPDATE_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -301,8 +317,9 @@ jobs:
           # Intel release that no Intel Mac can start, and nothing downstream
           # would notice: the bundle unpacks, the signature verifies, and the
           # sidecar simply never runs.
-          file rmm-remote-darwin-arm64 | grep -q 'arm64'
-          file rmm-remote-darwin-amd64 | grep -q 'x86_64'
+          # -b: without the file name, which says arm64 whatever the binary is.
+          file -b rmm-remote-darwin-arm64 | grep -q 'arm64'
+          file -b rmm-remote-darwin-amd64 | grep -q 'x86_64'
           # And that they start on the oldest macOS the release claims to support.
           vtool -show-build rmm-remote-darwin-arm64 | grep -qE 'minos 12\.0$'
           vtool -show-build rmm-remote-darwin-amd64 | grep -qE 'minos 12\.0$'
@@ -365,10 +382,54 @@ jobs:
             grep -q 'Identifier=io.openrmm.remote' "$work/info"
             test ! -e "$app/Contents/Resources/StableCodeIdentity"
           done
+      # Go's linker leaves the Intel agent unsigned and signs the Apple Silicon
+      # one ad hoc as "a.out", a name every Go binary shares. macOS applies an
+      # MDM privacy grant (Full Disk Access) only to signed code, named by a
+      # requirement it must still meet after the agent updates itself, so both
+      # are signed here under io.openrmm.agent, with the persistent identity
+      # when the repository has one. Each also comes as <name>.adhoc, signed ad
+      # hoc under the same identifier, for the Macs installed with
+      # --macos-bundle adhoc. Before publish: codesign rewrites the file that
+      # the release signature and checksum then cover.
+      - name: Build and sign the macOS agents
+        run: |
+          set -eux
+          test -n "$RMM_UPDATE_PUBLIC_KEY"
+          make VERSION="${GITHUB_REF_NAME}" agent-dist-darwin
+          for arch in arm64 amd64; do
+            cp "deploy/public/rmm-agent-darwin-$arch" "deploy/public/rmm-agent-darwin-$arch.adhoc" .
+          done
+          # -b: without the file name, which says arm64 whatever the binary is.
+          for f in rmm-agent-darwin-arm64 rmm-agent-darwin-arm64.adhoc; do file -b "$f" | grep -q 'arm64'; done
+          for f in rmm-agent-darwin-amd64 rmm-agent-darwin-amd64.adhoc; do file -b "$f" | grep -q 'x86_64'; done
+          for arch in arm64 amd64; do
+            codesign -dvv "rmm-agent-darwin-$arch" > "$RUNNER_TEMP/agent-$arch" 2>&1
+            grep -q 'Identifier=io.openrmm.agent' "$RUNNER_TEMP/agent-$arch"
+            # Same failure the sidecar check above guards against: a silent fall
+            # back to ad hoc would bind every MDM grant to a single build.
+            if [ "$HAS_APPLE_SIGNING" = true ]; then
+              if grep -q 'Signature=adhoc' "$RUNNER_TEMP/agent-$arch"; then
+                echo "rmm-agent-darwin-$arch is ad-hoc signed: the identity was not used" >&2
+                exit 1
+              fi
+              # The requirement an MDM profile pins must follow the certificate.
+              codesign -d -r- "rmm-agent-darwin-$arch" > "$RUNNER_TEMP/agent-$arch.req" 2>&1
+              grep -qE 'certificate (root|leaf)' "$RUNNER_TEMP/agent-$arch.req"
+              if grep -q 'cdhash' "$RUNNER_TEMP/agent-$arch.req"; then
+                echo "rmm-agent-darwin-$arch's requirement is bound to this build, not to the certificate" >&2
+                exit 1
+              fi
+            fi
+            # And the opt-out must really opt out, with or without an identity.
+            codesign -dvv "rmm-agent-darwin-$arch.adhoc" > "$RUNNER_TEMP/agent-$arch.adhoc" 2>&1
+            grep -q 'Signature=adhoc' "$RUNNER_TEMP/agent-$arch.adhoc"
+            grep -q 'Identifier=io.openrmm.agent' "$RUNNER_TEMP/agent-$arch.adhoc"
+          done
       - name: Remove the signing keychain
         if: always() && env.HAS_APPLE_SIGNING == 'true'
         run: security delete-keychain "$RUNNER_TEMP/openrmm-signing.keychain-db" || true
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-sidecar
           # fail on a missing file: an absent ad-hoc archive would publish a
@@ -381,10 +442,77 @@ jobs:
             rmm-remote-darwin-amd64
             rmm-remote-darwin-amd64.app.tar.gz
             rmm-remote-darwin-amd64.adhoc.app.tar.gz
+            rmm-agent-darwin-arm64
+            rmm-agent-darwin-arm64.adhoc
+            rmm-agent-darwin-amd64
+            rmm-agent-darwin-amd64.adhoc
+
+  # Syft, which writes the SBOM, is a program download-syft fetches when the
+  # job runs, so a compromised Syft release runs as whichever job calls it.
+  # That is this job, with no environment, no secrets and a read-only token,
+  # and not publish, where it would run beside the signing keys and the job's
+  # OIDC token. It could still rewrite this run's artifacts, so publish takes
+  # the binaries by the IDs they were uploaded under (an artifact deleted and
+  # uploaded again under its name has another ID and is not found), and takes
+  # from this job only one file named SBOM.spdx.json that parses as SPDX.
+  sbom:
+    name: SBOM
+    needs: [portable, macos-sidecar]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.portable.outputs.artifact-id }}
+          path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.macos-sidecar.outputs.artifact-id }}
+          path: release
+      # What publish puts in the release, less the SBOM itself, SHA256SUMS
+      # and the signatures.
+      - name: Assemble the release files
+        run: cp deploy/public/install.sh deploy/public/install.ps1 deploy/public/uninstall.sh LICENSE THIRD_PARTY_NOTICES release/
+      - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+      - name: Generate SBOM
+        run: syft dir:release -o spdx-json=SBOM.spdx.json
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: SBOM.spdx.json
+          if-no-files-found: error
+          retention-days: 7
+
+  # The approval of `publish` is asked for only once this passes. The images
+  # come from another workflow, so without it a release can be approved and
+  # published while they failed, which is what happened to v0.15.0.
+  container-images:
+    name: Server and console images
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      actions: read          # the Container images run of this tag
+      attestations: read     # the images' build provenance
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Wait for the images of this tag and check them
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/release-images.sh "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$GITHUB_SHA"
 
   publish:
     name: Sign, attest and publish
-    needs: [portable, macos-sidecar]
+    needs: [portable, macos-sidecar, sbom, container-images]
     runs-on: ubuntu-latest
     # Gates the only job that reads the private signing key behind a protected
     # GitHub Environment. Configure "release" with required reviewers and a branch
@@ -394,6 +522,9 @@ jobs:
       contents: write
       id-token: write
       attestations: write
+    # artifacts-image takes the signed release by this ID.
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     env:
       RMM_UPDATE_PUBLIC_KEY: ${{ secrets.RMM_UPDATE_PUBLIC_KEY }}
       RMM_MANIFEST_PUBLIC_KEY: ${{ secrets.RMM_MANIFEST_PUBLIC_KEY }}
@@ -412,27 +543,53 @@ jobs:
           # run code (tests, npm packages, actions) that the release, its build
           # and its signing key need not trust.
           cache: false
+      # By the IDs they were uploaded under: see the sbom job.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: '*-binaries'
+          artifact-ids: ${{ needs.portable.outputs.artifact-id }}
           path: release
-          merge-multiple: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: 'macos-sidecar'
+          artifact-ids: ${{ needs.macos-sidecar.outputs.artifact-id }}
           path: release
-          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sbom.outputs.artifact-id }}
+          path: ${{ runner.temp }}/sbom
       - name: Assemble unsigned release
         run: |
           test -n "$RMM_UPDATE_PUBLIC_KEY"
           cp deploy/public/install.sh deploy/public/install.ps1 deploy/public/uninstall.sh release/
           cp LICENSE THIRD_PARTY_NOTICES release/
           go build -buildvcs=false -o rmm-sign ./cmd/rmm-sign
-      - uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
-      - name: Generate SBOM and checksums
+      # The sbom job ran a downloaded program: take one regular file, by its
+      # name, bounded in size (a real release SBOM is ~200 KB; this also goes
+      # into openrmm-artifacts), and only if it parses as an SPDX document.
+      - name: Take the SBOM
         run: |
-          syft dir:release -o spdx-json=release/SBOM.spdx.json
-          (cd release && sha256sum rmm-agent-* rmm-remote-* install.sh install.ps1 uninstall.sh SBOM.spdx.json > SHA256SUMS)
+          sbom="$RUNNER_TEMP/sbom"
+          test "$(find "$sbom" -mindepth 1 | wc -l)" -eq 1
+          test -f "$sbom/SBOM.spdx.json"
+          test ! -L "$sbom/SBOM.spdx.json"
+          size="$(wc -c < "$sbom/SBOM.spdx.json")"
+          test "$size" -gt 0 -a "$size" -le 10485760
+          python3 -c '
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              doc = json.load(f)
+          ok = (
+              isinstance(doc, dict)
+              and isinstance(doc.get("spdxVersion"), str)
+              and doc["spdxVersion"].startswith("SPDX-")
+              and doc.get("SPDXID") == "SPDXRef-DOCUMENT"
+              and doc.get("dataLicense") == "CC0-1.0"
+              and isinstance(doc.get("packages"), list)
+          )
+          sys.exit(0 if ok else "not an SPDX document")
+          ' "$sbom/SBOM.spdx.json"
+          cp "$sbom/SBOM.spdx.json" release/
+      - name: Checksums
+        run: (cd release && sha256sum rmm-agent-* rmm-remote-* install.sh install.ps1 uninstall.sh SBOM.spdx.json > SHA256SUMS)
       # Two signatures on the manifest: Ed25519 (with every artifact), and ECDSA
       # P-256, which a stock macOS (LibreSSL) and OpenSSL 1.1 can check where
       # they cannot check Ed25519. install.sh takes whichever the host can.
@@ -461,19 +618,42 @@ jobs:
       # own release notice was all anyone saw, on the page and on Discord.
       - name: Release notes from the CHANGELOG
         run: python3 .github/scripts/release-announcement.py notes "${GITHUB_REF_NAME#v}" > "$RUNNER_TEMP/release-notes.md"
-      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
-        with:
-          fail_on_unmatched_files: true
-          files: release/*
-          body_path: ${{ runner.temp }}/release-notes.md
       # Handed to the artifacts-image job below, which has registry access and
       # no signing key. The files are already signed; that job only packages them.
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: signed-release
           path: release/*
           if-no-files-found: error
           retention-days: 7
+      # Uses the runner's preinstalled gh CLI rather than a third-party release
+      # action so publish runs zero third-party actions beside the signing keys
+      # and OIDC token. Handles re-runs by updating an existing release and
+      # clobbering its assets.
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(release/*)
+          test "${#files[@]}" -gt 0
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            args=(
+              "$GITHUB_REF_NAME" "${files[@]}"
+              --repo "$GITHUB_REPOSITORY"
+              --title "$GITHUB_REF_NAME"
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+              --verify-tag
+            )
+            case "$GITHUB_REF_NAME" in *-*) args+=(--prerelease) ;; esac
+            gh release create "${args[@]}"
+          fi
       # The Discord announcement: what changed (the CHANGELOG section), how to
       # upgrade, and the link. It replaces GitHub's repository webhook, whose
       # release events (one "edited" per uploaded asset) exhausted Discord's
@@ -509,7 +689,7 @@ jobs:
       # SHA256SUMS and its signature describe.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: signed-release
+          artifact-ids: ${{ needs.publish.outputs.artifact-id }}
           path: deploy/public
       - name: Every binary arrives with its signature
         run: |
@@ -591,26 +771,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The server and console images come from "Container images" (images.yml),
-      # which the same tag push started. It is usually done long before the
-      # release is approved; its vulnerability scan must have passed too.
-      - name: Wait for the Container images run of this tag
-        run: |
-          set -euo pipefail
-          for _ in $(seq 60); do
-            run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow images.yml --event push \
-              --commit "$GITHUB_SHA" --json databaseId,status,conclusion,headBranch \
-              | jq -c --arg tag "$TAG" '[.[] | select(.headBranch == $tag)][0] // empty')
-            if [ -n "$run" ] && [ "$(jq -r .status <<<"$run")" = completed ]; then
-              conclusion=$(jq -r .conclusion <<<"$run")
-              if [ "$conclusion" = success ]; then exit 0; fi
-              echo "::error::Container images for $TAG ended '$conclusion' (run $(jq -r .databaseId <<<"$run")): fix it, then re-run this job"
-              exit 1
-            fi
-            sleep 60
-          done
-          echo "::error::no finished Container images run for $TAG after an hour"
-          exit 1
+      # Again, right before pinning: the images can be built again after the
+      # approval, and what gets pinned must have passed the scan too.
+      - name: The server and console images still pass
+        run: bash .github/scripts/release-images.sh "$GITHUB_REPOSITORY" "$TAG" "$GITHUB_SHA"
       - name: Resolve the three images and check their provenance
         id: images
         run: |

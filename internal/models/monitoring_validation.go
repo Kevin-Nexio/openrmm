@@ -13,6 +13,8 @@ import (
 	"math"
 	"strings"
 
+	"github.com/google/uuid"
+
 	"github.com/p1ngu/rmm/internal/protocol"
 )
 
@@ -163,6 +165,19 @@ func ValidateSchedule(t *Task) error {
 		return err
 	}
 	t.Timezone = tz
+	timeout, err := NormalizeJobTimeout(t.TimeoutSec)
+	if err != nil {
+		return err
+	}
+	t.TimeoutSec = timeout
+	if t.ScheduleKind == ScheduleCheckFailure {
+		return validateCheckTrigger(t)
+	}
+	if len(t.TriggerCheckIDs) > 0 {
+		return fmt.Errorf("trigger_check_ids is only for schedule_kind %q", ScheduleCheckFailure)
+	}
+	t.TriggerOnWarning = false
+	t.TriggerCooldownSec, t.TriggerMaxRuns = DefaultTriggerCooldownSec, DefaultTriggerMaxRuns
 	switch t.ScheduleKind {
 	case ScheduleInterval:
 		if t.IntervalSec <= 0 {
@@ -188,5 +203,54 @@ func ValidateSchedule(t *Task) error {
 	default:
 		return fmt.Errorf("unknown schedule_kind %q", t.ScheduleKind)
 	}
+	return nil
+}
+
+// validateCheckTrigger checks a task that runs on check failure: it needs at
+// least one check, has no targets of its own, and its limits are in range. A
+// zero limit takes its default. The checks themselves (that they exist, are
+// not server rules and are within the caller's access) are the API's to check.
+func validateCheckTrigger(t *Task) error {
+	if len(t.Attachments) > 0 {
+		return fmt.Errorf("a task that runs on check failure has no targets of its own; it runs where its checks fail")
+	}
+	seen := make(map[string]bool, len(t.TriggerCheckIDs))
+	ids := t.TriggerCheckIDs[:0:0]
+	for _, raw := range t.TriggerCheckIDs {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		parsed, err := uuid.Parse(raw)
+		if err != nil {
+			return fmt.Errorf("check id %q is not a valid id", raw)
+		}
+		id := parsed.String()
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return fmt.Errorf("a task that runs on check failure needs at least one check")
+	}
+	if len(ids) > MaxTriggerChecks {
+		return fmt.Errorf("a task can run for at most %d checks", MaxTriggerChecks)
+	}
+	t.TriggerCheckIDs = ids
+	if t.TriggerCooldownSec == 0 {
+		t.TriggerCooldownSec = DefaultTriggerCooldownSec
+	}
+	if t.TriggerCooldownSec < MinTriggerCooldownSec || t.TriggerCooldownSec > MaxTriggerCooldownSec {
+		return fmt.Errorf("trigger_cooldown_sec must be between %d and %d", MinTriggerCooldownSec, MaxTriggerCooldownSec)
+	}
+	if t.TriggerMaxRuns == 0 {
+		t.TriggerMaxRuns = DefaultTriggerMaxRuns
+	}
+	if t.TriggerMaxRuns < 1 || t.TriggerMaxRuns > MaxTriggerMaxRuns {
+		return fmt.Errorf("trigger_max_runs must be between 1 and %d", MaxTriggerMaxRuns)
+	}
+	t.IntervalSec, t.RunAtMinute, t.DaysOfWeek, t.RunAtMinutes = 0, 0, 0, nil
 	return nil
 }

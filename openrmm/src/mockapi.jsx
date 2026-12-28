@@ -10,7 +10,7 @@ const ROLES = { admin: 3, tech: 2, readonly: 1 };
 const DEFAULT_ROLE_PERMS = {
   readonly: ['devices.view', 'devices.remote', 'clients.view'],
   tech: ['ai_chat.use', 'mcp.use', 'alerts.view', 'alerts.manage', 'jobs.view', 'jobs.create', 'jobs.manage', 'checks.view', 'tasks.view', 'policies.view', 'scripts.view', 'patches.view', 'patches.manage', 'devices.view', 'devices.manage', 'devices.remote', 'devices.files', 'devices.terminal', 'clients.view', 'reports.view'],
-  admin: ['ai_chat.use', 'mcp.use', 'alerts.view', 'alerts.manage', 'jobs.view', 'jobs.create', 'jobs.manage', 'checks.view', 'checks.manage', 'tasks.view', 'tasks.manage', 'policies.view', 'policies.manage', 'scripts.view', 'scripts.manage', 'scripts.variables', 'patches.view', 'patches.manage', 'patches.policies.manage', 'devices.view', 'devices.manage', 'devices.delete', 'devices.remote', 'devices.files', 'devices.terminal', 'devices.remote.share', 'clients.view', 'clients.manage', 'reports.view', 'audit.view', 'settings.manage', 'enrollment.manage', 'api_tokens.manage', 'users.manage', 'users.email.manage', 'roles.manage', 'ai.autonomy.query', 'ai.autonomy.run', 'mcp.autonomy.query', 'mcp.autonomy.run', 'ai.autonomy.manage'],
+  admin: ['ai_chat.use', 'mcp.use', 'alerts.view', 'alerts.manage', 'jobs.view', 'jobs.create', 'jobs.manage', 'checks.view', 'checks.manage', 'tasks.view', 'tasks.manage', 'policies.view', 'policies.manage', 'scripts.view', 'scripts.manage', 'scripts.variables', 'patches.view', 'patches.manage', 'patches.policies.manage', 'devices.view', 'devices.manage', 'devices.delete', 'devices.remote', 'devices.files', 'devices.terminal', 'devices.remote.share', 'devices.remote.approval', 'clients.view', 'clients.manage', 'reports.view', 'audit.view', 'settings.manage', 'enrollment.manage', 'api_tokens.manage', 'users.manage', 'users.email.manage', 'roles.manage', 'ai.autonomy.query', 'ai.autonomy.run', 'mcp.autonomy.query', 'mcp.autonomy.run', 'ai.autonomy.manage'],
 };
 const PERM_ALIASES = { admin: 'settings.manage', tech: 'jobs.manage', readonly: 'devices.view' };
 const AUTH_KEY = 'rmm-ai-auth';
@@ -27,9 +27,34 @@ let session = (() => {
   try { return JSON.parse(sessionStorage.getItem(AUTH_KEY) || 'null'); } catch (e) { return null; }
 })();
 function setSession(s) {
+  const before = session?.token;
   session = s;
-  try { s ? sessionStorage.setItem(AUTH_KEY, JSON.stringify(s)) : sessionStorage.removeItem(AUTH_KEY); } catch (e) {}
+  try { if (s) sessionStorage.setItem(AUTH_KEY, JSON.stringify(s)); } catch (e) {}
+  // The session this one replaces or ends does not stay behind, also when there
+  // was no room to write. Any other is a newer sign-in: the Back button can show
+  // a page from before it, which must leave it alone.
+  try {
+    if (before && before !== s?.token && JSON.parse(sessionStorage.getItem(AUTH_KEY))?.token === before) sessionStorage.removeItem(AUTH_KEY);
+  } catch (e) {}
 }
+
+// The sessions signed out in this browser. A tab that was on another page, asleep
+// or closed at that moment still holds its copy, and the server may not have
+// heard of the sign-out either. Kept as short checksums, which tell a session
+// apart and open nothing.
+const ENDED_KEY = 'rmm-ended-sessions';
+function sessionMark(token) {
+  let mark = 0x811c9dc5; // FNV-1a
+  for (let i = 0; i < token.length; i++) mark = Math.imul(mark ^ token.charCodeAt(i), 0x01000193);
+  return (mark >>> 0).toString(36);
+}
+function endedMarks() {
+  try { const marks = JSON.parse(localStorage.getItem(ENDED_KEY)); return Array.isArray(marks) ? marks : []; } catch (e) { return []; }
+}
+function rememberEnded(token) {
+  try { localStorage.setItem(ENDED_KEY, JSON.stringify([...endedMarks(), sessionMark(token)].slice(-50))); } catch (e) {}
+}
+function signedOutHere(token) { return endedMarks().includes(sessionMark(token)); }
 
 function normalizeSession(token, r) {
   const user = r.user || r;
@@ -51,10 +76,16 @@ function apiError(status, message) { const e = new Error(message); e.status = st
 /* ------------------------------- transport ------------------------------- */
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// How long to wait before trying again after a 429, honoring Retry-After.
+function retryWait(res, attempt) {
+  const ra = parseFloat(res?.headers.get('Retry-After'));
+  return Math.min(Number.isFinite(ra) && ra > 0 ? ra * 1000 : 350 * (attempt + 1) + Math.random() * 250, 4000);
+}
+
 async function request(method, path, body, attempt = 0, invalidate = true) {
-  const hadSession = !!session?.token;
+  const token = session?.token;
   const headers = { 'Content-Type': 'application/json' };
-  if (session && session.token) headers.Authorization = 'Bearer ' + session.token;
+  if (token) headers.Authorization = 'Bearer ' + token;
   let res;
   try {
     res = await fetch(API_BASE + path, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
@@ -65,14 +96,17 @@ async function request(method, path, body, attempt = 0, invalidate = true) {
   // navigation, so retry a few times with backoff (honoring Retry-After) before
   // surfacing the error — this is what kept tabs occasionally rendering empty.
   if (res.status === 429 && attempt < 4) {
-    const ra = parseFloat(res.headers.get('Retry-After'));
-    const wait = Number.isFinite(ra) && ra > 0 ? ra * 1000 : 350 * (attempt + 1) + Math.random() * 250;
-    await sleep(Math.min(wait, 4000));
+    await sleep(retryWait(res, attempt));
+    // Signed out meanwhile: not to be sent again, least of all as someone else.
+    if (session?.token !== token) throw apiError(401, t('api.unauthorized'));
     return request(method, path, body, attempt + 1, invalidate);
   }
   if (res.status === 401) {
-    setSession(null);
-    if (hadSession && !path.startsWith('/api/auth/')) window.dispatchEvent(new Event('rmm-auth-expired'));
+    // A late answer to an earlier session says nothing about the present one.
+    if (session?.token === token) {
+      setSession(null);
+      if (token && !path.startsWith('/api/auth/')) window.dispatchEvent(new Event('rmm-auth-expired'));
+    }
     let j = {}; try { j = await res.json(); } catch (e) {}
     const err = apiError(401, j.error || t('api.unauthorized'));
     if (j.totp_required) err.totpRequired = true;
@@ -138,6 +172,31 @@ const qs = (o) => {
   const s = u.toString(); return s ? '?' + s : '';
 };
 
+/* The disks a person would call storage. An agent reports every mount:
+   - on a Mac, device and automount file systems with no size (devfs, autofs),
+     and the system's own APFS volumes (/System/Volumes/Preboot, VM, Update,
+     Data, and asset volumes under /System/Library), which share the startup
+     disk's space and repeat its numbers. Finder shows that disk once, as "/",
+     and so does the console; external volumes (/Volumes/...) stay;
+   - on Linux, a read-only squashfs image for every installed snap revision
+     (/snap/<name>/<revision>), always 100% full: installed software, not
+     storage, and each one showed a red "full" bar.
+   The raw JSON keeps every mount. */
+const INVENTORY_PSEUDO_FS = ['devfs', 'autofs', 'squashfs'];
+function inventoryVolumes(disks, os) {
+  const mac = String(os || '').toLowerCase() === 'darwin';
+  return (Array.isArray(disks) ? disks : []).filter((x) => x
+    && Number(x.total_bytes) > 0
+    && !INVENTORY_PSEUDO_FS.includes(String(x.fstype || '').toLowerCase())
+    && !(mac && String(x.mount || '').startsWith('/System/')));
+}
+// Whole GB from 10 GB up, one decimal below: a small volume reads 0.5 GB, not 0.
+function inventoryGB(bytes) {
+  const gb = Number(bytes) / 1e9;
+  if (!Number.isFinite(gb) || gb < 0) return undefined;
+  return gb >= 10 ? Math.round(gb) : Math.round(gb * 10) / 10;
+}
+
 /* ---------- adapter: real (flat) inventory -> UI's structured shape ---------- */
 function adaptInventory(inv) {
   const d = (inv && inv.data) || {};
@@ -156,16 +215,17 @@ function adaptInventory(inv) {
     storage_devices: asArray(rawHardware.storage_devices || d.storage_devices),
     gpus: asArray(rawHardware.gpus || d.gpus),
   };
-  const disks = (d.disks || []).map((x) => ({
+  const disks = inventoryVolumes(d.disks, d.os).map((x) => ({
     mount: x.mount, fs: x.fstype,
-    total_gb: x.total_bytes ? Math.round(x.total_bytes / 1e9) : undefined,
-    free_gb: x.total_bytes != null && x.used_percent != null ? Math.round((x.total_bytes * (100 - x.used_percent) / 100) / 1e9) : undefined,
+    total_gb: inventoryGB(x.total_bytes),
+    free_gb: x.used_percent != null ? inventoryGB(x.total_bytes * (100 - x.used_percent) / 100) : undefined,
+    used_pct: x.used_percent != null && Number.isFinite(Number(x.used_percent)) ? Math.round(Number(x.used_percent)) : undefined,
   }));
   return {
     agent_id: inv && inv.agent_id,
     collected_at: inv && inv.collected_at,
     data: {
-      system: { hostname: d.hostname, os: d.platform ? d.platform + ' ' + (d.platform_version || '') : d.os, arch: d.arch, uptime_hours: d.uptime_sec ? Math.round(d.uptime_sec / 3600) : undefined, kernel: d.kernel_version },
+      system: { hostname: d.hostname, os: d.platform ? [window.osProductName(d.platform), d.platform_version].filter(Boolean).join(' ') : window.osLabel(d.os), arch: d.arch, uptime_hours: d.uptime_sec ? Math.round(d.uptime_sec / 3600) : undefined, kernel: d.kernel_version },
       cpu: { model: d.cpu_model, cores: d.cpu_cores || d.num_cpu },
       memory: { total_gb: d.mem_total_bytes ? Math.round(d.mem_total_bytes / 1e9) : undefined, used_pct: d.mem_used_percent != null ? Math.round(d.mem_used_percent) : undefined },
       disks,
@@ -223,7 +283,7 @@ const api = {
   // same console bundle serves an install with no identity provider and one
   // behind Entra. Unauthenticated by necessity — the login screen asks it.
   async ssoStatus() {
-    try { return await GET('/api/auth/oidc'); } catch (e) { return { enabled: false }; }
+    try { return await GET('/api/auth/oidc'); } catch (e) { return null; } // not known
   },
   // The first step of signing in: how this username signs in, "sso" or
   // "password". Any failure reads as "password", which is what the screen
@@ -238,14 +298,17 @@ const api = {
     location.assign(API_BASE + '/api/auth/oidc/start' + q);
   },
   async loginWithToken(token) {
+    if (signedOutHere(token)) throw apiError(401, t('api.unauthorized'));
     setSession({ token, user: { id: '', username: '', role: 'readonly', created_at: '', permissions: [] }, role: 'readonly', permissions: [] });
     try {
       const user = await GET('/api/me');
+      // Signed out from another tab while the server was answering.
+      if (session?.token !== token || signedOutHere(token)) throw apiError(401, t('api.unauthorized'));
       const next = normalizeSession(token, user);
       setSession(next);
       return next;
     } catch (e) {
-      setSession(null);
+      if (session?.token === token) setSession(null); // not someone who signed in meanwhile
       throw e;
     }
   },
@@ -263,7 +326,32 @@ const api = {
     return next;
   },
   async me() { return GET('/api/me'); },
-  async logout() { try { await POST('/api/auth/logout'); } catch (e) {} finally { setSession(null); } },
+  // Forgotten here first: the server can be slow to answer, or unreachable, and
+  // a reload must not bring the session back meanwhile. keepalive lets the
+  // request finish when the tab is closed right after.
+  async logout() {
+    const token = session?.token;
+    setSession(null);
+    try { sessionStorage.removeItem(AUTH_KEY); } catch (e) {} // whichever it is: this tab is left
+    if (!token) return;
+    rememberEnded(token);
+    for (let attempt = 0; ; attempt++) {
+      let res = null; // no network
+      try { res = await fetch(API_BASE + '/api/auth/logout', { method: 'POST', headers: { Authorization: 'Bearer ' + token }, keepalive: true }); } catch (e) {}
+      if ((res && res.status !== 429 && res.status < 500) || attempt === 4) return;
+      await sleep(retryWait(res, attempt));
+    }
+  },
+  signedOutHere,
+  currentSession() { return session; },
+  // Another tab signed this session out: forget it here too. A tab signed in
+  // on its own, or as someone else, holds another token and is left alone.
+  dropSession(token) {
+    if (!token || session?.token !== token) return false;
+    setSession(null);
+    window.dispatchEvent(new Event('rmm-auth-expired'));
+    return true;
+  },
   currentRole() { return session ? session.role : null; },
   permissions() { return Array.from(sessionPerms()); },
   can(key) { return canPermission(key); },
@@ -385,6 +473,7 @@ const api = {
   /* ---- chat ---- */
   listSessions() { return GET('/api/chat/sessions'); },
   createSession(title) { return POST('/api/chat/sessions', { title }); },
+  updateSession(id, body) { return PATCH('/api/chat/sessions/' + id, body); },
   deleteSession(id) { return DELETE('/api/chat/sessions/' + id); },
   getMessages(id) { return GET('/api/chat/sessions/' + id + '/messages'); },
   sendMessage(id, content) { return POST('/api/chat/sessions/' + id + '/messages', { content }); },
@@ -442,6 +531,9 @@ const api = {
   deleteRole(key) { return DELETE('/api/roles/' + encodeURIComponent(key)); },
 
   /* ---- org ---- */
+  getNotificationRouting(scope, id) { return GET('/api/' + (scope === 'client' ? 'clients' : 'sites') + '/' + encodeURIComponent(id) + '/notification-routing'); },
+  updateNotificationRouting(scope, id, body) { return PUT('/api/' + (scope === 'client' ? 'clients' : 'sites') + '/' + encodeURIComponent(id) + '/notification-routing', body); },
+  notificationRouteRecipients(scope, id, query = '') { return GET('/api/' + (scope === 'client' ? 'clients' : 'sites') + '/' + encodeURIComponent(id) + '/notification-routing/recipients?q=' + encodeURIComponent(query)); },
   listClients() { return GET('/api/clients'); },
   createClient(name) { return POST('/api/clients', { name }); },
   updateClient(id, name) { return PATCH('/api/clients/' + id, { name }); },
@@ -450,9 +542,43 @@ const api = {
   createSite(client_id, name) { return POST('/api/sites', { client_id, name }); },
   updateSite(id, name) { return PATCH('/api/sites/' + id, { name }); },
   deleteSite(id) { return DELETE('/api/sites/' + id); },
+  setRemoteApproval(scope, id, required) {
+    const seg = { client: 'clients', site: 'sites', group: 'groups', agent: 'devices' }[scope];
+    return PUT('/api/' + seg + '/' + encodeURIComponent(id) + '/remote-approval', { required });
+  },
+  bulkSetRemoteApproval(agent_ids, required) { return POST('/api/devices/bulk/remote-approval', { agent_ids, required }); },
+  listRemoteApprovalProposals(status) { return GET('/api/remote-approval-proposals' + qs({ status })); },
+  approveRemoteApprovalProposal(id) { return POST('/api/remote-approval-proposals/' + encodeURIComponent(id) + '/approve', {}); },
+  rejectRemoteApprovalProposal(id) { return POST('/api/remote-approval-proposals/' + encodeURIComponent(id) + '/reject', {}); },
+  async getRemoteLogoBlob() {
+    const headers = {};
+    if (session && session.token) headers.Authorization = 'Bearer ' + session.token;
+    const res = await fetch(API_BASE + '/api/config/remote-logo', { headers });
+    if (res.status === 404) return null;
+    if (!res.ok) throw apiError(res.status, await res.text());
+    return res.blob();
+  },
+  async uploadRemoteLogo(file) {
+    const headers = {};
+    if (session && session.token) headers.Authorization = 'Bearer ' + session.token;
+    const body = new FormData();
+    body.append('logo', file);
+    const res = await fetch(API_BASE + '/api/config/remote-logo', { method: 'PUT', headers, body });
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch (e) {}
+    if (!res.ok) throw apiError(res.status, data?.error || text || res.statusText);
+    bus.emit('config');
+    return data;
+  },
+  async deleteRemoteLogo() {
+    const data = await DELETE('/api/config/remote-logo');
+    bus.emit('config');
+    return data;
+  },
 
   /* ---- scripts ---- */
-  listScripts() { return GET('/api/scripts'); },
+  listScripts(params) { return GET('/api/scripts' + qs(params)); },
   // Edits the AI proposed to a script, check, task, policy or patch policy.
   listEditProposals(params) { return GET('/api/edit-proposals' + qs(params || {})); },
   getEditProposal(id) { return GET('/api/edit-proposals/' + id); },
@@ -467,7 +593,7 @@ const api = {
   // with the script id and are checked against the declaration. direct asks to
   // skip approval, which the server grants only when the instance allows it and
   // the caller holds jobs.manage and settings.manage.
-  runLibraryScript(agentId, scriptId, params, { direct } = {}) { return POST('/api/devices/' + agentId + '/run-script', { script_id: scriptId, params, ...(direct ? { require_approval: false } : {}) }); },
+  runLibraryScript(agentId, scriptId, params, { direct, timeout_sec } = {}) { return POST('/api/devices/' + agentId + '/run-script', { script_id: scriptId, params, ...(direct ? { require_approval: false } : {}), ...(timeout_sec != null ? { timeout_sec } : {}) }); },
   deleteScript(id) { return DELETE('/api/scripts/' + id); },
   // Categories are not rows: they exist while scripts name them. Listing them is
   // what lets the editor offer what already exists instead of asking for free
@@ -490,6 +616,7 @@ const api = {
     return POST('/api/jobs', {
       agent_id: agentId, shell: body.shell, script: body.script,
       description: body.description || ('Run script: ' + (body.name || 'manual')),
+      ...(body.timeout_sec != null ? { timeout_sec: body.timeout_sec } : {}),
     });
   },
 
@@ -528,17 +655,18 @@ const api = {
   runTask(id) { return POST('/api/tasks/' + id + '/run', {}); },
 
   /* ---- policies ---- */
-  listPolicies() { return GET('/api/policies'); },
+  listPolicies(params) { return GET('/api/policies' + qs(params)); },
   createPolicy(body) { return POST('/api/policies', body); },
   updatePolicy(id, body) { return PUT('/api/policies/' + id, body); },
   deletePolicy(id) { return DELETE('/api/policies/' + id); },
   listAssignments(policyId) { return GET('/api/policies/' + policyId + '/assignments'); },
   createAssignment(policyId, body) { return POST('/api/policies/' + policyId + '/assignments', body); },
   deleteAssignment(aid) { return DELETE('/api/policies/assignments/' + aid); },
-  // Exceptions: devices a policy leaves out whichever assignment reaches them.
+  // Exceptions: the clients, sites, departments and devices a policy leaves out
+  // whichever assignment reaches them. scope is { scope_type, scope_id }.
   listPolicyExclusions(id) { return GET('/api/policies/' + encodeURIComponent(id) + '/exclusions'); },
-  addPolicyExclusion(id, agentId) { return POST('/api/policies/' + encodeURIComponent(id) + '/exclusions', { agent_id: agentId }); },
-  removePolicyExclusion(id, agentId) { return DELETE('/api/policies/' + encodeURIComponent(id) + '/exclusions/' + encodeURIComponent(agentId)); },
+  addPolicyExclusion(id, scope) { return POST('/api/policies/' + encodeURIComponent(id) + '/exclusions', { scope_type: scope.scope_type, scope_id: scope.scope_id }); },
+  removePolicyExclusion(id, scope) { return DELETE('/api/policies/' + encodeURIComponent(id) + '/exclusions/' + encodeURIComponent(scope.scope_type) + '/' + encodeURIComponent(scope.scope_id)); },
   // Switching a policy on is reviewed: the review is sealed with a fingerprint,
   // and the activation is refused (409) if the policy changed after it was read.
   reviewPolicy(id) { return GET('/api/policies/' + encodeURIComponent(id) + '/review'); },
@@ -564,13 +692,19 @@ const api = {
 
   /* ---- patch management ---- */
   devicePatches(id) { return GET('/api/devices/' + id + '/patches'); },
-  scanDevicePatches(id) { return POST('/api/devices/' + id + '/patches/scan'); },
+  deviceHistory(id, params) { return GET('/api/devices/' + id + '/history' + qs(params)); },
+  scanDevicePatches(id, options = {}) { return POST('/api/devices/' + id + '/patches/scan', options); },
+  scanFleetPatches(agentIDs, options = {}) { return POST('/api/patches/scan', { agent_ids: agentIDs, ...options }); },
   installDevicePatches(id, identifiers) { return POST('/api/devices/' + id + '/patches/install', { identifiers: identifiers || [] }); },
   rebootDevice(id) { return POST('/api/devices/' + id + '/reboot'); },
   patchCatalog() { return GET('/api/patches'); },
+  patchDevices(id) { return GET('/api/patches/' + id + '/devices'); },
   approvePatch(id, body) { return POST('/api/patches/' + id + '/approve', body); },
   compliance() { return GET('/api/reports/compliance'); },
-  listPatchPolicies() { return GET('/api/patch-policies'); },
+  // The same rows as a CSV the server builds, filtered by the caller's access
+  // and budgeted per account; saved with the caller's credentials.
+  downloadComplianceReport() { return api.downloadExport('/api/reports/compliance/csv'); },
+  listPatchPolicies(params) { return GET('/api/patch-policies' + qs(params)); },
   createPatchPolicy(b) { return POST('/api/patch-policies', b); },
   updatePatchPolicy(id, b) { return PUT('/api/patch-policies/' + id, b); },
   deletePatchPolicy(id) { return DELETE('/api/patch-policies/' + id); },
@@ -578,8 +712,8 @@ const api = {
   addPatchAssignment(id, b) { return POST('/api/patch-policies/' + id + '/assignments', b); },
   deletePatchAssignment(aid) { return DELETE('/api/patch-policies/assignments/' + aid); },
   listPatchPolicyExclusions(id) { return GET('/api/patch-policies/' + encodeURIComponent(id) + '/exclusions'); },
-  addPatchPolicyExclusion(id, agentId) { return POST('/api/patch-policies/' + encodeURIComponent(id) + '/exclusions', { agent_id: agentId }); },
-  removePatchPolicyExclusion(id, agentId) { return DELETE('/api/patch-policies/' + encodeURIComponent(id) + '/exclusions/' + encodeURIComponent(agentId)); },
+  addPatchPolicyExclusion(id, scope) { return POST('/api/patch-policies/' + encodeURIComponent(id) + '/exclusions', { scope_type: scope.scope_type, scope_id: scope.scope_id }); },
+  removePatchPolicyExclusion(id, scope) { return DELETE('/api/patch-policies/' + encodeURIComponent(id) + '/exclusions/' + encodeURIComponent(scope.scope_type) + '/' + encodeURIComponent(scope.scope_id)); },
   reviewPatchPolicy(id) { return GET('/api/patch-policies/' + encodeURIComponent(id) + '/review'); },
   activatePatchPolicy(id, fingerprint) { return POST('/api/patch-policies/' + encodeURIComponent(id) + '/activate', { fingerprint }); },
 

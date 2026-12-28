@@ -54,7 +54,8 @@ AGENTS_HOST=agents.rmm.example.com
 CONSOLE_HOST=console.rmm.example.com
 MCP_HOST=mcp.rmm.example.com
 ACME_EMAIL=you@example.com
-# Recommended: let only your office or VPN reach the console.
+# Recommended: let only your office or VPN reach the console. List its IPv6
+# prefix too, if it has one.
 # CONSOLE_ALLOWED_RANGES=203.0.113.0/24 2001:db8::/32
 ```
 
@@ -77,16 +78,22 @@ server creates the database.
 
 ## 4. Create the first administrator
 
-The admin token works for this exactly once, while the console has no users.
+Run this on the server, in the `deploy` folder. It goes to the console's local
+port, `127.0.0.1:9443`, not through Caddy, so it works before the certificates
+are ready and whatever `CONSOLE_ALLOWED_RANGES` allows. The admin token works
+for this exactly once, while the console has no users.
 
 ```bash
 read -rsp 'Admin password (12+ characters, an uppercase letter and a symbol; no double quotes): ' PW; echo
-curl -fsS -X POST https://console.rmm.example.com/api/auth/bootstrap \
+curl -fsS -X POST http://127.0.0.1:9443/api/auth/bootstrap \
   -H "Authorization: Bearer $(cat secrets/admin_token)" \
   -H 'Content-Type: application/json' \
   -d "{\"username\":\"admin\",\"password\":\"$PW\"}" >/dev/null && echo created
 unset PW
 ```
+
+The request never leaves the server, so it needs no TLS. If you set
+`CONSOLE_BIND_ADDRESS` or `CONSOLE_PORT` in `.env`, use that address and port.
 
 Then:
 
@@ -167,7 +174,28 @@ docker compose up -d
 If the database holds data, put back the `secrets/postgres_password` it was
 created with, from your backup, instead.
 
-### Step 4 fails with "Failed to connect to … port 443"
+### Step 4 fails with "Failed to connect to 127.0.0.1 port 9443"
+
+The console's local port opens once the server and the console are healthy.
+Run `docker compose ps`, and read the log of the first service that is not
+running: `docker compose logs server`, then `docker compose logs frontend`.
+
+### Step 4 fails with "The requested URL returned error: 403"
+
+The console already has a user, and the admin token creates only the first
+one. Sign in with an existing account, or have an administrator create yours.
+
+### The console answers 403
+
+Caddy refuses every address outside `CONSOLE_ALLOWED_RANGES` before the
+console sees the request. List the addresses your browsers connect from, as
+the server sees them: usually your office's public IPv4 address, and its IPv6
+prefix if it has one. Without the IPv6 prefix, browsers that connect over IPv6
+are refused. A request made on the server itself, through the console's name,
+does not come from an office address either, which is why step 4 uses the
+local port. `MCP_ALLOWED_RANGES` works the same way for the MCP name.
+
+### The console does not open in the browser
 
 Caddy starts only after the server and the console are healthy, so nothing
 listens on port 443 until then. Run `docker compose ps`, and read the log of

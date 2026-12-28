@@ -66,7 +66,7 @@ function DockerContainers({ rows, fleet = false, stale = false, navigate, hosts 
     <table className="w-full text-[12px] min-w-[950px]" aria-label={t('docker.containers')}>
       <thead><tr className="text-left text-faint bg-elevated/50">{columns.map((v) => <th key={v} className="px-3 py-2 font-medium">{t('docker.' + v)}</th>)}</tr></thead>
       <tbody className="divide-y divide-line">{rows.map((c) => <tr key={(c.agent_id || '') + c.id} className={stale || c.stale ? 'text-muted' : 'text-ink'} data-docker-name={c.name} data-stale={stale || c.stale ? 'true' : 'false'}>
-        {fleet && <td className="px-3 py-3 max-w-[180px] truncate"><button className="hover:text-brandhi" onClick={() => navigate?.('devices', { id: c.agent_id })}>{c.description || c.hostname}</button></td>}
+        {fleet && <td className="px-3 py-3 max-w-[180px] truncate"><button className="hover:text-brandhi" onClick={() => navigate?.('devices', { deviceId: c.agent_id })}>{c.description || c.hostname}</button></td>}
         <td className="px-3 py-3 max-w-[180px]"><span className="font-medium" title={c.id}>{c.name}</span>{(stale || c.stale) && <div className="text-warn text-[10px]">{t('docker.stale')}</div>}</td>
         <td className="px-3 py-3 max-w-[230px] truncate mono" title={c.image}>{c.image}</td>
         <td className="px-3 py-3"><span className={stale || c.stale ? '' : c.state === 'running' ? 'text-ok' : 'text-warn'}>{t('docker.state.' + c.state)}</span></td>

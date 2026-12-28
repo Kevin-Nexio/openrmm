@@ -2,10 +2,15 @@ package scheduler
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/p1ngu/rmm/internal/models"
 	"github.com/p1ngu/rmm/internal/store"
@@ -83,6 +88,7 @@ func ruleForAgentScope(r models.GoverningRule, a *models.Agent) models.Governing
 type ruleCondition struct {
 	rule        models.GoverningRule
 	message     string
+	output      string // detail shown with the alert, such as each failed update's error
 	observation string // identity of the state, so re-evaluating it adds no occurrence
 }
 
@@ -127,15 +133,16 @@ func (s *Scheduler) evaluateServerRules(ctx context.Context, agents []models.Age
 		live[a.ID], hosts[a.ID] = true, a.Hostname
 	}
 
-	if failed, err := s.store.FailedPatchCounts(ctx); err != nil {
+	if failed, err := s.store.FailedPatches(ctx); err != nil {
 		s.recordError("read failed updates", err)
 	} else {
 		evaluated[models.CheckPatchFailure] = true
-		for id, n := range failed {
-			if r := patchRule(id); live[id] && r.Config.Alerts() && n > 0 {
+		for id, patches := range failed {
+			if r := patchRule(id); live[id] && r.Config.Alerts() && len(patches) > 0 {
 				want[conditionKey{id, models.CheckPatchFailure}] = ruleCondition{rule: r,
-					message:     fmt.Sprintf("%d update(s) failed to install on %s.", n, hosts[id]),
-					observation: fmt.Sprintf("patch:%d", n)}
+					message:     failedPatchMessage(hosts[id], patches),
+					output:      failedPatchOutput(patches),
+					observation: failedPatchObservation(patches)}
 			}
 		}
 	}
@@ -201,7 +208,7 @@ func (s *Scheduler) evaluateServerRules(ctx context.Context, agents []models.Age
 		agentID := k.agentID
 		transition, err := s.store.ObserveAlert(ctx, store.AlertObservation{
 			AgentID: &agentID, SourceType: models.AlertSourceRule, SourceID: &agentID,
-			ConditionKey: k.key, Severity: c.rule.Config.Severity, Message: c.message,
+			ConditionKey: k.key, Severity: c.rule.Config.Severity, Message: c.message, Output: c.output,
 			Cooldown: 5 * time.Minute, ObservedAt: now, RuleID: ruleID(c.rule),
 			ObservationID:        k.key + ":" + c.observation,
 			MonitoringScopeSince: &c.rule.MonitoringScopeSince,
@@ -314,4 +321,105 @@ func behind(agent, server [3]int, level string) bool {
 		}
 		return false
 	}
+}
+
+// Limits on how much of a device's failed updates an alert spells out.
+const (
+	failedPatchNamesInMessage = 3
+	failedPatchLinesInOutput  = 20
+	failedPatchErrorBytes     = 300
+	failedPatchNameBytes      = 200
+)
+
+// alertLine is text a device reported, made fit for one line of an alert:
+// whitespace collapsed, control and invisible formatting characters dropped,
+// at most n bytes. The alert's message is also the body of its e-mail, so a
+// title must not be able to start a line of its own there.
+func alertLine(s string, n int) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
+			return ' '
+		}
+		return r
+	}, strings.ToValidUTF8(s, ""))
+	return truncateBytes(strings.Join(strings.Fields(s), " "), n)
+}
+
+// failedPatchName is how an alert names an update: its title, or its
+// identifier when it has none, with the KB when the title does not carry it.
+func failedPatchName(p store.FailedPatch) string {
+	name := alertLine(p.Title, failedPatchNameBytes)
+	if name == "" {
+		name = alertLine(p.Identifier, failedPatchNameBytes)
+	}
+	if kb := alertLine(p.KB, failedPatchNameBytes); kb != "" && !strings.Contains(strings.ToUpper(name), strings.ToUpper(kb)) {
+		name += " (" + kb + ")"
+	}
+	return name
+}
+
+// failedPatchMessage names the failed updates, so the alert and its
+// notification say what failed, not only how many.
+func failedPatchMessage(host string, patches []store.FailedPatch) string {
+	if len(patches) == 1 {
+		return fmt.Sprintf("Update failed to install on %s: %s.", host, failedPatchName(patches[0]))
+	}
+	names := make([]string, 0, failedPatchNamesInMessage)
+	for i := 0; i < len(patches) && i < failedPatchNamesInMessage; i++ {
+		names = append(names, failedPatchName(patches[i]))
+	}
+	list := strings.Join(names, ", ")
+	if more := len(patches) - len(names); more > 0 {
+		list += fmt.Sprintf(" and %d more", more)
+	}
+	return fmt.Sprintf("%d updates failed to install on %s: %s.", len(patches), host, list)
+}
+
+// failedPatchOutput lists each failed update with the error the agent
+// reported, for the alert's detail.
+func failedPatchOutput(patches []store.FailedPatch) string {
+	var b strings.Builder
+	for i, p := range patches {
+		if i == failedPatchLinesInOutput {
+			fmt.Fprintf(&b, "… and %d more\n", len(patches)-i)
+			break
+		}
+		b.WriteString(failedPatchName(p))
+		if id := alertLine(p.Identifier, failedPatchNameBytes); id != "" && id != alertLine(p.KB, failedPatchNameBytes) && id != alertLine(p.Title, failedPatchNameBytes) {
+			b.WriteString(" [" + id + "]")
+		}
+		b.WriteString("\n  ")
+		if e := alertLine(p.Error, failedPatchErrorBytes); e != "" {
+			b.WriteString("Error: " + e)
+		} else {
+			b.WriteString("The agent reported no error message.")
+		}
+		b.WriteString("\n")
+	}
+	// The same bound as a check's output.
+	return truncateCheckOutput(strings.TrimRight(b.String(), "\n"))
+}
+
+// failedPatchObservation identifies the set of failed updates: a different
+// failure is a new occurrence, the same ones seen again are not.
+func failedPatchObservation(patches []store.FailedPatch) string {
+	ids := make([]string, len(patches))
+	for i, p := range patches {
+		ids[i] = p.PatchID
+	}
+	sort.Strings(ids)
+	sum := sha256.Sum256([]byte(strings.Join(ids, ",")))
+	return "patch:" + hex.EncodeToString(sum[:8])
+}
+
+// truncateBytes cuts s to at most n bytes without splitting a UTF-8 character.
+func truncateBytes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	cut := n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
 }

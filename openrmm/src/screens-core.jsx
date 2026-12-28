@@ -41,10 +41,21 @@ function Dropdown({ trigger, children, align = 'right', width = 'w-52' }) {
     if (!r) return;
     const below = window.innerHeight - r.bottom;
     const up = below < DROPDOWN_TYPICAL && r.top > below;
+    const wMatch = /\bw-(\d+)\b/.exec(width);
+    const menuW = wMatch ? Number(wMatch[1]) * 4 : 208;
+    const inOverlay = !!ref.current.closest?.('.fixed');
+    const bounds = !inOverlay ? ref.current.closest?.('main')?.getBoundingClientRect() : null;
+    const minLeft = bounds ? Math.max(DROPDOWN_MARGIN, bounds.left + 8) : DROPDOWN_MARGIN;
+    const maxRight = bounds ? Math.min(window.innerWidth - DROPDOWN_MARGIN, bounds.right - 8) : window.innerWidth - DROPDOWN_MARGIN;
+    const leftSpace = r.right - minLeft;
+    const rightSpace = maxRight - r.left;
+    const alignRight = align === 'right'
+      ? (leftSpace >= menuW || leftSpace >= rightSpace)
+      : (rightSpace < menuW && leftSpace > rightSpace);
     setPlace({
       up,
       ...(up ? { bottom: window.innerHeight - r.top + DROPDOWN_GAP } : { top: r.bottom + DROPDOWN_GAP }),
-      ...(align === 'right' ? { right: Math.max(DROPDOWN_MARGIN, window.innerWidth - r.right) } : { left: Math.max(DROPDOWN_MARGIN, r.left) }),
+      ...(alignRight ? { right: Math.max(DROPDOWN_MARGIN, window.innerWidth - r.right) } : { left: Math.max(minLeft, r.left) }),
       maxHeight: (up ? r.top : below) - DROPDOWN_GAP - DROPDOWN_MARGIN,
     });
   };
@@ -70,7 +81,7 @@ function Dropdown({ trigger, children, align = 'right', width = 'w-52' }) {
       <div onClick={() => { if (!open) locate(); setOpen((o) => !o); }}>{trigger}</div>
       {open && place && (
         <div style={{ position: 'fixed', top: place.top, bottom: place.bottom, left: place.left, right: place.right, maxHeight: place.maxHeight }}
-          className={cx('z-50 overflow-y-auto scroll-area rounded-xl border border-line2 bg-elevated shadow-2xl shadow-black/40 py-1 animate-scale-in', width)}
+          className={cx('z-50 max-w-[calc(100vw-2rem)] overflow-y-auto scroll-area rounded-xl border border-line2 bg-raised shadow-2xl shadow-black/40 py-1 animate-scale-in', width)}
           onClick={() => setOpen(false)}>
           {children}
         </div>
@@ -80,7 +91,7 @@ function Dropdown({ trigger, children, align = 'right', width = 'w-52' }) {
 }
 function MenuItem({ icon, children, onClick, danger, disabled, hint }) {
   return (
-    <button disabled={disabled} onClick={onClick} className={cx('w-full flex items-center gap-2.5 px-3 py-2 text-[13px] text-left transition disabled:opacity-40 disabled:pointer-events-none', danger ? 'text-bad hover:bg-bad/10' : 'text-muted hover:text-ink hover:bg-card')}>
+    <button disabled={disabled} onClick={onClick} className={cx('w-full flex items-center gap-2.5 px-3 py-2 text-[13px] text-left transition disabled:opacity-40 disabled:pointer-events-none [.light_&]:hover:bg-elevated', danger ? 'text-bad hover:bg-bad/10' : 'text-muted hover:text-ink hover:bg-card')}>
       {icon && <Icon name={icon} size={15} className="shrink-0" />}<span className="flex-1">{children}</span>
       {hint && <span className="text-[11px] text-faint">{hint}</span>}
     </button>
@@ -162,7 +173,7 @@ function DashboardScreen({ navigate }) {
   const openAlerts = alerts.filter((a) => a.status === 'new' || a.status === 'acked');
   const openAlertCount = alertsQ.data?.counts?.open ?? openAlerts.length;
 
-  const submitAsk = () => { if (ask.trim()) { sessionStorage.setItem('rmm-ask', ask.trim()); navigate('chat', { prompt: ask.trim() }); } };
+  const submitAsk = () => { if (ask.trim()) navigate('chat', { prompt: ask.trim() }); };
 
   return (
     <Page wide>
@@ -171,7 +182,7 @@ function DashboardScreen({ navigate }) {
           <div className="px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wide text-faint">{t('dash.showPanels')}</div>
           {customizable.map((w) => (
             <button key={w.id} onClick={(e) => { e.stopPropagation(); toggleWidget(w.id); }}
-              className="w-full flex items-center gap-2.5 px-3 py-2 text-[13px] text-left text-muted hover:text-ink hover:bg-card transition">
+              className="w-full flex items-center gap-2.5 px-3 py-2 text-[13px] text-left text-muted hover:text-ink hover:bg-card [.light_&]:hover:bg-elevated transition">
               <span className={cx('h-4 w-4 rounded-sm border flex items-center justify-center shrink-0', show(w.id) ? 'bg-brand border-brand text-white' : 'border-line2')}>
                 {show(w.id) && <Icon name="check" size={12} />}
               </span>
@@ -314,7 +325,7 @@ function ActivityRow({ entry }) {
   const desc = detail.description || detail.message || detail.reason || detail.check || detail.host || detail.hostname || detail.name || '';
   return (
     <div className="flex items-start gap-3 px-2.5 py-2 rounded-lg hover:bg-elevated/40 transition">
-      <div className={cx('mt-0.5 h-6 w-6 rounded-lg bg-elevated border border-line flex items-center justify-center shrink-0', m.c)}><Icon name={m.icon} size={13} /></div>
+      <div className={cx('mt-0.5 h-6 w-6 rounded-lg bg-raised border border-line flex items-center justify-center shrink-0', m.c)}><Icon name={m.icon} size={13} /></div>
       <div className="min-w-0 flex-1">
         <div className="text-[12.5px] text-ink">
           <span className={cx('font-medium', ai && 'text-brandhi')}>{ai ? t('dash.widget.ai') : entry.actor}</span>

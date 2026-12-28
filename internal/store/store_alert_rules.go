@@ -75,7 +75,7 @@ var governingCandidates = `
 	  JOIN check_attachments pca ON pca.policy_id = pa.policy_id
 	  JOIN checks c ON c.id = pca.check_id AND c.type = $1
 	  WHERE pa.policy_id IN ` + activePoliciesSQL + ` AND ` + assignmentReachesSQL("pa", "a") + `
-	    AND NOT EXISTS (SELECT 1 FROM policy_exclusions pe WHERE pe.policy_id = pa.policy_id AND pe.agent_id = a.id)
+	    AND NOT ` + policyExcludesSQL(false, "pa.policy_id", "a") + `
 	) src ON true
 	JOIN checks c ON c.id = src.check_id
 	LEFT JOIN policies p ON p.id = src.policy_id
@@ -175,22 +175,37 @@ func (s *Store) CheckCoveredAgents(ctx context.Context, checkID string) ([]strin
 	return out, rows.Err()
 }
 
-// FailedPatchCounts returns, per device, how many updates failed to install
-// and are still failed.
-func (s *Store) FailedPatchCounts(ctx context.Context) (map[string]int, error) {
-	rows, err := s.pool.Query(ctx, `SELECT agent_id, count(*) FROM agent_patches WHERE status = 'failed' GROUP BY agent_id`)
+// FailedPatch is one update that failed to install on a device and is still
+// failed: what the patch_failure rule's alert names.
+type FailedPatch struct {
+	PatchID    string
+	Identifier string
+	Title      string
+	KB         string
+	Error      string
+}
+
+// FailedPatches returns, per device, the updates that failed to install and
+// are still failed, by title.
+func (s *Store) FailedPatches(ctx context.Context) (map[string][]FailedPatch, error) {
+	// Only the start of each text is read: the alert shows a few hundred
+	// bytes of it, and a device chose how long it is.
+	rows, err := s.pool.Query(ctx, `SELECT ap.agent_id, p.id, left(p.identifier, 512), left(p.title, 512), left(p.kb, 512), left(ap.error, 2048)
+ FROM agent_patches ap JOIN patches p ON p.id = ap.patch_id
+ WHERE ap.status = 'failed'
+ ORDER BY ap.agent_id, lower(COALESCE(NULLIF(p.title, ''), p.identifier)), p.identifier`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := map[string]int{}
+	out := map[string][]FailedPatch{}
 	for rows.Next() {
 		var id string
-		var n int
-		if err := rows.Scan(&id, &n); err != nil {
+		var f FailedPatch
+		if err := rows.Scan(&id, &f.PatchID, &f.Identifier, &f.Title, &f.KB, &f.Error); err != nil {
 			return nil, err
 		}
-		out[id] = n
+		out[id] = append(out[id], f)
 	}
 	return out, rows.Err()
 }

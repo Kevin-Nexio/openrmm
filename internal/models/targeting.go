@@ -1,6 +1,8 @@
 package models
 
 import (
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
 )
@@ -78,11 +80,58 @@ func EffectiveRole(detected, override string) string {
 	return detected
 }
 
-// PolicyExclusion is a device a policy or patch policy leaves out, whichever
-// of its assignments reaches it.
+// ScopeRef names a client, a site, a department ("group") or a device
+// ("agent") by its id.
+type ScopeRef struct {
+	ScopeType string `json:"scope_type"`
+	ScopeID   string `json:"scope_id"`
+}
+
+// DeviceScope is the ScopeRef of one device.
+func DeviceScope(agentID string) ScopeRef { return ScopeRef{ScopeType: ScopeAgent, ScopeID: agentID} }
+
+// String is the reference as "type:id".
+func (r ScopeRef) String() string { return r.ScopeType + ":" + r.ScopeID }
+
+// ExceptionScopes are the scopes a policy or patch policy can leave out. Every
+// device is not one of them: that is what switching the policy off is for.
+var ExceptionScopes = []string{ScopeClient, ScopeSite, ScopeGroup, ScopeAgent}
+
+// ValidateException refuses a scope that cannot be an exception.
+func (r ScopeRef) ValidateException() error {
+	if !slices.Contains(ExceptionScopes, r.ScopeType) {
+		return fmt.Errorf("an exception's scope_type must be client, site, group or agent, not %q", r.ScopeType)
+	}
+	if r.ScopeID == "" {
+		return errors.New("an exception needs a scope_id")
+	}
+	return nil
+}
+
+// PolicyExclusion is a client, site, department or device a policy or patch
+// policy leaves out, whichever of its assignments reaches it. Leaving out a
+// client, site or department leaves out every device in it at the time the
+// policy is resolved, so a device that joins later is left out too.
+//
+// AgentID and Hostname are set for a device only. They are the form every
+// exception had before the other scopes, and stay for clients that read it.
 type PolicyExclusion struct {
-	AgentID   string `json:"agent_id"`
-	Hostname  string `json:"hostname"`
+	AgentID   string `json:"agent_id,omitempty"`
+	Hostname  string `json:"hostname,omitempty"`
+	ScopeType string `json:"scope_type"`
+	ScopeID   string `json:"scope_id"`
+	Name      string `json:"name"`
 	CreatedBy string `json:"created_by"`
 	CreatedAt string `json:"created_at"`
+}
+
+// Scope is what the exception leaves out.
+func (e PolicyExclusion) Scope() ScopeRef {
+	if e.ScopeType == "" || e.ScopeType == ScopeAgent {
+		if e.ScopeID == "" {
+			return DeviceScope(e.AgentID)
+		}
+		return DeviceScope(e.ScopeID)
+	}
+	return ScopeRef{ScopeType: e.ScopeType, ScopeID: e.ScopeID}
 }

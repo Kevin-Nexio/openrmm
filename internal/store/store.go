@@ -104,22 +104,30 @@ func (s *Store) SetAgentSite(ctx context.Context, id string, siteID *string) err
 
 func scanAgent(row pgx.Row) (*models.Agent, error) {
 	var a models.Agent
+	var rebootFresh bool
 	err := row.Scan(&a.ID, &a.Hostname, &a.Description, &a.Note, &a.OS, &a.Arch, &a.Version, &a.Status,
 		&a.SiteID, &a.GroupID, &a.Tags, &a.MeshID, &a.LastSeen, &a.RevokedAt, &a.CreatedAt, &a.EnrollTokenID, &a.MonitoringScopeSince,
 		&a.OSRole, &a.RoleOverride, &a.LoggedInUser, &a.LoggedInUserSince, &a.LastLoggedInUser, &a.LastLoggedInUserAt, &a.LastBootAt,
 		&a.DevicePublicKey, &a.DeviceKeyIssue, &a.PendingDevicePublicKey, &a.DeviceKeyIssueSince, &a.DeviceKeyIssueSeenAt,
-		&a.DeviceKeyIssueIP, &a.DeviceKeyIssueVersion, &a.DeviceKeyIssueCount, &a.DeviceKeyChangedAt, &a.DeviceKeyChangedBy)
+		&a.DeviceKeyIssueIP, &a.DeviceKeyIssueVersion, &a.DeviceKeyIssueCount, &a.DeviceKeyChangedAt, &a.DeviceKeyChangedBy,
+		&a.ReportedHostname, &a.ComputerName,
+		&a.RebootPending, &a.RebootStatus, &a.RebootReason, &a.RebootCheckedAt, &a.RebootPendingSince,
+		&a.RebootRequestedAt, &a.RebootObservedAt, &rebootFresh,
+		&a.RemoteApprovalRequired, &a.EffectiveRemoteApproval, &a.RemoteApprovalSource)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
+	a.RebootObservationFresh = &rebootFresh
 	a.Role = models.EffectiveRole(a.OSRole, a.RoleOverride)
 	return &a, nil
 }
 
-const agentCols = `id, hostname, description, note, os, arch, version, status, site_id, group_id, tags, mesh_id, last_seen, revoked_at, created_at, enroll_token_id, monitoring_scope_since, os_role, role_override, logged_in_user, logged_in_user_since, last_logged_in_user, last_logged_in_user_at, last_boot_at, device_public_key, device_key_issue, pending_device_public_key, device_key_issue_since, device_key_issue_seen_at, device_key_issue_ip, device_key_issue_version, device_key_issue_count, device_key_changed_at, device_key_changed_by`
+const agentCols = `a.id, a.hostname, a.description, a.note, a.os, a.arch, a.version, a.status, a.site_id, a.group_id, a.tags, a.mesh_id, a.last_seen, a.revoked_at, a.created_at, a.enroll_token_id, a.monitoring_scope_since, a.os_role, a.role_override, a.logged_in_user, a.logged_in_user_since, a.last_logged_in_user, a.last_logged_in_user_at, a.last_boot_at, a.device_public_key, a.device_key_issue, a.pending_device_public_key, a.device_key_issue_since, a.device_key_issue_seen_at, a.device_key_issue_ip, a.device_key_issue_version, a.device_key_issue_count, a.device_key_changed_at, a.device_key_changed_by, a.reported_hostname, a.computer_name, a.reboot_pending, a.reboot_status, a.reboot_reason, a.reboot_checked_at, a.reboot_pending_since, a.reboot_requested_at, a.reboot_observed_at, (a.status = 'online' AND a.reboot_checked_at IS NOT NULL AND a.reboot_checked_at > now() - interval '2 minutes'), a.remote_approval_required, COALESCE(a.remote_approval_required, _rg.remote_approval_required, _rs.remote_approval_required, _rc.remote_approval_required, FALSE), CASE WHEN a.remote_approval_required IS NOT NULL THEN 'agent' WHEN _rg.remote_approval_required IS NOT NULL THEN 'group' WHEN _rs.remote_approval_required IS NOT NULL THEN 'site' WHEN _rc.remote_approval_required IS NOT NULL THEN 'client' ELSE 'default' END`
+
+const agentSelect = `SELECT ` + agentCols + ` FROM agents a LEFT JOIN device_groups _rg ON _rg.id = a.group_id LEFT JOIN sites _rs ON _rs.id = a.site_id LEFT JOIN clients _rc ON _rc.id = _rs.client_id`
 
 // SetAgentMeta updates the operator-editable identification fields: description
 // (shown in the device list) and note (a private observation, detail-only).
@@ -130,7 +138,7 @@ func (s *Store) SetAgentMeta(ctx context.Context, id, description, note string) 
 
 // GetAgent fetches one agent by id.
 func (s *Store) GetAgent(ctx context.Context, id string) (*models.Agent, error) {
-	return scanAgent(s.pool.QueryRow(ctx, `SELECT `+agentCols+` FROM agents WHERE id=$1`, id))
+	return scanAgent(s.pool.QueryRow(ctx, agentSelect+` WHERE a.id=$1`, id))
 }
 
 // GetAgentTokenHash returns the stored token hash for agent auth.
@@ -233,7 +241,7 @@ func (s *Store) ConfirmAgentCredentialRotationCancellation(ctx context.Context, 
 
 // ListAgents returns all agents, newest first.
 func (s *Store) ListAgents(ctx context.Context) ([]models.Agent, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+agentCols+` FROM agents ORDER BY created_at DESC`)
+	rows, err := s.pool.Query(ctx, agentSelect+` ORDER BY a.created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -249,12 +257,16 @@ func (s *Store) ListAgents(ctx context.Context) ([]models.Agent, error) {
 	return out, rows.Err()
 }
 
-// SearchAgents finds agents whose hostname matches a query (scope-tree search).
+// SearchAgents finds agents whose name matches a query (scope-tree search): the
+// hostname shown, the hostname the OS reports or a Mac's Computer Name, so a
+// device is found by either name whatever devices.macos_name shows.
 func (s *Store) SearchAgents(ctx context.Context, q string, limit int) ([]models.Agent, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
-	rows, err := s.pool.Query(ctx, `SELECT `+agentCols+` FROM agents WHERE hostname ILIKE '%' || $1 || '%' ORDER BY hostname LIMIT $2`, q, limit)
+	rows, err := s.pool.Query(ctx, agentSelect+`
+		 WHERE a.hostname ILIKE '%' || $1 || '%' OR a.reported_hostname ILIKE '%' || $1 || '%' OR a.computer_name ILIKE '%' || $1 || '%'
+		 ORDER BY a.hostname LIMIT $2`, q, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -272,7 +284,7 @@ func (s *Store) SearchAgents(ctx context.Context, q string, limit int) ([]models
 
 // ListAgentsBySite lists the agents in one site (for the scope tree's lazy load).
 func (s *Store) ListAgentsBySite(ctx context.Context, siteID string) ([]models.Agent, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+agentCols+` FROM agents WHERE site_id=$1 ORDER BY hostname`, siteID)
+	rows, err := s.pool.Query(ctx, agentSelect+` WHERE a.site_id=$1 ORDER BY a.hostname`, siteID)
 	if err != nil {
 		return nil, err
 	}
@@ -290,7 +302,7 @@ func (s *Store) ListAgentsBySite(ctx context.Context, siteID string) ([]models.A
 
 // ListAgentsByGroup returns the agents in a device group.
 func (s *Store) ListAgentsByGroup(ctx context.Context, groupID string) ([]models.Agent, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+agentCols+` FROM agents WHERE group_id=$1 ORDER BY hostname`, groupID)
+	rows, err := s.pool.Query(ctx, agentSelect+` WHERE a.group_id=$1 ORDER BY a.hostname`, groupID)
 	if err != nil {
 		return nil, err
 	}
@@ -358,12 +370,21 @@ var ErrAgentOSChanged = errors.New("the device reported a different OS than it e
 // suddenly names another OS is not believed — it could otherwise move itself
 // into the policies (scripts, script variable values) meant for that OS. Only
 // an OS never recorded is filled in. ErrAgentOSChanged tells the caller.
-func (s *Store) RefreshAgentInfo(ctx context.Context, id, hostname, os, arch, version string) error {
+//
+// The names follow the same rule: a Computer Name, and a shown name taken from
+// it, are kept only for a device enrolled as a Mac. A Windows or Linux device
+// that now claims to be a Mac keeps the hostname it reports and no Computer
+// Name.
+func (s *Store) RefreshAgentInfo(ctx context.Context, id string, names AgentNames, os, arch, version string) error {
 	var kept string
 	err := s.pool.QueryRow(ctx,
-		`UPDATE agents SET hostname=$2, os=CASE WHEN os = '' THEN $3 ELSE os END, arch=$4, version=$5, last_seen=now()
+		`UPDATE agents SET
+		        hostname = CASE WHEN lower(CASE WHEN os = '' THEN $3 ELSE os END) IN ('darwin', 'macos') THEN $2 ELSE $6 END,
+		        reported_hostname=$6,
+		        computer_name = CASE WHEN lower(CASE WHEN os = '' THEN $3 ELSE os END) IN ('darwin', 'macos') THEN $7 ELSE '' END,
+		        os=CASE WHEN os = '' THEN $3 ELSE os END, arch=$4, version=$5, last_seen=now()
 		 WHERE id=$1 AND revoked_at IS NULL RETURNING os`,
-		id, hostname, os, arch, version).Scan(&kept)
+		id, names.Shown, os, arch, version, names.Reported, names.ComputerName).Scan(&kept)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -374,6 +395,37 @@ func (s *Store) RefreshAgentInfo(ctx context.Context, id, hostname, os, arch, ve
 		return ErrAgentOSChanged
 	}
 	return nil
+}
+
+// AgentNames are the names a device reports and the one the console shows for
+// it (models.ShownHostname chooses Shown from the other two).
+type AgentNames struct {
+	Shown, Reported, ComputerName string
+}
+
+// HostnameOnly is the names of a device that reports a hostname and nothing
+// else, shown as reported.
+func HostnameOnly(hostname string) AgentNames {
+	return AgentNames{Shown: hostname, Reported: hostname}
+}
+
+// ApplyMacOSNameSource renames every Mac as devices.macos_name now asks: by
+// its Computer Name, where its agent reported one, or by its reported
+// hostname. It returns how many devices changed name. A Mac whose agent never
+// reported a hostname of its own (one not seen since migration 046 kept
+// its last one) keeps the name it has.
+func (s *Store) ApplyMacOSNameSource(ctx context.Context, source string) (int64, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE agents SET hostname = CASE
+		    WHEN $1 = 'computer_name' AND computer_name <> '' THEN computer_name
+		    ELSE reported_hostname END
+		WHERE lower(os) IN ('darwin', 'macos') AND reported_hostname <> ''
+		  AND hostname IS DISTINCT FROM CASE
+		    WHEN $1 = 'computer_name' AND computer_name <> '' THEN computer_name
+		    ELSE reported_hostname END`, source)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
 }
 
 // RevokeAgent invalidates the device credential while preserving the endpoint's
@@ -510,9 +562,9 @@ func (s *Store) APITokenExists(ctx context.Context, hash string) (bool, error) {
 // approved_by (a user id, or the user who released the script in an
 // autonomous run's "pre-approved by <id> (hash …)"). Ids stay the stored,
 // audited value; the console shows the name and falls back to the id.
-const jobCols = `id, agent_id, type, description, shell, script, status, requires_approval,
+const jobCols = `id, agent_id, type, description, shell, script, timeout_sec, status, requires_approval,
 	created_by, approved_by, task_id, batch_id, exit_code, stdout, stderr, created_at, updated_at,
-	autonomy, script_id, params, variables,
+	autonomy, script_id, params, variables, requires_check_vars,
 	COALESCE((SELECT u.username FROM users u WHERE u.id::text =
 		COALESCE(substring(jobs.created_by from '^(?:ai|mcp):([0-9a-f-]{36})$'), jobs.created_by)), ''),
 	COALESCE((SELECT u.username FROM users u WHERE u.id::text =
@@ -521,9 +573,9 @@ const jobCols = `id, agent_id, type, description, shell, script, status, require
 func scanJob(row pgx.Row) (*models.Job, error) {
 	var j models.Job
 	var params, variables []byte
-	err := row.Scan(&j.ID, &j.AgentID, &j.Type, &j.Description, &j.Shell, &j.Script, &j.Status,
+	err := row.Scan(&j.ID, &j.AgentID, &j.Type, &j.Description, &j.Shell, &j.Script, &j.TimeoutSec, &j.Status,
 		&j.RequiresApproval, &j.CreatedBy, &j.ApprovedBy, &j.TaskID, &j.BatchID, &j.ExitCode, &j.Stdout, &j.Stderr,
-		&j.CreatedAt, &j.UpdatedAt, &j.Autonomy, &j.ScriptID, &params, &variables, &j.CreatedByName, &j.ApprovedByName)
+		&j.CreatedAt, &j.UpdatedAt, &j.Autonomy, &j.ScriptID, &params, &variables, &j.RequiresCheckVars, &j.CreatedByName, &j.ApprovedByName)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -557,12 +609,16 @@ func jobParamsJSON(params map[string]string) []byte {
 // CreateJob inserts a new job.
 func (s *Store) CreateJob(ctx context.Context, j *models.Job) (*models.Job, error) {
 	j.ID = newID()
+	timeoutSec := j.TimeoutSec
+	if timeoutSec == 0 {
+		timeoutSec = models.DefaultJobTimeoutSec
+	}
 	_, err := s.pool.Exec(ctx,
-		`INSERT INTO jobs (id, agent_id, type, description, shell, script, status, requires_approval, created_by, task_id, batch_id,
-		   approved_by, autonomy, script_id, params, variables)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
-		j.ID, j.AgentID, j.Type, j.Description, j.Shell, j.Script, j.Status, j.RequiresApproval, j.CreatedBy, j.TaskID, j.BatchID,
-		j.ApprovedBy, j.Autonomy, j.ScriptID, jobParamsJSON(j.Params), jobVariablesJSON(j.Variables))
+		`INSERT INTO jobs (id, agent_id, type, description, shell, script, timeout_sec, status, requires_approval, created_by, task_id, batch_id,
+		   approved_by, autonomy, script_id, params, variables, requires_check_vars)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
+		j.ID, j.AgentID, j.Type, j.Description, j.Shell, j.Script, timeoutSec, j.Status, j.RequiresApproval, j.CreatedBy, j.TaskID, j.BatchID,
+		j.ApprovedBy, j.Autonomy, j.ScriptID, jobParamsJSON(j.Params), jobVariablesJSON(j.Variables), j.RequiresCheckVars)
 	if err != nil {
 		return nil, err
 	}
@@ -614,11 +670,15 @@ func (s *Store) CreateAutonomousJob(ctx context.Context, j *models.Job, limits A
 		return nil, ErrRateLimited
 	}
 	j.ID = newID()
+	timeoutSec := j.TimeoutSec
+	if timeoutSec == 0 {
+		timeoutSec = models.DefaultJobTimeoutSec
+	}
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO jobs (id, agent_id, type, description, shell, script, status, requires_approval, created_by,
+		`INSERT INTO jobs (id, agent_id, type, description, shell, script, timeout_sec, status, requires_approval, created_by,
 		   approved_by, autonomy, script_id, params, variables)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,false,$8,$9,$10,$11,$12,$13)`,
-		j.ID, j.AgentID, j.Type, j.Description, j.Shell, j.Script, models.JobPending, j.CreatedBy,
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,false,$9,$10,$11,$12,$13,$14)`,
+		j.ID, j.AgentID, j.Type, j.Description, j.Shell, j.Script, timeoutSec, models.JobPending, j.CreatedBy,
 		j.ApprovedBy, j.Autonomy, j.ScriptID, jobParamsJSON(j.Params), jobVariablesJSON(j.Variables)); err != nil {
 		return nil, err
 	}
@@ -798,10 +858,10 @@ func (s *Store) GetInventory(ctx context.Context, agentID string) (*models.Inven
 func (s *Store) CreateRemoteSession(ctx context.Context, rs *models.RemoteSession) error {
 	rs.ID = newID()
 	_, err := s.pool.Exec(ctx,
-		`INSERT INTO remote_sessions (id, agent_id, provider, status, token, connect_url, created_by, expires_at, viewer_ticket_hash, agent_ticket_hash, e2e)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+		`INSERT INTO remote_sessions (id, agent_id, provider, status, token, connect_url, created_by, expires_at, viewer_ticket_hash, agent_ticket_hash, e2e, require_approval)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
 		rs.ID, rs.AgentID, rs.Provider, rs.Status, rs.Token, rs.ConnectURL, rs.CreatedBy, rs.ExpiresAt,
-		hashIfSet(rs.ViewerTicket), hashIfSet(rs.AgentTicket), rs.E2E)
+		hashIfSet(rs.ViewerTicket), hashIfSet(rs.AgentTicket), rs.E2E, rs.RequireApproval)
 	return err
 }
 
@@ -816,7 +876,7 @@ func hashIfSet(token string) *string {
 func scanRemoteSession(row pgx.Row) (*models.RemoteSession, error) {
 	var rs models.RemoteSession
 	err := row.Scan(&rs.ID, &rs.AgentID, &rs.Provider, &rs.Status, &rs.Token, &rs.ConnectURL,
-		&rs.CreatedBy, &rs.CreatedAt, &rs.ExpiresAt, &rs.E2E)
+		&rs.CreatedBy, &rs.CreatedAt, &rs.ExpiresAt, &rs.E2E, &rs.RequireApproval, &rs.ConsentDecision)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -826,7 +886,7 @@ func scanRemoteSession(row pgx.Row) (*models.RemoteSession, error) {
 	return &rs, nil
 }
 
-const remoteSessionCols = `id, agent_id, provider, status, token, connect_url, created_by, created_at, expires_at, e2e`
+const remoteSessionCols = `id, agent_id, provider, status, token, connect_url, created_by, created_at, expires_at, e2e, require_approval, consent_decision`
 
 // GetRemoteSessionForAuthorization returns non-secret session metadata used to
 // revalidate a viewer's current permission and device scope before ticket use.
@@ -1112,7 +1172,7 @@ func (s *Store) ListAudit(ctx context.Context, f AuditFilter) ([]models.AuditEnt
 // job.result is also duplicative: the jobs table already holds status,
 // exit_code, stdout and stderr. Deleting the audit copy loses nothing the
 // system does not still have.
-var machineAuditActions = []string{"job.automated", "job.result"}
+var machineAuditActions = []string{"job.automated", "job.result", "task.check_failure_run"}
 
 // minAuditRetentionDays is a floor, not a default. A configured value below it
 // is far more likely to be a mistake — or someone shortening the window on
@@ -1343,9 +1403,10 @@ func (s *Store) ChatSessionOwner(ctx context.Context, id string) (string, error)
 	return *owner, err
 }
 
-// ListChatSessions returns a user's own conversations, newest first.
+// ListChatSessions returns a user's own conversations, pinned first (most
+// recently pinned on top), then newest unpinned.
 func (s *Store) ListChatSessions(ctx context.Context, owner string) ([]models.ChatSession, error) {
-	rows, err := s.pool.Query(ctx, `SELECT id, title, created_at FROM chat_sessions WHERE created_by=$1 ORDER BY created_at DESC`, owner)
+	rows, err := s.pool.Query(ctx, `SELECT id, title, pinned_at, created_at FROM chat_sessions WHERE created_by=$1 ORDER BY pinned_at DESC NULLS LAST, created_at DESC`, owner)
 	if err != nil {
 		return nil, err
 	}
@@ -1353,12 +1414,46 @@ func (s *Store) ListChatSessions(ctx context.Context, owner string) ([]models.Ch
 	var out []models.ChatSession
 	for rows.Next() {
 		var c models.ChatSession
-		if err := rows.Scan(&c.ID, &c.Title, &c.CreatedAt); err != nil {
+		if err := rows.Scan(&c.ID, &c.Title, &c.PinnedAt, &c.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+// UpdateChatSession renames and/or pins or unpins a conversation. Only non-nil
+// fields are modified; re-pinning an already pinned conversation keeps its
+// existing pinned_at timestamp so its sidebar position stays stable. A rename
+// also sets title_custom, which keeps MaybeTitleChatSession off the new title.
+func (s *Store) UpdateChatSession(ctx context.Context, id string, title *string, pinned *bool) (*models.ChatSession, error) {
+	var sets []string
+	var args []any
+	if title != nil {
+		args = append(args, *title)
+		sets = append(sets, fmt.Sprintf("title=$%d", len(args)), "title_custom=true")
+	}
+	if pinned != nil {
+		if *pinned {
+			sets = append(sets, "pinned_at=COALESCE(pinned_at, now())")
+		} else {
+			sets = append(sets, "pinned_at=NULL")
+		}
+	}
+	if len(sets) == 0 {
+		return nil, errors.New("no fields to update")
+	}
+	args = append(args, id)
+	query := fmt.Sprintf("UPDATE chat_sessions SET %s WHERE id=$%d RETURNING id, title, pinned_at, created_at", strings.Join(sets, ", "), len(args))
+	var c models.ChatSession
+	err := s.pool.QueryRow(ctx, query, args...).Scan(&c.ID, &c.Title, &c.PinnedAt, &c.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &c, nil
 }
 
 // DeleteChatSession removes a conversation and its messages (FK cascade).
@@ -1369,9 +1464,11 @@ func (s *Store) DeleteChatSession(ctx context.Context, id string) error {
 
 // MaybeTitleChatSession sets the title only while it is still a placeholder, so
 // the first user message names the conversation without overwriting a real title.
+// It runs on every message, so a conversation renamed to one of the placeholder
+// texts is told apart by title_custom, not by its title.
 func (s *Store) MaybeTitleChatSession(ctx context.Context, id, title string) error {
 	_, err := s.pool.Exec(ctx,
-		`UPDATE chat_sessions SET title=$2 WHERE id=$1 AND (title='' OR title='New chat' OR title='New conversation')`,
+		`UPDATE chat_sessions SET title=$2 WHERE id=$1 AND NOT title_custom AND (title='' OR title='New chat' OR title='New conversation')`,
 		id, title)
 	return err
 }

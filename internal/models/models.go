@@ -3,9 +3,11 @@ package models
 
 import (
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Agent status values.
@@ -53,6 +55,116 @@ const MinAgentVersionAutonomy = "0.10.0"
 // job and sets those environment variables. An older agent would run the
 // script without them.
 const MinAgentVersionScriptVars = "0.11.0"
+
+// MinAgentVersionCheckVars is the first agent whose varEnv accepts the
+// RMM_CHECK_* and RMM_ALERT_ID built-ins (and the raised total variable cap).
+// Older agents reject any RMM_* name outside the original six device built-ins,
+// so the server withholds check built-ins from agents below this version.
+const MinAgentVersionCheckVars = "0.14.0"
+
+// MinAgentVersionRemoteApproval is the first agent that enforces end-user
+// remote access approval fail-closed (checking live interactive user presence,
+// verifying the sidecar version, and reporting tamper-proof consent outcomes).
+const MinAgentVersionRemoteApproval = "0.15.0"
+
+// DefaultRemoteApprovalTimeoutSec is how long a remote access approval prompt
+// waits for the end user before automatically denying the session (10 minutes).
+const DefaultRemoteApprovalTimeoutSec = 600
+
+// Remote consent outcomes reported by the endpoint agent over /ws/agent.
+const (
+	RemoteConsentApproved    = "approved"
+	RemoteConsentDenied      = "denied"
+	RemoteConsentTimeout     = "timeout"
+	RemoteConsentNoUser      = "no_user"
+	RemoteConsentUnsupported = "unsupported"
+)
+
+// RemoteCloseEndedByUser is the WebSocket code an endpoint closes the relay
+// with when the person at the device ends an approval-gated session. It travels
+// outside the end-to-end encryption, so the server can audit it and tell the
+// viewer.
+const RemoteCloseEndedByUser = 4414
+
+// ValidRemoteConsentDecision reports whether decision is a known consent outcome.
+func ValidRemoteConsentDecision(decision string) bool {
+	switch decision {
+	case RemoteConsentApproved, RemoteConsentDenied, RemoteConsentTimeout, RemoteConsentNoUser, RemoteConsentUnsupported:
+		return true
+	default:
+		return false
+	}
+}
+
+// CleanRemoteDisplayName normalizes a technician or requester name for display
+// in native endpoint prompts and chat windows: valid UTF-8, single line, no
+// control/formatting/line-separator characters, trimmed, and bounded to 60 runes.
+func CleanRemoteDisplayName(s string) string {
+	s = strings.ToValidUTF8(s, "")
+	var b strings.Builder
+	lastSpace := false
+	n := 0
+	for _, r := range strings.TrimSpace(s) {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
+			continue
+		}
+		if r == ' ' || r == '\u00a0' {
+			if lastSpace || n == 0 {
+				continue
+			}
+			lastSpace = true
+			b.WriteByte(' ')
+			n++
+		} else {
+			lastSpace = false
+			b.WriteRune(r)
+			n++
+		}
+		if n >= 60 {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// CleanRemoteText normalizes operator-facing single-line text such as AI/MCP
+// proposal reasons: valid UTF-8, strips control, Unicode formatting/bidi (Cf),
+// and line/paragraph separators (Zl, Zp), collapses whitespace to single ASCII
+// spaces, trims, and optionally bounds to maxRunes (when maxRunes > 0).
+func CleanRemoteText(s string, maxRunes int) string {
+	s = strings.ToValidUTF8(s, "")
+	var b strings.Builder
+	lastSpace := false
+	n := 0
+	for _, r := range strings.TrimSpace(s) {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
+			if r == '\n' || r == '\r' || r == '\t' {
+				if !lastSpace && n > 0 {
+					lastSpace = true
+					b.WriteByte(' ')
+					n++
+				}
+			}
+			continue
+		}
+		if unicode.IsSpace(r) {
+			if lastSpace || n == 0 {
+				continue
+			}
+			lastSpace = true
+			b.WriteByte(' ')
+			n++
+		} else {
+			lastSpace = false
+			b.WriteRune(r)
+			n++
+		}
+		if maxRunes > 0 && n >= maxRunes {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
 
 // Supported script shells.
 const (
@@ -136,23 +248,42 @@ func parseVersion(v string) ([3]int, bool) {
 
 // Agent is a managed endpoint.
 type Agent struct {
+	// RebootStatus is the last OS observation; pending is retained across unknown
+	// reports. CheckedAt and RebootObservationFresh make stale/legacy data visible
+	// rather than healthy, without depending on browser clock accuracy.
+	RebootPending          bool       `json:"reboot_pending"`
+	RebootStatus           string     `json:"reboot_status"`
+	RebootReason           string     `json:"reboot_reason"`
+	RebootCheckedAt        *time.Time `json:"reboot_checked_at,omitempty"`
+	RebootObservationFresh *bool      `json:"reboot_observation_fresh,omitempty"`
+	RebootPendingSince     *time.Time `json:"reboot_pending_since,omitempty"`
+	RebootRequestedAt      *time.Time `json:"reboot_requested_at,omitempty"`
+	RebootObservedAt       *time.Time `json:"reboot_observed_at,omitempty"`
+
 	// MonitoringScopeSince is a server-side provenance marker, never client input.
-	MonitoringScopeSince time.Time  `json:"-"`
-	ID                   string     `json:"id"`
-	Hostname             string     `json:"hostname"`
-	Description          string     `json:"description"`
-	Note                 string     `json:"note"`
-	OS                   string     `json:"os"`
-	Arch                 string     `json:"arch"`
-	Version              string     `json:"version"`
-	Status               string     `json:"status"`
-	SiteID               *string    `json:"site_id,omitempty"`
-	GroupID              *string    `json:"group_id,omitempty"`
-	Tags                 []string   `json:"tags"`
-	MeshID               *string    `json:"mesh_id,omitempty"`
-	LastSeen             *time.Time `json:"last_seen,omitempty"`
-	RevokedAt            *time.Time `json:"revoked_at,omitempty"`
-	CreatedAt            time.Time  `json:"created_at"`
+	MonitoringScopeSince time.Time `json:"-"`
+	ID                   string    `json:"id"`
+	// Hostname is the name the console shows for the device: ReportedHostname,
+	// or on a Mac its ComputerName when devices.macos_name asks for it
+	// (ShownHostname). ReportedHostname is the hostname the OS reports, and
+	// ComputerName the Computer Name a Mac reports (empty on other OSes and on
+	// agents that predate it). All three come from the device.
+	Hostname         string     `json:"hostname"`
+	ReportedHostname string     `json:"reported_hostname,omitempty"`
+	ComputerName     string     `json:"computer_name,omitempty"`
+	Description      string     `json:"description"`
+	Note             string     `json:"note"`
+	OS               string     `json:"os"`
+	Arch             string     `json:"arch"`
+	Version          string     `json:"version"`
+	Status           string     `json:"status"`
+	SiteID           *string    `json:"site_id,omitempty"`
+	GroupID          *string    `json:"group_id,omitempty"`
+	Tags             []string   `json:"tags"`
+	MeshID           *string    `json:"mesh_id,omitempty"`
+	LastSeen         *time.Time `json:"last_seen,omitempty"`
+	RevokedAt        *time.Time `json:"revoked_at,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
 	// EnrollTokenID is the install token that admitted the device, so the
 	// devices a leaked mass-deployment token enrolled can be found and removed.
 	EnrollTokenID *string `json:"enroll_token_id,omitempty"`
@@ -194,6 +325,14 @@ type Agent struct {
 	// that remembered the previous key can show who approved the new one.
 	DeviceKeyChangedAt *time.Time `json:"device_key_changed_at,omitempty"`
 	DeviceKeyChangedBy string     `json:"device_key_changed_by,omitempty"`
+	// RemoteApprovalRequired is this device's explicit remote-access approval
+	// override (nil = inherit from department -> site -> client -> false).
+	RemoteApprovalRequired *bool `json:"remote_approval_required"`
+	// EffectiveRemoteApproval is the resolved policy currently in effect.
+	EffectiveRemoteApproval bool `json:"effective_remote_approval"`
+	// RemoteApprovalSource identifies which hierarchy level decided
+	// EffectiveRemoteApproval: "agent", "group", "site", "client", or "default".
+	RemoteApprovalSource string `json:"remote_approval_source,omitempty"`
 }
 
 // Device identity key issues (Agent.DeviceKeyIssue).
@@ -211,6 +350,83 @@ const (
 	DeviceKeyDuplicate = "duplicate"
 )
 
+// Job execution timeout bounds, shared by scheduled tasks, ad-hoc jobs, bulk
+// deployments, API validation, AI/MCP tools, and the agent.
+const (
+	DefaultJobTimeoutSec       = 600   // 10 minutes (historical agent default)
+	MaxAutonomousJobTimeoutSec = 600   // 10 minutes: longer AI runs always require human approval
+	MinJobTimeoutSec           = 5     // 5 seconds
+	MaxJobTimeoutSec           = 86400 // 24 hours
+)
+
+// ValidateJobTimeout enforces the allowed bounds on an explicitly supplied
+// timeout_sec value (5s..24h). Zero is rejected so explicit 0 cannot silently
+// fall back to the default when a caller provides the field.
+func ValidateJobTimeout(sec int) error {
+	if sec < MinJobTimeoutSec || sec > MaxJobTimeoutSec {
+		return fmt.Errorf("timeout_sec must be between %d and %d", MinJobTimeoutSec, MaxJobTimeoutSec)
+	}
+	return nil
+}
+
+// NormalizeJobTimeout returns DefaultJobTimeoutSec when sec is 0 (omitted in
+// Go structs), or validates sec against MinJobTimeoutSec..MaxJobTimeoutSec.
+func NormalizeJobTimeout(sec int) (int, error) {
+	if sec == 0 {
+		return DefaultJobTimeoutSec, nil
+	}
+	if err := ValidateJobTimeout(sec); err != nil {
+		return 0, err
+	}
+	return sec, nil
+}
+
+// TimeoutSecError is an explicit timeout_sec a request body carried and that
+// was refused. Handlers that answer other decode failures with a generic
+// "invalid body" report this one as is, so the caller learns the bounds.
+type TimeoutSecError struct{ msg string }
+
+func (e *TimeoutSecError) Error() string { return e.msg }
+
+// OptionalTimeoutSec is an optional timeout_sec field in a request body. An
+// omitted field leaves Set false and the caller's fallback applies; anything
+// present must be a whole number of seconds within the bounds. An explicit
+// null, 0, a fraction or a string is refused instead of falling back to the
+// default, and so is a second timeout_sec key (Go matches keys without regard
+// to case, so "TIMEOUT_SEC" counts as the same field).
+type OptionalTimeoutSec struct {
+	Set   bool
+	Value int
+}
+
+func (o *OptionalTimeoutSec) UnmarshalJSON(data []byte) error {
+	if o.Set {
+		return &TimeoutSecError{msg: "timeout_sec given more than once"}
+	}
+	o.Set = true
+	bounds := &TimeoutSecError{msg: fmt.Sprintf("timeout_sec must be a whole number of seconds between %d and %d", MinJobTimeoutSec, MaxJobTimeoutSec)}
+	if strings.TrimSpace(string(data)) == "null" {
+		return bounds
+	}
+	var v int
+	if err := json.Unmarshal(data, &v); err != nil {
+		return bounds
+	}
+	if ValidateJobTimeout(v) != nil {
+		return bounds
+	}
+	o.Value = v
+	return nil
+}
+
+// Resolve returns the explicit timeout, or fallback when the field was omitted.
+func (o OptionalTimeoutSec) Resolve(fallback int) int {
+	if o.Set {
+		return o.Value
+	}
+	return fallback
+}
+
 // Job is a unit of work targeted at an agent (currently: run a script).
 type Job struct {
 	ID               string  `json:"id"`
@@ -219,6 +435,7 @@ type Job struct {
 	Description      string  `json:"description"`
 	Shell            string  `json:"shell"`
 	Script           string  `json:"script"`
+	TimeoutSec       int     `json:"timeout_sec"`
 	Status           string  `json:"status"`
 	RequiresApproval bool    `json:"requires_approval"`
 	CreatedBy        string  `json:"created_by"`
@@ -247,6 +464,11 @@ type Job struct {
 	// Variables are the script-variable names snapshotted when the job was
 	// created. The values are not stored on the job.
 	Variables []string `json:"variables,omitempty"`
+	// RequiresCheckVars marks a job started by an on_check_failure task.
+	// At dispatch, if its task_check_runs row is gone (for example, deleted
+	// while the device was offline), dispatch fails closed instead of running
+	// the remediation without its check context.
+	RequiresCheckVars bool `json:"-"`
 }
 
 // EnrollToken authorizes a new agent to register.
@@ -306,6 +528,11 @@ type RemoteSession struct {
 	// DevicePublicKey carries the agent's pinned P-256 key when brokered.
 	E2E             bool   `json:"e2e"`
 	DevicePublicKey string `json:"device_public_key,omitempty"`
+	// RequireApproval reports whether the endpoint must obtain end-user
+	// approval before starting screen capture or input injection.
+	RequireApproval bool `json:"require_approval,omitempty"`
+	// ConsentDecision records the one-shot endpoint consent outcome once decided.
+	ConsentDecision string `json:"consent_decision,omitempty"`
 	// MatchedBy says how an external provider finds the device: "node" (a
 	// linked id) or "hostname" (a name another computer could share). It is
 	// recorded in the remote.start audit entry and not stored with the session.
@@ -333,9 +560,10 @@ type AuditEntry struct {
 
 // ChatSession groups a conversation with the AI.
 type ChatSession struct {
-	ID        string    `json:"id"`
-	Title     string    `json:"title"`
-	CreatedAt time.Time `json:"created_at"`
+	ID        string     `json:"id"`
+	Title     string     `json:"title"`
+	PinnedAt  *time.Time `json:"pinned_at,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
 }
 
 // ChatMessage is one message in a chat session. tool_calls / tool_call_id mirror

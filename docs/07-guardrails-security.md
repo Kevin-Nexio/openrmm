@@ -51,6 +51,10 @@ These controls are built in.
   person approves the proposal with their own permissions and scope, and a
   deletion needs the device count typed. It has no tool for groups, sites or
   companies. See [06-ai-chat](06-ai-chat.md#moving-and-deleting-devices).
+- **Who must approve a remote desktop session** can only be proposed by the
+  AI/MCP surface (`propose_remote_approval`); a signed-in person holding
+  `devices.remote.approval` approves it, never an API token. See
+  [06-ai-chat](06-ai-chat.md#changing-remote-access-approval).
 - **Scheduled tasks** are the one pre-approved path: the scheduler dispatches a
   due task through `jobs.RunAutomated`, which creates the job already approved.
   They require `tasks.manage`, are authorized at creation and fully audited;
@@ -121,22 +125,37 @@ principal's permissions (`devices.view`, `reports.view`, `patches.view`,
 ## Audit trail
 
 Every sensitive transition writes an immutable `audit_log` row:
-`job.propose`, `job.approve`, `job.reject`, `job.result`, `remote.start` — with
-actor, target, and detail. Surface this in the UI and ship it off-box for
+`job.propose`, `job.approve`, `job.reject`, `job.result`, `remote.start`,
+`remote.consent` (the user's answer to an approval request) and
+`remote.approval.update` (a change to who must be asked) — with actor, target,
+and detail. Surface this in the UI and ship it off-box for
 tamper-evidence in production.
 
-Account changes are recorded the same way: `user.role.update`, `user.disable` /
-`user.enable`, and `user.scopes.update`. The last one carries how many scopes the
-user had before and after and whether the result is **full fleet access** —
-because the widest grant this API can make is an *empty* scope list, which is
-byte-identical to a restriction that selected nothing. It was the only user
-mutation that could hand over the entire fleet without leaving a trace of who
-did it.
+Account changes are recorded the same way: `user.create`, `user.role.update`,
+`user.disable` / `user.enable`, `user.scopes.update` and `user.delete`.
+`user.scopes.update` carries how many scopes the user had before and after and
+whether the result is **full fleet access** — because the widest grant this API
+can make is an *empty* scope list, which is byte-identical to a restriction that
+selected nothing. `user.create` carries the new account's role, how many scopes
+it starts with and the same `full_access` flag, since a new account with no
+scopes starts with the entire fleet. `user.delete` keeps the removed account's
+username, because the account itself is gone.
+
+Configuration changes are recorded too: creating, editing and deleting checks,
+scheduled tasks, library scripts, clients and sites, creating and deleting
+policies, creating departments and changing a device's description or note
+(`check.create`, `task.update`, `script.delete`, `device.update` and so on). An
+edit lists the names of the fields that changed, never their values, because
+script bodies, check settings and notes can hold credentials. Every proposal
+from AI Chat or MCP is recorded when it is made, with the assistant as the
+actor, as `job.propose` is. A change the server refuses records nothing. The
+full list is in [04-api-reference](04-api-reference.md#audit).
 
 ### Retention
 
-Only the **machine-written** entries are ever purged: `job.automated` and
-`job.result`. Everything a person did is kept regardless of age.
+Only the **machine-written** entries are ever purged: `job.automated`,
+`job.result` and `task.check_failure_run`. Everything a person did, and every
+proposal the assistant made, is kept regardless of age.
 
 The split is by what an entry *is*, not by when it happened, because the two
 kinds have nothing in common but a table. The human record — who approved a
@@ -144,11 +163,13 @@ script, who changed a scope, who moved mail delivery — is the reason the log
 exists, and it is small: measured on a real instance, an audit row costs 550
 bytes with its index.
 
-The other two are telemetry, and they scale with the fleet rather than with the
-number of people. `job.automated` is one row per scheduled task, per device, per
+The machine entries are telemetry, and they scale with the fleet rather than
+with the number of people. `job.automated` is one row per scheduled task, per device, per
 run: a tenant with 200 devices and three hourly tasks writes 14,400 a day, about
 2.9 GB a year, and `job.result` doubles it. `job.result` is also duplicative —
 the `jobs` table already holds status, exit code, stdout and stderr.
+`task.check_failure_run` is one row per alert that a task linked to a check
+decided on, and `task_check_runs` keeps the same decision.
 
 `RMM_AUDIT_RETENTION_DAYS` (default 90) sets the window. **0 disables the purge
 entirely**, unlike the monitoring knobs which replace zero with a default: an
@@ -238,7 +259,9 @@ cannot record its own absence.
 - **Disabling an account** (`POST /api/users/{id}/disable`, `users.manage`) is the
   non-destructive counterpart to deleting one: access stops, the account and its
   audit trail stay. Live sessions are ended immediately — a disable that leaves an
-  open tab working is not a disable — API tokens bound to that user stop, alert
+  open tab working is not a disable — and so are the
+  [native remote sessions](08-remote-access.md#when-the-access-ends) opened from
+  them. API tokens bound to that user stop, alert
   mail stops, and no password reset is issued. Unbound API tokens are unaffected.
   You cannot disable your own account or the built-in `admin`. Deletion still
   exists and still cascades; prefer disable for a person who left, so what the
@@ -275,6 +298,10 @@ cannot record its own absence.
   The **elevated remote Terminal** (`provider:"terminal"`) opens a root/SYSTEM
   shell — equivalent to running arbitrary scripts — so it is separate from remote
   desktop observation.
+- `devices.remote.approval` decides who must ask the person at the device before a
+  remote desktop session starts. Only `admin` has it by default, and it is separate
+  from `devices.remote`, so a technician cannot turn the approval off and then
+  connect ([08-remote-access](08-remote-access.md#hierarchical-remote-access-approval)).
 - **Per-user access scope** (`user_scopes` table): a user is either *unrestricted*
   (sees the whole fleet) or *restricted* to one or more assignments at
   Company / Site / Department / specific-device granularity. Scope is enforced
@@ -329,7 +356,9 @@ silently omitted:
 6. ~~**Agent token rotation and revocation**~~ — **DONE**: revocation fences live
    control/relay attachment; rotation is single-flight and commits on reconnect.
 7. **Output size limits** — the reference agent caps stdout and stderr at 1 MiB
-   each. A server-side cap remains desirable for non-reference agent clients.
+   each, and holds at most 4 MiB of each in memory while a script runs (a job
+   may run for up to 24 hours). A server-side cap remains desirable for
+   non-reference agent clients.
 8. **Single replica / observability** — hub, relay and scheduler are process-local;
    there is no supported HA mode. `/healthz` is liveness only; `/readyz` adds a
    database ping and the token-gated `/metrics` a small snapshot. There is no
@@ -353,14 +382,22 @@ exposes no secrets).
 **Fixed in this pass:**
 - 5xx responses no longer leak internal error detail (logged server-side,
   generic message to the client).
-- `RMM_ADMIN_TOKEN` must be ≥ 32 chars (rejected at startup otherwise).
+- `RMM_ADMIN_TOKEN` must be ≥ 32 chars and not the example value of `.env.example`
+  (rejected at startup otherwise).
 - Login runs a dummy bcrypt compare for unknown users (mitigates enumeration).
-- Agent caps job stdout/stderr at 1 MiB each (DoS / DB-bloat guard).
+- Agent caps job stdout/stderr at 1 MiB each (DoS / DB-bloat guard), and holds
+  at most 4 MiB of each in memory while the script runs. Output cut at that
+  limit also loses its last bytes, as many as the longest secret value, so a
+  secret the cut splits is not reported in part.
 - API/MCP request bodies are capped at 1 MiB (`http.MaxBytesReader`), and the
   agent/relay WebSockets cap per-message reads (8 MiB / 32 MiB via
   `SetReadLimit`) — a single peer can't force an unbounded allocation.
-- **Per-IP rate limiting** (`httprate`): 10/min on `/api/auth/*` (anti
-  brute-force), 60/min on `/mcp`, and a safety net across the authenticated API
+- **Rate limiting** (`httprate`): 10/min per IP on `/api/auth/*` (anti
+  brute-force), except signing out, which has 60/min of its own so that a busy
+  network cannot keep a session alive; on `/mcp`, a per-IP flood net of 600/min
+  (`RMM_MCP_IP_RATE_LIMIT`) in front of auth and then a budget of 300/min per
+  bearer token (`RMM_MCP_RATE_LIMIT`), so consumers that share one gateway
+  address do not spend each other's budget; and a safety net across the authenticated API
   (anti token-guessing) that defaults to 600/min and is tunable via
   `RMM_API_RATE_LIMIT` (the single-page UI polls and fires parallel queries on
   navigation, so it needs headroom). Returns `429`, which the frontend retries

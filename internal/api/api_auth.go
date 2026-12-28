@@ -236,7 +236,12 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 
 // logout revokes the caller's session token.
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
-	_ = s.store.DeleteSession(r.Context(), auth.Hash(bearer(r)))
+	login := auth.Hash(bearer(r))
+	if err := s.store.DeleteSession(r.Context(), login); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.endRemoteWithoutAccess(login)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "logged out"})
 }
 
@@ -301,7 +306,10 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	// Drop other sessions so a changed/compromised password can't be reused
 	// elsewhere; the caller keeps this session (its token is still valid).
-	_ = s.store.DeleteUserSessionsExcept(r.Context(), userID, auth.Hash(bearer(r)))
+	if err := s.store.DeleteUserSessionsExcept(r.Context(), userID, auth.Hash(bearer(r))); err != nil {
+		log.Printf("password change: could not clear the other sessions of %s: %v", userID, err)
+	}
+	s.endRemoteWithoutAccess()
 	_ = s.store.AddAudit(r.Context(), userID, "user.password.change", userID, nil)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "password changed"})
 }
@@ -479,6 +487,16 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// A new account is a grant like a role or scope change, and its initial
+	// scope list may be empty: full fleet access. Recorded with the same fields
+	// as user.scopes.update, before the optional address (audited on its own).
+	created, _ := json.Marshal(map[string]any{
+		"username":    u.Username,
+		"role":        u.Role,
+		"scopes":      len(in.Scopes),
+		"full_access": len(in.Scopes) == 0,
+	})
+	_ = s.store.AddAudit(r.Context(), actorOf(r), "user.create", u.ID, created)
 	if in.Email != "" {
 		updated, err := s.setEmail(r, u.ID, in.Email)
 		if err != nil {
@@ -556,8 +574,8 @@ func (s *Server) getUserScopes(w http.ResponseWriter, r *http.Request) {
 // An empty list is full fleet access, which is the widest grant this endpoint
 // can make and is byte-identical to "I meant to restrict them but picked
 // nothing". The console refuses to send the second one; here both are audited,
-// because a scope change is otherwise the only user mutation that leaves no
-// trace of who widened whose access.
+// so a widening always leaves a trace of who widened whose access (a new
+// account's initial scopes are recorded by user.create).
 func (s *Server) setUserScopes(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	target, ok := s.requireUserManage(w, r, id)
@@ -784,6 +802,7 @@ func (s *Server) setUserSSO(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		s.endRemoteWithoutAccess()
 	}
 	detail, _ := json.Marshal(map[string]bool{"required": *in.Required})
 	_ = s.store.AddAudit(r.Context(), actorOf(r), "user.sso_required", target, detail)
@@ -914,6 +933,7 @@ func (s *Server) setUserDisabled(disabled bool) http.HandlerFunc {
 				// failing the request and leaving the operator unsure.
 				log.Printf("user.disable: could not end sessions for %s: %v", id, err)
 			}
+			s.endRemoteWithoutAccess()
 		}
 		_ = s.store.AddAudit(r.Context(), actorOf(r), action, id, auditLabel("username", user.Username))
 		writeJSON(w, http.StatusOK, user)
@@ -922,12 +942,16 @@ func (s *Server) setUserDisabled(disabled bool) http.HandlerFunc {
 
 func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	if _, ok := s.requireUserManage(w, r, id); !ok {
+	target, ok := s.requireUserManage(w, r, id)
+	if !ok {
 		return
 	}
 	if err := s.store.DeleteUser(r.Context(), id); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.endRemoteWithoutAccess()
+	// The account row is gone, so the entry carries the name that identified it.
+	_ = s.store.AddAudit(r.Context(), actorOf(r), "user.delete", id, auditLabel("username", target.Username))
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }

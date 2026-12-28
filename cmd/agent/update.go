@@ -12,6 +12,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
@@ -68,13 +69,17 @@ func (a *agent) updateLoop(done <-chan struct{}) {
 }
 
 // maybeSelfUpdate upgrades the agent binary if the server publishes a different
-// one. It is conservative: any error leaves the running agent untouched.
+// one. It is conservative: any error leaves the running agent untouched, and a
+// running job defers the reload to a later check (see updateHeldByJobs).
 func (a *agent) maybeSelfUpdate() {
+	if a.updateHeldByJobs(time.Now()) {
+		return
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return
 	}
-	src := a.httpBase() + "/dl/" + agentDownloadName()
+	src := a.httpBase() + "/dl/" + agentDownloadName(filepath.Dir(a.statePath))
 	remoteTag := remoteETag(src)
 	if remoteTag == "" {
 		return // server unreachable or doesn't expose an ETag; try again later
@@ -122,6 +127,11 @@ func (a *agent) maybeSelfUpdate() {
 		}
 		_ = os.Remove(tmp)
 		log.Printf("update: published build matches the running agent; recorded etag, no restart")
+		return
+	}
+	// A job may have started during the download.
+	if a.updateHeldByJobs(time.Now()) {
+		_ = os.Remove(tmp)
 		return
 	}
 	if err := writePendingUpdate(exe, tmp, remoteTag, agentVersion, candidateVersion, signature); err != nil {
@@ -286,13 +296,15 @@ func compareVersions(a, b string) (int, error) {
 	return 0, nil
 }
 
-// agentDownloadName is the published binary name for this OS/arch on /dl.
-func agentDownloadName() string {
-	n := fmt.Sprintf("rmm-agent-%s-%s", runtime.GOOS, runtime.GOARCH)
-	if runtime.GOOS == "windows" {
-		n += ".exe"
+// agentDownloadName is the published binary name for this OS/arch on /dl. A Mac
+// takes the variant it was installed with (see sidecar_variant.go); the choice
+// is read on every check, so a reinstall that changes it is followed.
+func agentDownloadName(stateDir string) string {
+	choice := "signed"
+	if runtime.GOOS == "darwin" {
+		choice = readMacBundleChoice(stateDir)
 	}
-	return n
+	return agentArchive(runtime.GOOS, runtime.GOARCH, choice)
 }
 
 func autoUpdateEnabled() bool {

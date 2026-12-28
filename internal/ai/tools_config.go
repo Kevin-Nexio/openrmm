@@ -3,6 +3,7 @@ package ai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -41,6 +42,27 @@ func (tc ToolContext) proposalActor() string {
 		return "mcp:" + strings.TrimPrefix(tc.Actor, "mcp:")
 	}
 	return "ai:" + tc.Actor
+}
+
+// auditProposal records a proposal the assistant created, as job.propose does
+// for a job: the actor is the assistant acting for its user ("ai:" + actor),
+// the target the new object. Only its name and shape are recorded; the script
+// or settings stay on the proposal for the reviewer. st is the store the
+// proposal was written with, so inside a transaction the entry commits with it.
+func (tc ToolContext) auditProposal(ctx context.Context, st *store.Store, action, target string, detail map[string]any) {
+	b, _ := json.Marshal(detail)
+	_ = st.AddAudit(ctx, "ai:"+tc.Actor, action, target, b)
+}
+
+// proposalTargetAudit names the one device or policy a proposal applies to.
+func proposalTargetAudit(detail map[string]any, agentID, policyID *string) map[string]any {
+	if agentID != nil {
+		detail["agent_id"] = *agentID
+	}
+	if policyID != nil {
+		detail["policy_id"] = *policyID
+	}
+	return detail
 }
 
 // targetOwner resolves the agent_id / policy_id pair every task and check
@@ -116,15 +138,21 @@ func proposalResult(kind, id, name string, target string) (any, error) {
 // proposedTaskArgs is one task as AI Chat and MCP describe it, alone
 // (propose_task) or inside a policy proposal (propose_policy).
 type proposedTaskArgs struct {
-	Name         string `json:"name"`
-	Shell        string `json:"shell"`
-	Script       string `json:"script"`
-	ScheduleKind string `json:"schedule_kind"`
-	IntervalSec  int    `json:"interval_sec"`
-	RunAtMinute  int    `json:"run_at_minute"`
-	DaysOfWeek   int    `json:"days_of_week"`
-	RunAtMinutes []int  `json:"run_at_minutes"`
-	Timezone     string `json:"timezone"`
+	Name         string                    `json:"name"`
+	Shell        string                    `json:"shell"`
+	Script       string                    `json:"script"`
+	ScheduleKind string                    `json:"schedule_kind"`
+	IntervalSec  int                       `json:"interval_sec"`
+	RunAtMinute  int                       `json:"run_at_minute"`
+	DaysOfWeek   int                       `json:"days_of_week"`
+	RunAtMinutes []int                     `json:"run_at_minutes"`
+	Timezone     string                    `json:"timezone"`
+	TimeoutSec   models.OptionalTimeoutSec `json:"timeout_sec"`
+	// on_check_failure only (propose_task): the checks it runs for.
+	TriggerCheckIDs    []string `json:"trigger_check_ids"`
+	TriggerOnWarning   bool     `json:"trigger_on_warning"`
+	TriggerCooldownSec int      `json:"trigger_cooldown_sec"`
+	TriggerMaxRuns     int      `json:"trigger_max_runs"`
 }
 
 // task builds the proposed task, switched off and attributed, through the
@@ -140,11 +168,17 @@ func (in proposedTaskArgs) task(tc ToolContext) (*models.Task, error) {
 	if !models.SupportedShell(in.Shell) {
 		return nil, fmt.Errorf("unsupported shell %q", in.Shell)
 	}
+	timeoutSec := in.TimeoutSec.Resolve(models.DefaultJobTimeoutSec)
+	if err := models.ValidateJobTimeout(timeoutSec); err != nil {
+		return nil, err
+	}
 	t := &models.Task{
 		Name: strings.TrimSpace(in.Name), Shell: in.Shell, Script: in.Script,
 		ScheduleKind: in.ScheduleKind, IntervalSec: in.IntervalSec,
 		RunAtMinute: in.RunAtMinute, DaysOfWeek: in.DaysOfWeek, RunAtMinutes: in.RunAtMinutes,
-		Timezone: in.Timezone,
+		Timezone: in.Timezone, TimeoutSec: timeoutSec,
+		TriggerCheckIDs: in.TriggerCheckIDs, TriggerOnWarning: in.TriggerOnWarning,
+		TriggerCooldownSec: in.TriggerCooldownSec, TriggerMaxRuns: in.TriggerMaxRuns,
 		// Not negotiable, and not a default the model can override: the schema
 		// itself refuses an enabled proposal that nobody has reviewed.
 		Enabled:    false,
@@ -168,6 +202,9 @@ func proposeTask(ctx context.Context, tc ToolContext, args json.RawMessage) (any
 	if err := json.Unmarshal(args, &in); err != nil {
 		return nil, err
 	}
+	if in.ScheduleKind == models.ScheduleCheckFailure {
+		return proposeCheckFailureTask(ctx, tc, in.AgentID, in.PolicyID, in.proposedTaskArgs)
+	}
 	agentID, policyID, err := tc.targetOwner(ctx, in.AgentID, in.PolicyID)
 	if err != nil {
 		return nil, err
@@ -182,8 +219,14 @@ func proposeTask(ctx context.Context, tc ToolContext, args json.RawMessage) (any
 	var out *models.Task
 	err = tc.writeTargetProposal(ctx, policyID, func(st *store.Store) error {
 		saved, err := st.CreateTask(ctx, t)
+		if err != nil {
+			return err
+		}
 		out = saved
-		return err
+		tc.auditProposal(ctx, st, "task.propose", saved.ID, proposalTargetAudit(map[string]any{
+			"name": saved.Name, "shell": saved.Shell, "schedule_kind": saved.ScheduleKind, "timeout_sec": saved.TimeoutSec,
+		}, agentID, policyID))
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -265,8 +308,14 @@ func proposeCheck(ctx context.Context, tc ToolContext, args json.RawMessage) (an
 	var out *models.Check
 	err = tc.writeTargetProposal(ctx, policyID, func(st *store.Store) error {
 		saved, err := st.CreateCheck(ctx, c)
+		if err != nil {
+			return err
+		}
 		out = saved
-		return err
+		tc.auditProposal(ctx, st, "check.propose", saved.ID, proposalTargetAudit(map[string]any{
+			"name": saved.Name, "type": saved.Type, "interval_sec": saved.IntervalSec,
+		}, agentID, policyID))
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -337,36 +386,70 @@ func proposalScopes(ctx context.Context, tc ToolContext, in []proposedScope, all
 	return out, nil
 }
 
-// maxProposalExclusions bounds the devices one proposal may leave out.
+// maxProposalExclusions bounds what one proposal may leave out.
 const maxProposalExclusions = 100
 
-// proposalExclusions validates the devices a proposal leaves out: each must be
-// a known device, named once.
-func proposalExclusions(ctx context.Context, tc ToolContext, ids []string) ([]string, error) {
-	if len(ids) > maxProposalExclusions {
-		return nil, fmt.Errorf("at most %d excluded devices in one proposal", maxProposalExclusions)
+// proposalExclusions validates what a proposal leaves out — devices by id
+// (exclude_devices) and clients, sites, departments or devices by scope
+// (exclude_scopes) — and names each once. Every one must exist. A filter is
+// refused rather than ignored: "the servers of this site" is not an exception
+// a policy can hold, and dropping the filter would leave out the whole site.
+func proposalExclusions(ctx context.Context, tc ToolContext, devices []string, scopes []proposedScope) ([]models.ScopeRef, error) {
+	if len(devices)+len(scopes) > maxProposalExclusions {
+		return nil, fmt.Errorf("at most %d exceptions in one proposal", maxProposalExclusions)
 	}
-	seen := map[string]bool{}
-	var out []string
-	for _, id := range ids {
+	var out []models.ScopeRef
+	add := func(ref models.ScopeRef, notFound string) error {
+		if slices.Contains(out, ref) {
+			return nil
+		}
+		ok, err := tc.Store.ScopeExists(ctx, ref.ScopeType, ref.ScopeID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errors.New(notFound)
+		}
+		out = append(out, ref)
+		return nil
+	}
+	for _, id := range devices {
 		canonical, err := uuidCanonical(strings.TrimSpace(id))
 		if err != nil {
 			return nil, fmt.Errorf("exclude_devices: %q is not a device id (use list_devices)", id)
 		}
-		if seen[canonical] {
-			continue
-		}
-		seen[canonical] = true
-		ok, err := tc.Store.ScopeExists(ctx, models.ScopeAgent, canonical)
-		if err != nil {
+		if err := add(models.DeviceScope(canonical), "exclude_devices: device not found: "+canonical); err != nil {
 			return nil, err
 		}
-		if !ok {
-			return nil, fmt.Errorf("exclude_devices: device not found: %s", canonical)
+	}
+	for _, sc := range scopes {
+		if sc.OS != "" || sc.Role != "" {
+			return nil, errors.New("exclude_scopes: an exception leaves out everything in its scope and takes no os or role; narrow the assignment instead")
 		}
-		out = append(out, canonical)
+		ref, err := canonicalException(models.ScopeRef{ScopeType: sc.ScopeType, ScopeID: sc.ScopeID})
+		if err != nil {
+			return nil, fmt.Errorf("exclude_scopes: %w", err)
+		}
+		if err := add(ref, "exclude_scopes: scope not found: "+ref.ScopeType+" "+ref.ScopeID); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
+}
+
+// canonicalException validates an exception's scope type and gives its id one
+// spelling, so two spellings of an id are not two exceptions.
+func canonicalException(ref models.ScopeRef) (models.ScopeRef, error) {
+	ref.ScopeType, ref.ScopeID = strings.TrimSpace(ref.ScopeType), strings.TrimSpace(ref.ScopeID)
+	if err := ref.ValidateException(); err != nil {
+		return ref, err
+	}
+	canonical, err := uuidCanonical(ref.ScopeID)
+	if err != nil {
+		return ref, fmt.Errorf("scope_id %q is not an id (use list_org or list_devices)", ref.ScopeID)
+	}
+	ref.ScopeID = canonical
+	return ref, nil
 }
 
 // uuidCanonical returns the one spelling of an id.
@@ -390,6 +473,7 @@ func proposePolicy(ctx context.Context, tc ToolContext, args json.RawMessage) (a
 		Tasks          []proposedTaskArgs  `json:"tasks"`
 		Checks         []proposedCheckArgs `json:"checks"`
 		ExcludeDevices []string            `json:"exclude_devices"`
+		ExcludeScopes  []proposedScope     `json:"exclude_scopes"`
 	}
 	if err := json.Unmarshal(args, &in); err != nil {
 		return nil, err
@@ -419,16 +503,19 @@ func proposePolicy(ctx context.Context, tc ToolContext, args json.RawMessage) (a
 	}
 	// Everything is validated before anything is written: the proposal is one
 	// transaction, and a refusal leaves nothing half-created behind.
-	excluded, err := proposalExclusions(ctx, tc, in.ExcludeDevices)
+	excluded, err := proposalExclusions(ctx, tc, in.ExcludeDevices, in.ExcludeScopes)
 	if err != nil {
 		return nil, err
 	}
-	p := &store.PolicyProposal{Name: strings.TrimSpace(in.Name), Description: in.Description, ProposedBy: tc.proposalActor(), ExcludedAgents: excluded}
+	p := &store.PolicyProposal{Name: strings.TrimSpace(in.Name), Description: in.Description, ProposedBy: tc.proposalActor(), Excluded: excluded}
 	for _, a := range scopes {
 		p.Assignments = append(p.Assignments, models.PolicyAssignment{ScopeType: a.ScopeType, ScopeID: a.ScopeID, OS: a.OS, Role: a.Role})
 	}
 	placeholder := "proposal"
 	for i, ta := range in.Tasks {
+		if ta.ScheduleKind == models.ScheduleCheckFailure {
+			return nil, fmt.Errorf("task %d: a policy cannot carry a task that runs on check failure; propose it on its own with propose_task", i+1)
+		}
 		t, err := ta.task(tc)
 		if err != nil {
 			return nil, fmt.Errorf("task %d: %w", i+1, err)
@@ -446,6 +533,10 @@ func proposePolicy(ctx context.Context, tc ToolContext, args json.RawMessage) (a
 	if err != nil {
 		return nil, err
 	}
+	tc.auditProposal(ctx, tc.Store, "policy.propose", review.Policy.ID, map[string]any{
+		"name": review.Policy.Name, "scopes": len(review.Assignments), "tasks": len(review.Tasks),
+		"checks": len(review.Checks), "excluded": len(review.Exclusions),
+	})
 	return map[string]any{
 		"id":       review.Policy.ID,
 		"kind":     "policy",
@@ -515,6 +606,11 @@ func listTasksTool(ctx context.Context, tc ToolContext, args json.RawMessage) (a
 			return nil, err
 		}
 		tasks[i].SingleAgentID, tasks[i].SinglePolicyID = models.SingleTarget(tasks[i].Attachments)
+		if len(tasks[i].TriggerCheckIDs) > 0 && tc.ScopeUserID != "" {
+			if tasks[i].TriggerCheckIDs, err = tc.visibleTriggerCheckIDs(ctx, tasks[i].TriggerCheckIDs); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return tasks, nil
 }

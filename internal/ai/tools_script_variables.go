@@ -49,6 +49,7 @@ func proposeScriptVariable(ctx context.Context, tc ToolContext, args json.RawMes
 	if err != nil {
 		return nil, err
 	}
+	tc.auditProposal(ctx, tc.Store, "script_variable.propose", out.ID, map[string]any{"name": out.Name, "secret": out.Secret})
 	return map[string]any{
 		"id":     out.ID,
 		"kind":   "script_variable",

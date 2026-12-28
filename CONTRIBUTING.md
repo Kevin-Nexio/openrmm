@@ -1,28 +1,12 @@
 # Contributing to OpenRMM
 
-Thanks for wanting to help. This page covers the two things you need before your
-first pull request — the sign-off and the CLA — and then how to actually get the
-thing running and tested.
+Thanks for wanting to help. This page covers the one thing you need before your
+first pull request — the CLA — and then how to actually get the thing running
+and tested.
 
 ## Before your first pull request
 
-### 1. Sign off each commit (DCO)
-
-Every commit must carry a `Signed-off-by` line, which is your statement that you
-have the right to submit that code under the project's licence. `git commit -s`
-adds it for you:
-
-```
-Signed-off-by: Your Name <your.email@example.com>
-```
-
-`git commit -s` takes both from your git configuration (`user.name` and
-`user.email`). Use a name you are known by, your real name or a pseudonym you
-use consistently, and an address that reaches you. If you would rather not
-publish your own address, GitHub's no-reply one works: it is under Settings ›
-Emails on GitHub.
-
-### 2. Sign the CLA (once)
+### Sign the CLA (once)
 
 OpenRMM is released under the AGPL-3.0. So that its terms can change later
 without asking every past contributor, one party has to hold the rights to the
@@ -43,7 +27,8 @@ pull request nobody can merge.
 See [`docs/02-getting-started`](docs/02-getting-started.md). The short version:
 
 ```bash
-docker compose up -d          # server, console and Postgres
+cp .env.example .env          # then replace RMM_ADMIN_TOKEN in it: openssl rand -hex 32
+docker compose up -d          # server, console and Postgres, on port 3005
 ```
 
 ## Running the tests
@@ -63,8 +48,11 @@ export RMM_TEST_DATABASE_URL='postgres://rmm:rmm@localhost:5432/rmm_test?sslmode
 make test
 ```
 
-CI sets no `RMM_TEST_DATABASE_URL`, so integration tests skip there. Run them
-locally before you trust a change to anything security-relevant.
+On a pull request only the *Database migrations* workflow sets
+`RMM_TEST_DATABASE_URL`. It runs every package against PostgreSQL when the change
+touches Go code or the schema; the Go tests of the *CI* workflow skip the
+integration tests. Run them locally before you trust a change to anything
+security-relevant.
 
 New database-backed tests should take a schema of their own through
 `storetest.NewSchema`, not truncate shared tables — a truncate reaches into

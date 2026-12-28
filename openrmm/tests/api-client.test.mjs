@@ -573,3 +573,18 @@ test('patch scans report a disconnected device in the current language', async (
     status: 503, message: 'internal server error',
   });
 });
+
+// An exception of a policy or of a patch policy names its scope: what the
+// policy leaves out can be a client, a site, a department or a device.
+test('exceptions are added and removed by scope type and id', async () => {
+  const { api, last } = await loadApi();
+  for (const [add, remove, base] of [['addPolicyExclusion', 'removePolicyExclusion', '/api/policies/'], ['addPatchPolicyExclusion', 'removePatchPolicyExclusion', '/api/patch-policies/']]) {
+    await api[add]('p/1', { scope_type: 'group', scope_id: 'g1', name: 'not sent' });
+    assert.equal(last().url, 'https://console.test' + base + 'p%2F1/exclusions');
+    assert.equal(last().method, 'POST');
+    assert.deepEqual(JSON.parse(last().body), { scope_type: 'group', scope_id: 'g1' });
+    await api[remove]('p/1', { scope_type: 'site', scope_id: 's/1' });
+    assert.equal(last().url, 'https://console.test' + base + 'p%2F1/exclusions/site/s%2F1');
+    assert.equal(last().method, 'DELETE');
+  }
+});

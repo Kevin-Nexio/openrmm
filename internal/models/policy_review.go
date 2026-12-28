@@ -20,14 +20,15 @@ import (
 // or a colleague who edits a script, cannot ride along on a click that never
 // saw them.
 type PolicyReview struct {
-	Policy        Policy             `json:"policy"`
-	Assignments   []PolicyAssignment `json:"assignments"`
-	Tasks         []Task             `json:"tasks"`
-	Checks        []Check            `json:"checks"`
-	Exclusions    []PolicyExclusion  `json:"exclusions"`
-	PendingTasks  int                `json:"pending_tasks"`
-	PendingChecks int                `json:"pending_checks"`
-	Fingerprint   string             `json:"fingerprint"`
+	Policy            Policy             `json:"policy"`
+	Assignments       []PolicyAssignment `json:"assignments"`
+	Tasks             []Task             `json:"tasks"`
+	Checks            []Check            `json:"checks"`
+	CheckFailureTasks []Task             `json:"check_failure_tasks,omitempty"`
+	Exclusions        []PolicyExclusion  `json:"exclusions"`
+	PendingTasks      int                `json:"pending_tasks"`
+	PendingChecks     int                `json:"pending_checks"`
+	Fingerprint       string             `json:"fingerprint"`
 }
 
 // PatchPolicyReview is the same for a patch policy: its settings and the scopes
@@ -45,7 +46,7 @@ func (r *PolicyReview) Seal() {
 	type task struct {
 		ID, Name, Shell, Script, ScheduleKind, Timezone, ProposedBy, ApprovedBy string
 		ScriptID                                                                string
-		IntervalSec, RunAtMinute, DaysOfWeek                                    int
+		IntervalSec, RunAtMinute, DaysOfWeek, TimeoutSec                        int
 		RunAtMinutes                                                            []int
 		Enabled                                                                 bool
 	}
@@ -70,7 +71,7 @@ func (r *PolicyReview) Seal() {
 			scriptID = *t.ScriptID
 		}
 		tasks = append(tasks, task{t.ID, t.Name, t.Shell, t.Script, t.ScheduleKind, t.Timezone, t.ProposedBy, t.ApprovedBy,
-			scriptID, t.IntervalSec, t.RunAtMinute, t.DaysOfWeek, slices.Clone(t.RunAtMinutes), t.Enabled})
+			scriptID, t.IntervalSec, t.RunAtMinute, t.DaysOfWeek, t.TimeoutSec, slices.Clone(t.RunAtMinutes), t.Enabled})
 	}
 	checks := make([]check, 0, len(r.Checks))
 	for _, c := range r.Checks {
@@ -81,8 +82,28 @@ func (r *PolicyReview) Seal() {
 			threshold(c.WarnThreshold), threshold(c.ErrThreshold), c.IntervalSec, c.FailureCount,
 			c.RecoveryCount, c.Hysteresis, c.CooldownSec, c.TimeoutSec, c.TimeoutPolicy, c.Enabled})
 	}
+	type checkFailureTask struct {
+		ID, Name, Shell, Script, ProposedBy, ApprovedBy string
+		ScriptID                                        string
+		TriggerCheckIDs                                 []string
+		TriggerOnWarning                                bool
+		TriggerCooldownSec, TriggerMaxRuns, TimeoutSec  int
+		Enabled                                         bool
+	}
+	cfTasks := make([]checkFailureTask, 0, len(r.CheckFailureTasks))
+	for _, t := range r.CheckFailureTasks {
+		scriptID := ""
+		if t.ScriptID != nil {
+			scriptID = *t.ScriptID
+		}
+		triggers := slices.Clone(t.TriggerCheckIDs)
+		sort.Strings(triggers)
+		cfTasks = append(cfTasks, checkFailureTask{t.ID, t.Name, t.Shell, t.Script, t.ProposedBy, t.ApprovedBy,
+			scriptID, triggers, t.TriggerOnWarning, t.TriggerCooldownSec, t.TriggerMaxRuns, t.TimeoutSec, t.Enabled})
+	}
 	sort.Slice(tasks, func(i, j int) bool { return tasks[i].ID < tasks[j].ID })
 	sort.Slice(checks, func(i, j int) bool { return checks[i].ID < checks[j].ID })
+	sort.Slice(cfTasks, func(i, j int) bool { return cfTasks[i].ID < cfTasks[j].ID })
 	p := r.Policy
 	r.Fingerprint = fingerprint(struct {
 		ID, Name, Description, ProposedBy, ApprovedBy string
@@ -90,8 +111,9 @@ func (r *PolicyReview) Seal() {
 		Scopes                                        []string
 		Tasks                                         []task
 		Checks                                        []check
+		CheckFailureTasks                             []checkFailureTask
 		Excluded                                      []string
-	}{p.ID, p.Name, p.Description, p.ProposedBy, p.ApprovedBy, p.Enabled, policyScopes(r.Assignments), tasks, checks, excludedAgents(r.Exclusions)})
+	}{p.ID, p.Name, p.Description, p.ProposedBy, p.ApprovedBy, p.Enabled, policyScopes(r.Assignments), tasks, checks, cfTasks, excludedScopes(r.Exclusions)})
 }
 
 // Seal computes the patch policy review's fingerprint from its content.
@@ -111,11 +133,11 @@ func (r *PatchPolicyReview) Seal() {
 		Scopes                                             []string
 		Excluded                                           []string
 	}{p.ID, p.Name, p.Timezone, p.Reboot, p.ProposedBy, p.ApprovedBy, p.Enabled, p.AutoApprove, p.Exclusions,
-		p.AutoApproveAgeDays, p.WindowStartMin, p.WindowEndMin, p.WindowDays, scopes, excludedAgents(r.Exclusions)})
+		p.AutoApproveAgeDays, p.WindowStartMin, p.WindowEndMin, p.WindowDays, scopes, excludedScopes(r.Exclusions)})
 }
 
-// policyScopes and excludedAgents are the order-free forms the fingerprint
-// seals: each assignment with its filters, and the devices left out.
+// policyScopes and excludedScopes are the order-free forms the fingerprint
+// seals: each assignment with its filters, and what the policy leaves out.
 func policyScopes(as []PolicyAssignment) []string {
 	out := make([]string, 0, len(as))
 	for _, a := range as {
@@ -125,10 +147,19 @@ func policyScopes(as []PolicyAssignment) []string {
 	return out
 }
 
-func excludedAgents(es []PolicyExclusion) []string {
+// excludedScopes seals a device by its bare id and any other scope as
+// "type:id". The bare id is the form from when only devices could be left out:
+// keep it, or every review of a policy with excluded devices that is open
+// across an update would go stale.
+func excludedScopes(es []PolicyExclusion) []string {
 	out := make([]string, 0, len(es))
 	for _, e := range es {
-		out = append(out, e.AgentID)
+		scope := e.Scope()
+		if scope.ScopeType == ScopeAgent {
+			out = append(out, scope.ScopeID)
+		} else {
+			out = append(out, scope.String())
+		}
 	}
 	sort.Strings(out)
 	return out
@@ -176,6 +207,9 @@ func ValidatePatchPolicy(p *PatchPolicy) error {
 		return fmt.Errorf("name is longer than 200 characters")
 	}
 	for _, c := range p.AutoApprove {
+		if c == PatchClassUpgrade {
+			return fmt.Errorf("feature updates are never approved automatically: approve each one on its own")
+		}
 		if !slices.Contains(PatchPolicyClasses, c) {
 			return fmt.Errorf("unknown patch classification %q", c)
 		}

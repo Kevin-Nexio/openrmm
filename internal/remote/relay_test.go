@@ -93,3 +93,107 @@ func TestCloseSessionBeforeThePeersArrive(t *testing.T) {
 		t.Fatalf("an unrelated session was refused: %v", err)
 	}
 }
+
+// A session can be ended while its viewer is still connecting: with neither peer
+// there, or with the device already waiting. The viewer must learn why, not wait
+// for a device that left or reconnect after a bare disconnect.
+func TestCloseSessionTellsAViewerThatArrivesLate(t *testing.T) {
+	for _, deviceWaiting := range []bool{false, true} {
+		r := NewRelay()
+		up := websocket.Upgrader{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			conn, err := up.Upgrade(w, req, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_ = r.Join("session-1", "agent-1", req.URL.Query().Get("role"), conn)
+		}))
+		defer srv.Close()
+		dial := func(role string) *websocket.Conn {
+			t.Helper()
+			conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"?role="+role, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			return conn
+		}
+		if deviceWaiting {
+			device := dial("agent")
+			for waiting := false; !waiting; time.Sleep(5 * time.Millisecond) {
+				r.mu.Lock()
+				waiting = r.pairs["session-1"] != nil
+				r.mu.Unlock()
+			}
+			defer func() {
+				if _, _, err := device.ReadMessage(); err == nil {
+					t.Error("the device is still attached to an ended session")
+				}
+			}()
+		}
+		r.CloseSession("session-1", CloseAccessEnded, "access_ended")
+		if _, _, err := dial("viewer").ReadMessage(); !websocket.IsCloseError(err, CloseAccessEnded) {
+			t.Errorf("device waiting %v: the viewer got %v, want close code %d", deviceWaiting, err, CloseAccessEnded)
+		}
+		r.mu.Lock()
+		if len(r.pairs) != 0 {
+			t.Errorf("device waiting %v: the ended session was opened again", deviceWaiting)
+		}
+		r.mu.Unlock()
+	}
+}
+
+// The person at the device ends the session while the technician is moving the
+// mouse. The viewer must always learn why: without the reason the console
+// reconnects and asks the user for access again.
+func TestEndedByUserReachesABusyViewer(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		r := NewRelay()
+		up := websocket.Upgrader{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			conn, err := up.Upgrade(w, req, nil)
+			if err != nil {
+				return
+			}
+			_ = r.Join("session-1", "agent-1", req.URL.Query().Get("role"), conn)
+		}))
+		base := "ws" + strings.TrimPrefix(srv.URL, "http")
+		agent, _, err := websocket.DefaultDialer.Dial(base+"?role=agent", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		viewer, _, err := websocket.DefaultDialer.Dial(base+"?role=viewer", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			for viewer.WriteMessage(websocket.TextMessage, []byte(`{"t":"m","x":0.5,"y":0.5}`)) == nil {
+			}
+		}()
+		// The first frame through says the pair is up.
+		_ = agent.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, _, err := agent.ReadMessage(); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			for {
+				if _, _, err := agent.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}()
+		_ = agent.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(CloseEndedByUser, "ended_by_user"), time.Now().Add(time.Second))
+
+		_ = viewer.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_, _, err = viewer.ReadMessage()
+		if !websocket.IsCloseError(err, CloseEndedByUser) {
+			t.Fatalf("round %d: the viewer got %v, want close code %d", i, err, CloseEndedByUser)
+		}
+		agent.Close()
+		viewer.Close()
+		srv.Close()
+	}
+}

@@ -252,3 +252,17 @@ func TestMeshDeviceNameNeverReadsAsANumberInMeshCentral(t *testing.T) {
 		}
 	}
 }
+
+// MeshCentral is searched by the hostname the device's OS reports, not by a
+// Mac's Computer Name the console may show instead (devices.macos_name).
+func TestMeshLookupUsesTheReportedHostname(t *testing.T) {
+	mac := &models.Agent{Hostname: "Front Desk iMac", ReportedHostname: "imac.localdomain", ComputerName: "Front Desk iMac"}
+	if got := meshLookupHostname(mac); got != "imac.localdomain" {
+		t.Fatalf("lookup name = %q, want the reported hostname", got)
+	}
+	// A device not seen since the names were split has only its hostname.
+	old := &models.Agent{Hostname: "WIN-01"}
+	if got := meshLookupHostname(old); got != "WIN-01" {
+		t.Fatalf("lookup name = %q, want the hostname", got)
+	}
+}

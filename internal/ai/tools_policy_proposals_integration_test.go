@@ -2,6 +2,7 @@ package ai
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -236,5 +237,128 @@ func TestProposePolicyWithTargetingIntegration(t *testing.T) {
 	preview, err := f.st.PatchPolicyReview(f.ctx, pout.ID)
 	if err != nil || preview.Policy.Enabled || len(preview.Assignments) != 1 || preview.Assignments[0].Role != "workstation" || len(preview.Exclusions) != 1 {
 		t.Fatalf("stored patch proposal: %+v %v", preview, err)
+	}
+}
+
+// A model leaves out a client, a site, a department and a device, in a policy
+// and in a patch policy; the same device named twice is one exception; a
+// restricted caller can propose none of it.
+func TestProposeScopeExceptionsIntegration(t *testing.T) {
+	f := newScopeFixture(t)
+	tc := ToolContext{Store: f.st, Jobs: f.js, Actor: "mcp:api", Permissions: map[string]bool{models.PermPoliciesManage: true, models.PermPatchPoliciesManage: true}}
+	site, err := f.st.CreateSite(f.ctx, f.theirClient, "left-out-"+uuid.NewString()[:8])
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := f.st.CreateGroup(f.ctx, "Lab", &site.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exceptions := []map[string]string{
+		{"scope_type": "client", "scope_id": f.theirClient}, {"scope_type": "site", "scope_id": strings.ToUpper(site.ID)},
+		{"scope_type": "group", "scope_id": group.ID}, {"scope_type": "agent", "scope_id": f.theirAgent}, {"scope_type": "site", "scope_id": site.ID},
+	}
+	want := []string{"client:" + f.theirClient, "site:" + site.ID, "group:" + group.ID, "agent:" + f.theirAgent}
+	propose := func(tc ToolContext, tool string, args map[string]any) (string, string) {
+		t.Helper()
+		raw, _ := json.Marshal(args)
+		out := Execute(f.ctx, tc, tool, raw).Output
+		var res struct {
+			ID         string `json:"id"`
+			ProposalID string `json:"proposal_id"`
+		}
+		_ = json.Unmarshal([]byte(out), &res)
+		return res.ID + res.ProposalID, out
+	}
+	for _, p := range []struct {
+		tool, kind string
+		patch      bool
+	}{{"propose_policy", models.EditPolicy, false}, {"propose_patch_policy", models.EditPatchPolicy, true}} {
+		args := map[string]any{"name": "AI all " + uuid.NewString()[:8], "assignments": []map[string]string{{"scope_type": "global"}},
+			"exclude_scopes": exceptions, "exclude_devices": []string{f.theirAgent}}
+		id, out := propose(tc, p.tool, args)
+		if id == "" {
+			t.Fatalf("%s: %s", p.tool, out)
+		}
+		t.Cleanup(func() {
+			if p.patch {
+				_ = f.st.DeletePatchPolicy(f.ctx, id)
+			} else {
+				_ = f.st.DeletePolicy(f.ctx, id)
+			}
+		})
+		stored, err := f.st.ListExclusions(f.ctx, p.patch, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := []string{}
+		for _, e := range stored {
+			got = append(got, e.Scope().String())
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s stored %v, want %v", p.tool, got, want)
+		}
+
+		args["exclude_scopes"] = []map[string]string{{"scope_type": "group", "scope_id": site.ID}}
+		if id, out := propose(tc, p.tool, args); id != "" || !strings.Contains(out, "scope not found: group") {
+			t.Fatalf("%s with a site id as department: %s", p.tool, out)
+		}
+		args["exclude_scopes"] = []map[string]string{{"scope_type": "client", "scope_id": f.theirClient}}
+		scoped := f.scopedContext()
+		scoped.Permissions[models.PermPoliciesManage], scoped.Permissions[models.PermPatchPoliciesManage] = true, true
+		if id, out := propose(scoped, p.tool, args); id != "" || !strings.Contains(out, "scoped users cannot") {
+			t.Fatalf("%s by a restricted caller: %s", p.tool, out)
+		}
+	}
+
+	// An edit of a live policy: unknown and filtered scopes are refused while
+	// the model can still correct them.
+	live, err := f.st.CreatePolicy(f.ctx, "live "+uuid.NewString()[:8], "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.st.DeletePolicy(f.ctx, live.ID) })
+	edit := func(tc ToolContext, scope map[string]string) (string, string) {
+		return propose(tc, "propose_policy_edit", map[string]any{"id": live.ID, "reason": "not there", "exclude_scopes": []map[string]string{scope}})
+	}
+	if id, out := edit(tc, map[string]string{"scope_type": "site", "scope_id": uuid.NewString()}); id != "" || !strings.Contains(out, "scope not found: site") {
+		t.Fatalf("unknown site: %s", out)
+	}
+	if id, out := edit(tc, map[string]string{"scope_type": "site", "scope_id": site.ID, "role": "server"}); id != "" || !strings.Contains(out, "role") {
+		t.Fatalf("a filtered exception: %s", out)
+	}
+	scoped := f.scopedContext()
+	scoped.Permissions[models.PermPoliciesManage] = true
+	if id, out := edit(scoped, map[string]string{"scope_type": "client", "scope_id": f.theirClient}); id != "" || strings.Contains(out, live.Name) {
+		t.Fatalf("a restricted caller proposed an exception: %s", out)
+	}
+	id, out := edit(tc, map[string]string{"scope_type": "site", "scope_id": strings.ToUpper(site.ID)})
+	if id == "" {
+		t.Fatalf("propose_policy_edit: %s", out)
+	}
+	saved, err := f.st.GetEditProposal(f.ctx, id)
+	if err != nil || !strings.Contains(string(saved.Changes), site.ID) {
+		t.Fatalf("the stored edit: %+v %v", saved, err)
+	}
+
+	// The read tool shows a restricted caller only the exceptions that concern
+	// it.
+	if _, err := f.st.AssignPolicy(f.ctx, live.ID, models.ScopeGlobal, models.GlobalScopeID); err != nil {
+		t.Fatal(err)
+	}
+	mine, err := f.st.GetAgent(f.ctx, f.mineAgent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range []models.ScopeRef{{ScopeType: models.ScopeSite, ScopeID: *mine.SiteID}, {ScopeType: models.ScopeSite, ScopeID: site.ID}, {ScopeType: models.ScopeClient, ScopeID: f.theirClient}} {
+		if err := f.st.AddExclusion(f.ctx, false, live.ID, scope, "fixture"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scoped.Permissions[models.PermPoliciesView] = true
+	raw, _ := json.Marshal(map[string]string{"kind": models.EditPolicy, "id": live.ID})
+	seen := Execute(f.ctx, scoped, "get_editable_object", raw).Output
+	if !strings.Contains(seen, *mine.SiteID) || strings.Contains(seen, site.ID) || strings.Contains(seen, f.theirClient) {
+		t.Fatalf("restricted view of the exceptions: %s", seen)
 	}
 }

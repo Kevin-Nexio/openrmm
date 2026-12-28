@@ -18,10 +18,11 @@ Create the first user only while the database has no users. It takes the
 admin token from `.env`, so nobody else who can reach the instance can claim it:
 
 ```bash
+export RMM_ADMIN_TOKEN="$(sed -n 's/^RMM_ADMIN_TOKEN=//p' .env)"
 curl -X POST http://localhost:3005/api/auth/bootstrap \
   -H "Authorization: Bearer $RMM_ADMIN_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"username":"admin","password":"<a-strong-password>"}'
+  -d '{"username":"admin","password":"<12+ characters, an uppercase letter and a symbol>"}'
 ```
 
 Open `http://localhost:3005` and sign in with that user. The console takes a

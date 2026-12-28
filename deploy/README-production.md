@@ -121,7 +121,9 @@ administrator saves that setting, the saved value wins. Leave it `false`.
 `/console/`. It cannot contain an origin, query, fragment, `.` or `..` segment.
 The frontend is built for this path, nginx serves it there, and nginx generates
 `${OPENRMM_BASE_PATH}config.js` at runtime with
-`window.__API_BASE__ = location.origin`.
+`window.__API_BASE__ = location.origin`. The path does not isolate the console:
+do not serve another application on the same origin, because its scripts could
+use the session of an open console tab.
 
 `RMM_CONSOLE_PUBLIC_URL` is the browser console origin used in the links people
 open from a message: alert mail, password reset and address confirmation mail,
@@ -264,6 +266,8 @@ Container images are published to GHCR by separate workflows:
 the minor line, `latest` for releases, `main` for every push to main) and
 `openrmm-artifacts` (`release.yml`: the signed `/dl` set, for Kubernetes; see
 [`docs/02-getting-started.md`](../docs/02-getting-started.md#serving-dl-on-kubernetes)).
+`release.yml` asks for the approval that signs and publishes a release only once
+the server and frontend images of its tag are published and scanned.
 Once all three are out, `release.yml` checks that each was built from the tag
 by this repository's workflows (`gh attestation verify`), attaches
 `docker-compose.images.yml` pinned to them to the release, and pushes
@@ -274,14 +278,14 @@ so the tag still pins the previous release.
 server image carries its version, shown in Settings ▸ Configuration and printed
 by `rmm-server -version`: the workflow passes the tag's version as the
 Dockerfile's `VERSION` build arg, and a build without it reports `dev` — pass
-`--build-arg VERSION=0.13.0` (or set it under `build.args` in the compose file)
+`--build-arg VERSION=0.15.1` (or set it under `build.args` in the compose file)
 when building one yourself.
 
 ## 6. Database migrations
 
 Server startup applies immutable, embedded, forward-only migrations in one
-transaction under a PostgreSQL advisory lock — `internal/store/migrations`,
-from `001_baseline` to `019_oidc_browser_handoff` today.
+transaction under a PostgreSQL advisory lock — the numbered files in
+`internal/store/migrations`.
 
 `rmm-server -migrate-only` applies them and exits. Use it to keep the schema
 owner's credential out of the serving process. This compose file's database URL
@@ -520,8 +524,12 @@ faithfully and instantly. Keep the dump and PITR regardless.
 2. Run `backup.sh`, then `verify-backup.sh` against the resulting archive.
 3. Preserve `deploy/.env`, secret files, and the exact previous image/source tag.
 4. Fetch/checkout the intended release tag and run Compose `config --quiet`.
-5. Build/start with `up -d --build --wait`; migrations run before the server
-   listener starts.
+5. Build without the layer cache, then start:
+   `docker compose --env-file deploy/.env -f deploy/docker-compose.prod.yml build --no-cache`,
+   then the same command with `up -d --wait`. A cached build reuses the
+   `apk upgrade` layer of an earlier build, so the images would keep that day's
+   Alpine packages until a pinned base image changes. Migrations run before the
+   server listener starts.
 6. Check service health/logs, console login, scoped reads, an agent heartbeat, and
    a controlled approval-gated job before broad use.
 7. Publish signed agent/sidecar artifacts only after the control plane is healthy.

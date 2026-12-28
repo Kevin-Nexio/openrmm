@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/p1ngu/rmm/internal/models"
 )
 
 // pairTimeout bounds how long the first peer waits for its partner.
@@ -41,10 +43,16 @@ type Relay struct {
 	mu            sync.Mutex
 	pairs         map[string]*pair
 	blockedAgents map[string]struct{}
-	// closed remembers sessions ended before either peer arrived, so a peer
-	// that connects a moment later cannot open them again.
-	closed map[string]time.Time
+	// closed remembers the sessions CloseSession ended, so a peer that connects
+	// a moment later cannot open them again, and why, to tell the viewer.
+	closed map[string]closedSession
 	chat   ChatHook
+}
+
+type closedSession struct {
+	at     time.Time
+	code   int
+	reason string
 }
 
 type pair struct {
@@ -74,7 +82,7 @@ type pair struct {
 
 // NewRelay creates an empty relay.
 func NewRelay() *Relay {
-	return &Relay{pairs: map[string]*pair{}, blockedAgents: map[string]struct{}{}, closed: map[string]time.Time{}}
+	return &Relay{pairs: map[string]*pair{}, blockedAgents: map[string]struct{}{}, closed: map[string]closedSession{}}
 }
 
 // SetChatHook installs the hook for sessions joined from now on.
@@ -152,6 +160,22 @@ func (r *Relay) JoinGuest(sessionID, agentID string, conn *websocket.Conn, polic
 }
 
 func (r *Relay) join(sessionID, agentID, role string, conn *websocket.Conn, guest *GuestPolicy) error {
+	err := r.pipe(sessionID, agentID, role, conn, guest)
+	if role != "viewer" {
+		return err
+	}
+	r.mu.Lock()
+	ended, ok := r.closed[sessionID]
+	r.mu.Unlock()
+	if ok {
+		// CloseSession tells the viewer it finds. One that was still on its way
+		// in learns it here, instead of reconnecting after a bare disconnect.
+		CloseViewer(conn, ended.code, ended.reason)
+	}
+	return err
+}
+
+func (r *Relay) pipe(sessionID, agentID, role string, conn *websocket.Conn, guest *GuestPolicy) error {
 	p, err := r.get(sessionID, agentID)
 	if err != nil {
 		return err
@@ -202,6 +226,17 @@ func (r *Relay) join(sessionID, agentID, role string, conn *websocket.Conn, gues
 	var onHello func(bool)
 	if role == "agent" {
 		onHello = p.guestChat.Store
+		// Tell the viewer before answering the endpoint. After the answer, a
+		// frame from the viewer fails to write and ends the session without
+		// the reason, and the console would reconnect and ask the user again.
+		answer := conn.CloseHandler()
+		conn.SetCloseHandler(func(code int, text string) error {
+			if code == CloseEndedByUser {
+				r.CloseSession(sessionID, CloseEndedByUser, "ended_by_user")
+				return nil
+			}
+			return answer(code, text)
+		})
 	}
 	p.mu.Lock()
 	if p.closed {
@@ -341,6 +376,12 @@ const (
 	CloseSessionActive = 4409
 	// CloseSessionReplaced: the operator moved the session to another tab.
 	CloseSessionReplaced = 4410
+	// CloseEndedByUser: the person at the device ended the session
+	// (guest.go has 4411 to 4413).
+	CloseEndedByUser = models.RemoteCloseEndedByUser
+	// CloseAccessEnded: the viewer could no longer connect with the sign-in or
+	// API token it used, so reconnecting by itself would only be refused.
+	CloseAccessEnded = 4415
 )
 
 // CloseViewer ends a viewer's socket with a code the console reads, rather
@@ -355,19 +396,16 @@ func CloseViewer(conn *websocket.Conn, code int, reason string) {
 func (r *Relay) CloseSession(sessionID string, code int, reason string) {
 	r.mu.Lock()
 	p, ok := r.pairs[sessionID]
-	if ok {
-		delete(r.pairs, sessionID)
-	} else {
-		// Neither peer is here yet. Remember the session for as long as a
-		// ticket could still bring one, then forget it.
-		now := time.Now()
-		for id, at := range r.closed {
-			if now.Sub(at) > 2*pairTimeout {
-				delete(r.closed, id)
-			}
+	delete(r.pairs, sessionID)
+	// A peer may still be on its way. Remember the session for as long as a
+	// ticket could bring one, then forget it.
+	now := time.Now()
+	for id, ended := range r.closed {
+		if now.Sub(ended.at) > 2*pairTimeout {
+			delete(r.closed, id)
 		}
-		r.closed[sessionID] = now
 	}
+	r.closed[sessionID] = closedSession{at: now, code: code, reason: reason}
 	r.mu.Unlock()
 	if !ok {
 		return

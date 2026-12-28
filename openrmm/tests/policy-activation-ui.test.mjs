@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
 import { transformSync } from 'esbuild';
+import { scopeGlobals } from './scope-tree-helpers.mjs';
 
 // Switching a policy or patch policy on, and approving an AI-proposed task, go
 // through one review: the content is on screen, nothing changes until the
@@ -13,12 +14,13 @@ const patches = await readFile(new URL('../src/screens-patches.jsx', import.meta
 const slice = (src, from, to) => src.slice(src.indexOf(from), src.indexOf(to));
 const COMPONENTS = ['Card', 'Modal', 'Drawer', 'Field', 'Input', 'Button', 'Select', 'Toggle', 'ConfirmDialog', 'Icon', 'CodeBlock', 'Skeleton',
   'EmptyState', 'Page', 'PageHeader', 'OsIcon', 'TaskEditor', 'ReviewModal', 'ReviewSection', 'ReviewRow', 'TaskReview', 'CheckReview', 'ProposalBadge',
-  'TargetChips', 'TargetSelects', 'AppliesTo', 'EditProposalsPanel'];
+  'TargetChips', 'TargetSelects', 'AppliesTo', 'EditProposalsPanel', 'ListPager'];
 
 function harness(code, component, props, responses, data = {}) {
   const states = []; const calls = []; const toasts = []; let cursor = 0; let effectCursor = 0; let tree;
   const effects = {}; let pending = [];
   const sandbox = {
+    ...scopeGlobals({ clients: [{ id: 'c1', name: 'Acme' }] }),
     React: { createElement(type, p, ...children) { return typeof type === 'function' ? type({ ...p, children }) : { type, props: p || {}, children }; } },
     useState(initial) { const i = cursor++; if (!(i in states)) states[i] = typeof initial === 'function' ? initial() : initial; return [states[i], (v) => { states[i] = typeof v === 'function' ? v(states[i]) : v; }]; },
     useEffect(fn, deps) { const i = effectCursor++; const key = JSON.stringify(deps); if (effects[i] !== key) { effects[i] = key; pending.push(fn); } },
@@ -29,6 +31,8 @@ function harness(code, component, props, responses, data = {}) {
     cx: (...v) => v.filter(Boolean).join(' '), timeAgo: (v) => v, taskSchedule: (task) => 'every ' + task.interval_sec,
     asList: (v) => (Array.isArray(v) ? v : []), weekdayShort: (d) => 'd' + d, minuteToHHMM: (m) => String(m),
     awaitingReview: (row) => !!row?.proposed_by && !row?.approved_by,
+    useListPaging: () => ({ page: 0, pageSize: 100, setPage() {}, onPageSize() {} }),
+    pageList: (items) => ({ items, total: items.length, first: items.length ? 1 : 0, last: items.length, current: 0, pageCount: 1, pageSize: 100 }),
     window: { dataBus: { emit() {} } },
     api: new Proxy({}, { get: (_, name) => async (...args) => { calls.push([name, ...args]); const r = responses[name]; return typeof r === 'function' ? r(...args) : r; } }),
     ...Object.fromEntries(COMPONENTS.map((n) => [n, n])),
@@ -41,6 +45,7 @@ function harness(code, component, props, responses, data = {}) {
   return { render, settle, calls, toasts, find: (pred) => walk(pred, tree, []), text: () => JSON.stringify(tree) };
 }
 
+const acme = scopeGlobals({ clients: [{ id: 'c1', name: 'Acme' }] }).useScopeOrg();
 const review = {
   fingerprint: 'fp-1', pending_tasks: 1, pending_checks: 1,
   policy: { id: 'p1', name: 'AI workstations', enabled: false, pending: true, proposed_by: 'mcp:claude' },
@@ -65,7 +70,7 @@ test('approving a check shows whether a timeout counts', () => {
 test('activating a policy shows everything it puts into effect and sends the reviewed fingerprint', async () => {
   let activated = null;
   const ui = harness(slice(rmm2, 'function PolicyActivation(', 'function PolicyCard('), 'PolicyActivation',
-    { policy: review.policy, scopeName: () => 'Acme', onClose() {}, onActivated: (p) => { activated = p; } },
+    { policy: review.policy, org: acme, onClose() {}, onActivated: (p) => { activated = p; } },
     { reviewPolicy: review, activatePolicy: { policy: { ...review.policy, enabled: true, pending: false } } });
   await ui.settle();
   const text = ui.text();
@@ -80,7 +85,7 @@ test('activating a policy shows everything it puts into effect and sends the rev
 test('a stale review is refused, explained and reloaded for a second reading', async () => {
   let reviews = 0;
   const ui = harness(slice(rmm2, 'function PolicyActivation(', 'function PolicyCard('), 'PolicyActivation',
-    { policy: review.policy, scopeName: () => 'Acme', onClose() {} },
+    { policy: review.policy, org: acme, onClose() {} },
     {
       reviewPolicy: () => { reviews++; return { ...review, fingerprint: 'fp-' + reviews }; },
       activatePolicy: () => { const e = new Error('conflict'); e.status = 409; throw e; },
@@ -120,7 +125,7 @@ test('activating a patch policy reviews its settings and scopes, then sends the 
     reviewPatchPolicy: { fingerprint: 'pfp', policy: { ...policy, auto_approve: ['security'], auto_approve_age_days: 3, window_days: [0, 6], window_start_min: 120, window_end_min: 360, timezone: 'America/Sao_Paulo', reboot: 'always', exclusions: [] },
       assignments: [{ id: 'x', scope_type: 'client', scope_id: 'c1' }] },
     activatePatchPolicy: { ...policy, enabled: true },
-  }, { clients: { clients: [{ id: 'c1', name: 'Acme' }] } });
+  });
   await ui.settle();
   const text = ui.text();
   for (const shown of ['Acme', 'patch.class.security', 'patchpol.reboot.always', 'America/Sao_Paulo', 'mcp:claude']) assert.ok(text.includes(shown), shown + ' is shown');
@@ -135,29 +140,33 @@ test('a pending patch policy cannot be switched on from its edit form', () => {
 });
 
 // What switching a policy on puts into effect includes how it is narrowed: the
-// OS and role filter of each assignment and the devices left out, by name
+// OS and role filter of each assignment and what is left out, by kind and name
 // (by id when the name is unknown). A review with no exception says nothing
 // about exceptions.
-test('both reviews show the assignment filters and the devices left out', async () => {
-  const left = [{ agent_id: 'd1', hostname: 'ALPHA-WS' }, { agent_id: 'd2', hostname: '' }];
-  const policyUI = harness(slice(rmm2, 'function PolicyActivation(', 'function PolicyCard('), 'PolicyActivation',
-    { policy: review.policy, scopeName: () => 'Acme', onClose() {} },
+test('both reviews show the assignment filters and what is left out', async () => {
+  const left = [{ scope_type: 'client', scope_id: 'c9', name: 'Globex' }, { scope_type: 'site', scope_id: 's9', name: 'Plant' }, { scope_type: 'group', scope_id: 'g9', name: 'Finance' },
+    { agent_id: 'd1', hostname: 'ALPHA-WS', scope_type: 'agent', scope_id: 'd1', name: 'ALPHA-WS' }, { agent_id: 'd2', scope_type: 'agent', scope_id: 'd2', name: '' }];
+  const shared = slice(rmm, 'function ScopeBadge(', '// TaskReview shows');
+  const text = (node) => (typeof node === 'string' ? node : (node?.children || []).flat(Infinity).map(text).filter(Boolean).join(' '));
+  const policyUI = harness(shared + slice(rmm2, 'function PolicyActivation(', 'function PolicyCard('), 'PolicyActivation',
+    { policy: review.policy, org: acme, onClose() {} },
     { reviewPolicy: { ...review, assignments: [{ id: 'a1', scope_type: 'client', scope_id: 'c1', os: 'windows', role: 'server' }], exclusions: left } });
   const patchPolicy = { id: 'pp1', name: 'AI weekend', enabled: false, pending: true, proposed_by: 'mcp:claude' };
-  const patchUI = harness(slice(patches, 'function PatchPolicyActivation(', 'function PolicyModal('), 'PatchPolicyActivation', { policy: patchPolicy, onClose() {} }, {
+  const patchUI = harness(shared + slice(patches, 'function PatchPolicyActivation(', 'function PolicyModal('), 'PatchPolicyActivation', { policy: patchPolicy, onClose() {} }, {
     reviewPatchPolicy: { fingerprint: 'pfp', policy: { ...patchPolicy, auto_approve: [], window_days: [0], window_start_min: 0, window_end_min: 60, reboot: 'never', exclusions: [] },
       assignments: [{ id: 'x', scope_type: 'client', scope_id: 'c1', os: 'linux', role: 'workstation' }], exclusions: left },
-  }, { clients: { clients: [{ id: 'c1', name: 'Acme' }] } });
+  });
   for (const [ui, os, role] of [[policyUI, 'windows', 'server'], [patchUI, 'linux', 'workstation']]) {
     await ui.settle();
     const chips = ui.find((n) => n.type === 'TargetChips').map((n) => ({ os: n.props.os, role: n.props.role }));
     assert.deepEqual(chips, [{ os, role }], 'the assignment carries its filters');
     const section = ui.find((n) => n.type === 'ReviewSection' && n.props.title === 'pol.reviewExclusions');
     assert.equal(section.length, 1, 'the exceptions have their own section');
-    assert.ok(JSON.stringify(section[0]).includes('ALPHA-WS, d2'), 'named by hostname, else by id');
+    const rows = section[0].children.flat(Infinity).flatMap((list) => list.children.flat(Infinity)).map(text);
+    assert.deepEqual(rows, ['pol.scope.client Globex', 'pol.scope.site Plant', 'pol.scope.group Finance', 'pol.scope.agent ALPHA-WS', 'pol.scope.agent d2'], 'each with its kind, by name, else by id');
   }
   const plain = harness(slice(rmm2, 'function PolicyActivation(', 'function PolicyCard('), 'PolicyActivation',
-    { policy: review.policy, scopeName: () => 'Acme', onClose() {} }, { reviewPolicy: { ...review, exclusions: [] } });
+    { policy: review.policy, org: acme, onClose() {} }, { reviewPolicy: { ...review, exclusions: [] } });
   await plain.settle();
   assert.equal(plain.find((n) => n.type === 'ReviewSection' && n.props.title === 'pol.reviewExclusions').length, 0);
 });

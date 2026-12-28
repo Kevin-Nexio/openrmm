@@ -17,8 +17,9 @@ import (
 // closes inapplicable alerts — and every change (the department scope, the
 // on/off switch) had to be made in all of them. These fragments are the one
 // definition: an assignment reaches a device when its scope covers it and the
-// device matches its OS and role filters; a policy reaches a device when it is
-// switched on, one of its assignments reaches it, and it does not exclude it.
+// device matches its OS and role filters; a policy excludes a device when one
+// of its exceptions covers it; a policy reaches a device when it is switched
+// on, one of its assignments reaches it, and it does not exclude it.
 
 // deviceOSSQL is a device's OS in the filter vocabulary (darwin is macos).
 func deviceOSSQL(a string) string {
@@ -30,14 +31,27 @@ func deviceRoleSQL(a string) string {
 	return `COALESCE(NULLIF(` + a + `.role_override, ''), ` + a + `.os_role)`
 }
 
+// scopeCoversSQL is true when the scope of row r (scope_type and scope_id, of
+// an assignment or an exception) covers device a: the device itself, or the
+// department, site or client it belongs to now.
+func scopeCoversSQL(r, a string) string {
+	return `((` + r + `.scope_type = 'agent'  AND ` + r + `.scope_id = ` + a + `.id)
+	   OR (` + r + `.scope_type = 'group'  AND ` + r + `.scope_id = ` + a + `.group_id)
+	   OR (` + r + `.scope_type = 'site'   AND ` + r + `.scope_id = ` + a + `.site_id)
+	   OR (` + r + `.scope_type = 'client' AND ` + r + `.scope_id = (SELECT rs.client_id FROM sites rs WHERE rs.id = ` + a + `.site_id)))`
+}
+
+// policyExcludesSQL is true when the policy (or patch policy) whose id is the
+// SQL expression policyID leaves device a out. An exception always wins: no
+// assignment, however narrow, brings the device back.
+func policyExcludesSQL(patch bool, policyID, a string) string {
+	return `EXISTS (SELECT 1 FROM ` + exclusionTable(patch) + ` xcl WHERE xcl.policy_id = ` + policyID + ` AND ` + scopeCoversSQL("xcl", a) + `)`
+}
+
 // assignmentReachesSQL is true when assignment pa (of either assignment
 // table) reaches device a.
 func assignmentReachesSQL(pa, a string) string {
-	return `((` + pa + `.scope_type = 'global')
-	   OR (` + pa + `.scope_type = 'agent'  AND ` + pa + `.scope_id = ` + a + `.id)
-	   OR (` + pa + `.scope_type = 'group'  AND ` + pa + `.scope_id = ` + a + `.group_id)
-	   OR (` + pa + `.scope_type = 'site'   AND ` + pa + `.scope_id = ` + a + `.site_id)
-	   OR (` + pa + `.scope_type = 'client' AND ` + pa + `.scope_id = (SELECT rs.client_id FROM sites rs WHERE rs.id = ` + a + `.site_id)))
+	return `(` + pa + `.scope_type = 'global' OR ` + scopeCoversSQL(pa, a) + `)
 	  AND (` + pa + `.os = '' OR ` + pa + `.os = ` + deviceOSSQL(a) + `)
 	  AND (` + pa + `.role = '' OR ` + pa + `.role = ` + deviceRoleSQL(a) + `)`
 }
@@ -47,14 +61,14 @@ func assignmentReachesSQL(pa, a string) string {
 func policiesReachingSQL(a string) string {
 	return `(SELECT rpa.policy_id FROM policy_assignments rpa
 	  WHERE rpa.policy_id IN ` + activePoliciesSQL + ` AND ` + assignmentReachesSQL("rpa", a) + `
-	    AND NOT EXISTS (SELECT 1 FROM policy_exclusions rpe WHERE rpe.policy_id = rpa.policy_id AND rpe.agent_id = ` + a + `.id))`
+	    AND NOT ` + policyExcludesSQL(false, "rpa.policy_id", a) + `)`
 }
 
 // patchPolicyReachesSQL is true when patch policy pp reaches device a (its
 // switch is checked by the caller).
 func patchPolicyReachesSQL(pp, a string) string {
 	return `(EXISTS (SELECT 1 FROM patch_policy_assignments ppa WHERE ppa.policy_id = ` + pp + `.id AND ` + assignmentReachesSQL("ppa", a) + `)
-	  AND NOT EXISTS (SELECT 1 FROM patch_policy_exclusions ppe WHERE ppe.policy_id = ` + pp + `.id AND ppe.agent_id = ` + a + `.id))`
+	  AND NOT ` + policyExcludesSQL(true, pp+".id", a) + `)`
 }
 
 // ErrInvalidTarget refuses an unknown OS or role filter, or a role override.
@@ -72,15 +86,22 @@ func exclusionTable(patch bool) string {
 	return "policy_exclusions"
 }
 
-// ListExclusions returns the devices a policy (or patch policy) excludes.
+// ListExclusions returns the clients, sites, departments and devices a policy
+// (or patch policy) leaves out, widest first.
 func (s *Store) ListExclusions(ctx context.Context, patch bool, policyID string) ([]PolicyExclusion, error) {
 	return listExclusions(ctx, s.pool, patch, policyID)
 }
 
 func listExclusions(ctx context.Context, q dbQuerier, patch bool, policyID string) ([]PolicyExclusion, error) {
-	rows, err := q.Query(ctx, `SELECT e.agent_id::text, COALESCE(a.hostname, ''), e.created_by, to_char(e.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
-		FROM `+exclusionTable(patch)+` e LEFT JOIN agents a ON a.id = e.agent_id
-		WHERE e.policy_id = $1 ORDER BY a.hostname, e.agent_id`, policyID)
+	rows, err := q.Query(ctx, `SELECT e.scope_type, e.scope_id::text, COALESCE(c.name, s.name, g.name, a.hostname, '') AS exclusion_name,
+		  e.created_by, to_char(e.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+		FROM `+exclusionTable(patch)+` e
+		LEFT JOIN clients c ON e.scope_type = 'client' AND c.id = e.scope_id
+		LEFT JOIN sites s ON e.scope_type = 'site' AND s.id = e.scope_id
+		LEFT JOIN device_groups g ON e.scope_type = 'group' AND g.id = e.scope_id
+		LEFT JOIN agents a ON e.scope_type = 'agent' AND a.id = e.scope_id
+		WHERE e.policy_id = $1
+		ORDER BY CASE e.scope_type WHEN 'client' THEN 0 WHEN 'site' THEN 1 WHEN 'group' THEN 2 ELSE 3 END, exclusion_name, e.scope_id`, policyID)
 	if err != nil {
 		return nil, err
 	}
@@ -88,33 +109,53 @@ func listExclusions(ctx context.Context, q dbQuerier, patch bool, policyID strin
 	out := []PolicyExclusion{}
 	for rows.Next() {
 		var e PolicyExclusion
-		if err := rows.Scan(&e.AgentID, &e.Hostname, &e.CreatedBy, &e.CreatedAt); err != nil {
+		if err := rows.Scan(&e.ScopeType, &e.ScopeID, &e.Name, &e.CreatedBy, &e.CreatedAt); err != nil {
 			return nil, err
+		}
+		if e.ScopeType == models.ScopeAgent {
+			e.AgentID, e.Hostname = e.ScopeID, e.Name
 		}
 		out = append(out, e)
 	}
 	return out, rows.Err()
 }
 
-// AddExclusion leaves a device out of a policy (or patch policy). Excluding a
-// device twice is not an error.
-func (s *Store) AddExclusion(ctx context.Context, patch bool, policyID, agentID, actor string) error {
-	return addExclusion(ctx, s.pool, patch, policyID, agentID, actor)
+// AddExclusion leaves a client, site, department or device out of a policy (or
+// patch policy). Excluding the same one twice is not an error.
+func (s *Store) AddExclusion(ctx context.Context, patch bool, policyID string, scope models.ScopeRef, actor string) error {
+	return addExclusion(ctx, s.pool, patch, policyID, scope, actor)
 }
 
-func addExclusion(ctx context.Context, q dbQuerier, patch bool, policyID, agentID, actor string) error {
-	_, err := q.Exec(ctx, `INSERT INTO `+exclusionTable(patch)+` (policy_id, agent_id, created_by) VALUES ($1,$2,$3)
-		ON CONFLICT DO NOTHING`, policyID, agentID, actor)
+func addExclusion(ctx context.Context, q dbQuerier, patch bool, policyID string, scope models.ScopeRef, actor string) error {
+	if err := scope.ValidateException(); err != nil {
+		return err
+	}
+	_, err := q.Exec(ctx, `INSERT INTO `+exclusionTable(patch)+` (policy_id, scope_type, scope_id, created_by) VALUES ($1,$2,$3,$4)
+		ON CONFLICT DO NOTHING`, policyID, scope.ScopeType, scope.ScopeID, actor)
 	return err
 }
 
-// RemoveExclusion puts a device back in a policy's reach.
-func (s *Store) RemoveExclusion(ctx context.Context, patch bool, policyID, agentID string) (bool, error) {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM `+exclusionTable(patch)+` WHERE policy_id=$1 AND agent_id=$2`, policyID, agentID)
+// RemoveExclusion takes one exception back. Another one that still covers the
+// same devices keeps them out.
+func (s *Store) RemoveExclusion(ctx context.Context, patch bool, policyID string, scope models.ScopeRef) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM `+exclusionTable(patch)+` WHERE policy_id=$1 AND scope_type=$2 AND scope_id=$3`,
+		policyID, scope.ScopeType, scope.ScopeID)
 	if err != nil {
 		return false, err
 	}
 	return tag.RowsAffected() == 1, nil
+}
+
+// ExceptionVisibleToUser reports whether a restricted user may see an
+// exception: it covers a device of theirs, which the exception then concerns
+// (as with an assignment), or it is a scope they control, which may hold no
+// device yet.
+func (s *Store) ExceptionVisibleToUser(ctx context.Context, userID string, scope models.ScopeRef) (bool, error) {
+	ok, err := s.ScopeIntersectsUser(ctx, userID, scope.ScopeType, scope.ScopeID)
+	if err != nil || ok {
+		return ok, err
+	}
+	return s.ScopeAllowedForUser(ctx, userID, scope.ScopeType, scope.ScopeID)
 }
 
 // SetAgentRoleOverride sets (or, with an empty role, clears) an

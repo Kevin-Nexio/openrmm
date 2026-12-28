@@ -119,6 +119,7 @@ the caller's authority.
 | GET | `/api/devices` | `devices.view` | List all agents → `{ "devices": [...] }`. Each device has `logged_in_user` (the interactive user its agent last reported, `""` when no one is logged in) and `logged_in_user_since`, plus `last_logged_in_user` (the last user seen, kept after they log off) and `last_logged_in_user_at`, and `last_boot_at` (when the device last booted, from the uptime in its latest inventory; absent until the first one) |
 | GET | `/api/devices/{id}` | `devices.view` | One agent |
 | GET | `/api/devices/{id}/inventory` | `devices.view` | Latest inventory snapshot |
+| GET | `/api/devices/{id}/history` | `devices.view` | `?categories=&problems=1&limit=&cursor=`. One page of what the device has done, newest first; each category also needs the permission guarding its source ([29-device-history](29-device-history.md)) |
 | GET | `/api/devices/{id}/remote-capabilities` | `devices.view` | On-demand conservative native-desktop capability preflight |
 | GET | `/api/devices/{id}/checks` | `checks.view` | The enabled checks that run on this device — assigned to it or inherited from a policy on its department, site or client (what the scheduler runs) — each with `policy_name` and this device's `status`, `value`, `output`, `last_result_at`. Direct ones first |
 | GET | `/api/devices/{id}/tasks` | `tasks.view` | The enabled scheduled tasks that run on this device, direct or inherited, each with `policy_name` and `last_run_at` here |
@@ -145,7 +146,11 @@ disabled unless the caller also has `devices.files`. Also supports `files`
 `device_public_key`; external providers return their `connect_url`. Once a device
 pins its identity key, `viewer_key` (ephemeral P-256 public key) is required
 (**400** `remote_e2e_required` without it). Under `e2e_policy: "required"`, an
-older unpinned agent is refused with **409** `remote_agent_update_required`. A
+older unpinned agent is refused with **409** `remote_agent_update_required`. On a
+device that requires the user's approval, `meshcentral` and `rustdesk` are refused
+with **409** `remote_approval_native_only`, and an agent older than 0.15.0 with
+**409** `remote_approval_agent_update_required` (see
+[Remote access approval](#remote-access-approval)). A
 device whose key is under review is refused with **409** `remote_device_key_issue`
 (also on `POST /api/devices/{id}/remote-shares`) — see
 [08-remote-access](08-remote-access.md#end-to-end-encryption-for-native-sessions).
@@ -160,8 +165,8 @@ acknowledges that confirmation.
 
 | Method | Path | Permission | Description |
 |--------|------|------------|-------------|
-| GET | `/api/jobs?agent_id=&limit=` | `jobs.view` | List jobs (newest first) |
-| POST | `/api/jobs` | `jobs.create` | Create/propose an approval-gated job: `{agent_id, shell, script, description, require_approval}`. An optional `variables` list of script variable names gives the job their values for the device at dispatch, as a library run gets them; it takes `scripts.manage` and `scripts.variables` on an unrestricted principal (what binding them to a saved script takes), refuses CMD and unknown names, and, like any job, waits for approval unless `require_approval: false` comes from a caller who may skip it ([25](25-script-variables.md#api)) |
+| GET | `/api/jobs?agent_id=&status=&q=&limit=&offset=&group_batches=&counts=` | `jobs.view` | List jobs (newest first, scope-filtered in SQL before paging) → `{jobs, total, limit, offset, next_offset?, counts?: {all, awaiting}}`. `limit` is `1`–`500` (default `100`), `offset` is `0`–`1000000`, `q` is up to 200 characters (escaped literal search across description, shell, status, device names/description, actor usernames, job/batch IDs). `group_batches=1` paginates by logical batch or standalone job, returns each selected batch intact, and caps multi-batch expansion at 2000 rows per page (`next_offset` advances by exact returned groups). `counts=0` omits the unfiltered `counts` summary. Invalid parameters return **400** |
+| POST | `/api/jobs` | `jobs.create` | Create/propose an approval-gated job: `{agent_id, shell, script, description, timeout_sec?, require_approval}`. `timeout_sec` is optional (5–86400, default 600). An optional `variables` list of script variable names gives the job their values for the device at dispatch, as a library run gets them; it takes `scripts.manage` and `scripts.variables` on an unrestricted principal (what binding them to a saved script takes), refuses CMD and unknown names, and, like any job, waits for approval unless `require_approval: false` comes from a caller who may skip it ([25](25-script-variables.md#api)) |
 | POST | `/api/jobs/bulk` | `jobs.create` | Mass deployment — one script to many devices, approval-gated |
 | GET | `/api/jobs/{id}` | `jobs.view` | One job (with result) |
 | POST | `/api/jobs/{id}/approve` | `jobs.manage` | Approve → dispatch |
@@ -183,9 +188,9 @@ none.
 `POST /jobs` body:
 ```json
 { "agent_id": "...", "shell": "bash", "script": "...",
-  "description": "...", "require_approval": true }
+  "description": "...", "timeout_sec": 600, "require_approval": true }
 ```
-`require_approval` defaults to `true`. `false` is honored only when the instance
+`timeout_sec` is optional (`5`–`86400` whole seconds, default `600`). An explicit `null`, a fraction, a string or an out-of-range value returns **400** rather than the default. `require_approval` defaults to `true`. `false` is honored only when the instance
 allows it (`jobs.allow_unapproved` in `PUT /api/config`, off by default) **and**
 the caller holds both `jobs.manage` and `settings.manage`; otherwise the request
 remains approval-gated. AI proposal tools never use this bypass.
@@ -194,11 +199,11 @@ remains approval-gated. AI proposal tools never use this bypass.
 
 ```json
 { "agent_ids": ["..."], "site_id": "...", "group_id": "...",
-  "shell": "bash", "script": "...", "description": "..." }
+  "shell": "bash", "script": "...", "description": "...", "timeout_sec": 600 }
 ```
 or, to deploy a saved library script:
 ```json
-{ "agent_ids": ["..."], "script_id": "...", "params": { "site": "hq" }, "description": "..." }
+{ "agent_ids": ["..."], "script_id": "...", "params": { "site": "hq" }, "description": "...", "timeout_sec": 600 }
 ```
 A library script runs **by id** on every device, as **Run script ▸ From
 library** does on one: `params` take values only from the script's declared
@@ -249,6 +254,21 @@ cursor: the trail is append-only and newest-first, so an offset drifts while
 others work. `next_cursor` is present only when there is more to read. A caller
 with a restricted access scope gets **403** — the trail is global.
 
+Configuration changes are recorded as `<object>.create`, `<object>.update`
+and `<object>.delete` for checks (`check`), scheduled tasks (`task`), library
+scripts (`script`), clients (`client`) and sites (`site`); `policy.create` and
+`policy.delete` join the existing policy entries, `group.create` the
+department ones, and `device.update` records a change to a device's
+description or note. An update entry lists the fields that changed in
+`changed`, never their values: script bodies, check settings and notes can hold
+credentials and stay on the object. Server alert rules keep their
+`alert_rule.*` entries. Each proposal from AI Chat or MCP is recorded when it
+is created, with the assistant as the actor (`ai:` and the user it acted for;
+over MCP, `ai:mcp:` and the credential's actor, as `job.propose` records it): `check`,
+`task`, `script`, `policy`, `patch.policy` and `script_variable` with
+`.propose`, `<kind>.edit.propose` for an edit proposal, and
+`device_operation.propose` for a proposed move or deletion of devices.
+
 Export links are minted by the console and by the AI's report tools. Nothing is
 stored: fetching the link re-runs its query against the caller's **current**
 access, so a link fails with **403** for another account or after the caller's
@@ -259,8 +279,9 @@ apostrophe.
 
 | Method | Path | Permission | Description |
 |--------|------|------------|-------------|
-| GET | `/api/chat/sessions` | `ai_chat.use` | List conversations |
-| POST | `/api/chat/sessions` | `ai_chat.use` | Create a conversation `{ "title": "..." }` |
+| GET | `/api/chat/sessions` | `ai_chat.use` | List conversations, most recently pinned first, then newest unpinned |
+| POST | `/api/chat/sessions` | `ai_chat.use` | Create a conversation `{ "title"?: "..." }`. An omitted or blank title lets the first message name it. Titles allow up to 120 Unicode code points after trimming. |
+| PATCH | `/api/chat/sessions/{id}` | `ai_chat.use` | Rename or pin/unpin a conversation owned by the caller `{ "title"?: "...", "pinned"?: bool }`. A new title must contain 1 to 120 Unicode code points after trimming. |
 | GET | `/api/chat/sessions/{id}/messages` | `ai_chat.use` | Full message history |
 | DELETE | `/api/chat/sessions/{id}` | `ai_chat.use` | Delete a conversation owned by the caller |
 | POST | `/api/chat/sessions/{id}/messages` | `ai_chat.use` | Send a user message; runs the tool-calling loop |
@@ -281,19 +302,19 @@ endpoint) — see [06-ai-chat](06-ai-chat.md).
 |--------|------|------------|-------------|
 | POST | `/api/auth/bootstrap` | admin token | Create the first admin only when no users exist; `Authorization: Bearer $RMM_ADMIN_TOKEN` is required so an empty instance cannot be claimed by whoever reaches it first; password must meet the current 12-character policy |
 | POST | `/api/auth/login` | none | `{username,password,code?}` → seven-day session `{token, role, permissions, user}`. `code` is a TOTP **or** a one-time recovery code. If 2FA is on and `code` is missing/invalid → `401 {totp_required:true}` |
-| POST | `/api/auth/logout` | any | Revoke the session token |
+| POST | `/api/auth/logout` | any | Revoke the session token and end the native remote sessions opened with it |
 | POST | `/api/auth/password-reset` | none, rate limited | `{email}` → always **202**, answered before any lookup so neither the reply nor its timing says whether the account exists; mails a single-use link to a matching account. Throttled per account (one per five minutes, five a day). No mail for an SSO-linked account while SSO is on. See [20-email-notifications](20-email-notifications.md) |
 | POST | `/api/auth/password-reset/confirm` | none, rate limited | `{token, password}`; the password is checked against the policy **before** the link is spent |
 | POST | `/api/auth/verify-email` | none, rate limited | `{token}` — confirm an address from its link. Unknown, used, expired and outdated links get one answer |
 | GET | `/api/me` | any | Current user/principal with `role` and `permissions` |
 | GET | `/api/users` | `users.manage` | List users |
-| POST | `/api/users` | `users.manage` | `{username,password,role,scopes?}` (`scopes`: array of `{scope_type,scope_id}`; `scope_type` = `client`/`site`/`group`/`agent`). An optional `email` additionally requires `users.email.manage` |
+| POST | `/api/users` | `users.manage` | `{username,password,role,scopes?}` (`scopes`: array of `{scope_type,scope_id}`; `scope_type` = `client`/`site`/`group`/`agent`). An optional `email` additionally requires `users.email.manage`. Audited as `user.create` (role, scope count, `full_access`) |
 | PUT | `/api/users/{id}/email` | `users.manage` + `users.email.manage` | `{email}` — where their alerts go, and where a password reset link is sent (unique; blank clears) |
 | POST | `/api/users/{id}/email/verify` | `users.manage` + `users.email.manage` | Send that user a new confirmation link → **202** `{status:"sent"}`, or `{status:"already_confirmed"}` |
 | PATCH | `/api/users/{id}` | `users.manage` | `{role}` update a user's role |
 | POST | `/api/users/{id}/disable` | `users.manage` | Withdraw access without deleting: sessions end immediately, bound API tokens stop, alert mail stops, no password reset is issued. Cannot target yourself or the built-in admin |
 | POST | `/api/users/{id}/enable` | `users.manage` | Restore access |
-| DELETE | `/api/users/{id}` | `users.manage` | Remove a user (cascades; prefer disable for a person who left) |
+| DELETE | `/api/users/{id}` | `users.manage` | Remove a user (cascades; prefer disable for a person who left). Audited as `user.delete` with the username |
 | GET | `/api/users/{id}/scopes` | `users.manage` | List a user's access-scope assignments |
 | PUT | `/api/users/{id}/meshcentral` | `users.manage` + `settings.manage`, unrestricted principals only | `{user}` — the MeshCentral account this user's sessions sign in as when the server mints login tokens (`""` clears; stored lowercase; letters, digits and `. _ @ ~ : + -`, up to 128). Audited as `user.meshcentral_account`. `GET /api/users` lists it as `meshcentral_user` |
 | PUT | `/api/users/{id}/scopes` | `users.manage` | Replace scope assignments (`[]` = unrestricted; supports `client`/`site`/`group`/`agent`). Audited as `user.scopes.update`, flagging the `[]` case as `full_access` — it is the widest grant this endpoint makes |
@@ -346,12 +367,46 @@ Present only when SSO is configured (`RMM_OIDC_*`); see
 | POST | `/api/auth/oidc/exchange` | the binding cookie + console `Origin` | `{code}` — trade the single-use, 60-second code from the callback for a session `{token, user, role, permissions}` |
 | GET | `/api/auth/oidc/begin?state=` | none | Used by the MCP consent page, which runs on another origin: sets the binding cookie on the console origin, then redirects to the provider |
 
+## Remote access approval
+
+Who must ask the person at the device before a remote desktop session starts:
+see [08-remote-access](08-remote-access.md#hierarchical-remote-access-approval).
+Every route here checks the caller's access scope.
+
+| Method | Path | Permission | Description |
+|--------|------|------------|-------------|
+| PUT | `/api/clients/{id}/remote-approval` | `devices.remote.approval` | `{"required": true \| false \| null}` on a client. Nothing is above a client, so `false` is stored as `null` (off) |
+| PUT | `/api/sites/{id}/remote-approval` | `devices.remote.approval` | The same on a site: `true` (required), `false` (not required) or `null` (inherit) |
+| PUT | `/api/groups/{id}/remote-approval` | `devices.remote.approval` | The same on a department |
+| PUT | `/api/devices/{id}/remote-approval` | `devices.remote.approval` | The same on a device. Returns the device |
+| POST | `/api/devices/bulk/remote-approval` | `devices.remote.approval` | `{agent_ids, required}` for 1–500 devices, all or none. Returns `{updated, remote_approval_required}` |
+| GET | `/api/remote-approval-proposals?status=` | `devices.view`, `clients.view` or `devices.remote.approval` | Changes proposed by AI Chat or MCP, the ones awaiting a decision first (at most 100). `status`: `awaiting_approval`, `approved`, `completed`, `failed`, `rejected`. A caller sees only what is fully in their scope |
+| POST | `/api/remote-approval-proposals/{id}/approve` | `devices.remote.approval` | Apply it with the approver's permissions and scope, checked again now. **403** for an API token: a signed-in person decides. **409** once decided or expired (7 days) |
+| POST | `/api/remote-approval-proposals/{id}/reject` | `devices.remote.approval` | Discard it; nothing changes. The same **403** and **409** |
+
+On a client, site or department, the response is `{status,
+remote_approval_required}`, plus `lower_level_off` when the change leaves
+devices exempt: how many have **Not required** set at a lower level. A
+restricted caller gets **403** when the change would lift a requirement set
+above their scope.
+
+Clients, sites and departments carry `remote_approval_required` (`true`,
+`false` or `null`). Devices also carry `effective_remote_approval`, the value in
+effect, and `remote_approval_source`, the level it comes from (`agent`, `group`,
+`site`, `client` or `default`).
+
+Moving a device, or deleting a client or department, in a way that stops
+requiring approval also needs `devices.remote.approval` (**403** without it).
+
 ## Runtime configuration
 
 | Method | Path | Permission | Description |
 |--------|------|------------|-------------|
 | GET | `/api/config` | any | Effective non-secret config for UI display; `server.version` is the release the binary was built from (`dev` when unstamped) |
-| PUT | `/api/config` | `settings.manage` | Update editable runtime settings |
+| PUT | `/api/config` | `settings.manage` | Update editable runtime settings (including `remote.show_technician_name` and `remote.company_name`; an omitted `company_name` is kept, an empty one clears it) |
+| GET | `/api/config/remote-logo` | any | Fetch the normalized custom PNG logo for remote session chat (`404` when using the OpenRMM default) |
+| PUT | `/api/config/remote-logo` | `settings.manage` | Upload a PNG or JPEG company logo (≤ 512 KB; resized to fit 400×96, smaller only when the PNG would exceed 32 KB, and re-encoded as pure PNG) |
+| DELETE | `/api/config/remote-logo` | `settings.manage` | Reset the remote session chat logo to the default OpenRMM icon |
 
 `PUT /api/config` body:
 
@@ -373,10 +428,15 @@ Present only when SSO is configured (`RMM_OIDC_*`); see
     "meshcentral_enabled": true,
     "meshcentral_match_hostname": false,
     "meshcentral_shared_account": true,
-    "rustdesk_enabled": false
+    "rustdesk_enabled": false,
+    "show_technician_name": false,
+    "company_name": ""
   },
   "jobs": {
     "allow_unapproved": false
+  },
+  "devices": {
+    "macos_name": "hostname"
   }
 }
 ```
@@ -413,6 +473,20 @@ restricted principal with no account of their own, or whose own account has the
 shared account's name, is refused. The response's `mesh_account` is
 `"personal"` or `"shared"`; the `remote.start` audit entry records it with
 `mesh_user`, the account's name.
+
+`devices.macos_name` chooses how a Mac is named: `hostname` (the default, the
+hostname its OS reports) or `computer_name` (the Computer Name set on the Mac).
+On some networks a Mac's hostname is a name the network gives it rather than
+the name set on the Mac. Agents report both names at registration; a device's `hostname` is
+the one chosen, and `reported_hostname` and `computer_name` are returned beside
+it. Saving a new value renames every Mac at once; a Mac whose agent predates the
+option reported no Computer Name and keeps its hostname. Every save that
+carries `devices.macos_name` applies it again, so saving the same value repairs
+a rename that failed (that failure answers **500**). Only a device enrolled as a
+Mac gets a Computer Name. Device search matches
+either name. Opening a device in MeshCentral by hostname always uses the
+reported hostname. Any other value is refused with **400**, and each change is
+named in the `config.update` audit entry.
 
 `ai.autonomy_paused` stops everything the AI and MCP do without approval, for
 every role at once, the administrator included; roles keep their permissions for
@@ -464,7 +538,7 @@ Two profiles; details in [20-email-notifications](20-email-notifications.md).
 
 | Method | Path | Permission | Description |
 |--------|------|------------|-------------|
-| GET | `/api/scripts` | `scripts.view` | List scripts |
+| GET | `/api/scripts?category=&q=&limit=&offset=` | `scripts.view` | List scripts → `{scripts, total, limit?, offset?}`. Optional `category` and `q` (up to 200 characters), plus optional `limit` (`1`–`500`) and `offset` (`0`–`1000000`); omitting `limit`/`offset` returns all matching scripts. Invalid parameters return **400** |
 | GET | `/api/scripts/{id}` | `scripts.view` | One script |
 | POST | `/api/scripts` | `scripts.manage` | Create (`name,shell,body,category,params,...`). `params`: up to 8 `{name, description, kind, values[] \| pattern}`; they reach the script as `OPENRMM_PARAM_<NAME>` environment variables, and cmd scripts take none |
 | PUT | `/api/scripts/{id}` | `scripts.manage` | Update. Any change to the content withdraws an AI release (audited `script.ai_release.revoked`, reason `edited`) |
@@ -475,13 +549,13 @@ Two profiles; details in [20-email-notifications](20-email-notifications.md).
 | POST | `/api/script-categories` | `scripts.manage` | Register a category (`{name}`) so it exists before any script is filed under it. 409 when the name is taken, compared without case. Audited as `script.category.create` |
 | PUT | `/api/script-categories/{name}` | `scripts.manage` | Rename the category and every script filed under it (`{name:"new"}`). Onto a name in use this **merges** the two. 404 when no such category. Audited as `script.category.rename` |
 | DELETE | `/api/script-categories/{name}` | `scripts.manage` | Remove the category and return its scripts to uncategorized. The scripts are kept. Audited as `script.category.delete` |
-| POST | `/api/devices/{id}/run-script` | `jobs.create` | `{script_id, require_approval, params}` → approval-gated job. `require_approval:false` is honored only when the instance allows it (`jobs.allow_unapproved`) and the caller also has `jobs.manage` and `settings.manage`. A script with parameters needs `params` (checked against its declaration). A run with parameters or script variables follows the same approval rule as any run. |
+| POST | `/api/devices/{id}/run-script` | `jobs.create` | `{script_id, require_approval, params, timeout_sec?}` → approval-gated job. `timeout_sec` is optional (5–86400, default 600). `require_approval:false` is honored only when the instance allows it (`jobs.allow_unapproved`) and the caller also has `jobs.manage` and `settings.manage`. A script with parameters needs `params` (checked against its declaration). A run with parameters or script variables follows the same approval rule as any run. |
 
 ## Checks & results
 
 | Method | Path | Permission | Description |
 |--------|------|------------|-------------|
-| GET | `/api/checks?agent_id=&policy_id=` | `checks.view` | List checks attached directly to a device, attached to a policy, or all. Each check has `attachments` (`[{policy_id or agent_id, name, added_by, added_at}]`, only those the caller may see); `agent_id` / `policy_id` are set when there is exactly one |
+| GET | `/api/checks?agent_id=&policy_id=&q=&limit=&offset=` | `checks.view` | List checks attached directly to a device, attached to a policy, or all → `{checks, total, limit?, offset?}`. Each check has `attachments` (`[{policy_id or agent_id, name, added_by, added_at}]`, only those the caller may see); `agent_id` / `policy_id` are set when there is exactly one. Optional `q` (up to 200 characters, applied after attachment redaction), `limit` (`1`–`500`) and `offset` (`0`–`1000000`); invalid parameters return **400** |
 | POST | `/api/checks` | `checks.manage` | Create (`type,name,config,warn_threshold,err_threshold,interval_sec`, and where it applies: `attachments: [{policy_id} or {agent_id}, …]`, or the one-target shorthand `agent_id` or `policy_id`; an empty list makes it Not in use and takes an unrestricted principal). Flap policy is optional: `failure_count` (1–100, default 2), `recovery_count` (1–100, default 2), `hysteresis` (0–100, default 2), `cooldown_sec` (0–604800, default 300), `timeout_sec` (5–86400, default 180), `timeout_policy` (`count` or `ignore`, default `count`). `type` also takes the Linux and macOS service checks (`linuxservice`, `macservice`; agent 0.10.0) and the server alert rules (`connectivity`, `job_failure`, `patch_failure`, `reboot_pending`, `agent_outdated`), which run on the server and take the `config` described in [24-alert-rules](24-alert-rules.md) |
 | PUT | `/api/checks/{id}` | `checks.manage` | Update. Takes every attachment: each device in the caller's scope, and an unrestricted principal when one is a policy. A body naming other targets is a **400**: attachments change through the endpoints below |
 | GET | `/api/checks/{id}/attachments` | `checks.view` | `{attachments, devices}`: where it applies and how many devices (in the caller's scope) it reaches |
@@ -499,11 +573,11 @@ Two profiles; details in [20-email-notifications](20-email-notifications.md).
 
 | Method | Path | Permission | Description |
 |--------|------|------------|-------------|
-| GET | `/api/tasks?agent_id=&policy_id=` | `tasks.view` | List tasks, with `attachments` as for checks |
+| GET | `/api/tasks?agent_id=&policy_id=&q=&limit=&offset=` | `tasks.view` | List tasks → `{tasks, total, limit?, offset?}`, with `attachments`, redacted `q` search and optional `limit`/`offset` paging as for checks |
 | GET | `/api/tasks/{id}/targets` | `tasks.view` | Count of agents a run would hit (in caller scope) |
-| POST | `/api/tasks` | `tasks.manage` | Create (`name, script_id` or `shell+script`, `schedule_kind` + `interval_sec` / `run_at_minute` / `days_of_week`+`run_at_minutes`, `timezone`, and `attachments` or the `agent_id` / `policy_id` shorthand, as for checks). `timezone` is the IANA zone the times of day are in (default `UTC`); anything else, `Local` included, is a **400** |
-| PUT | `/api/tasks/{id}` | `tasks.manage` | Update. Without `timezone`, the task keeps its zone |
-| POST | `/api/tasks/{id}/run` | `tasks.manage` | Run now on every device it reaches through any attachment, once each, in the caller's scope (returns `{queued}`) |
+| POST | `/api/tasks` | `tasks.manage` | Create (`name, script_id` or `shell+script`, `schedule_kind` + `interval_sec` / `run_at_minute` / `days_of_week`+`run_at_minutes`, `timezone`, optional `timeout_sec` 5–86400 default 600, and `attachments` or the `agent_id` / `policy_id` shorthand, as for checks). `timezone` is the IANA zone the times of day are in (default `UTC`); anything else, `Local` included, is a **400**. `schedule_kind` `on_check_failure` takes `trigger_check_ids` (1–50 checks that run on the device; each needs `checks.view` and the right to change it), optional `trigger_on_warning`, `trigger_cooldown_sec` (60–86400, default 900) and `trigger_max_runs` (1–100, default 3), and no targets |
+| PUT | `/api/tasks/{id}` | `tasks.manage` | Update. Without `timezone`, the task keeps its zone; without `timeout_sec`, the task keeps its timeout; a task that stays `on_check_failure` keeps each `trigger_*` field left out. Turning a task with targets into `on_check_failure` is a **409** unless `clear_targets: true` is sent (which detaches its targets atomically) |
+| POST | `/api/tasks/{id}/run` | `tasks.manage` | Run now on every device it reaches through any attachment, once each, in the caller's scope (returns `{queued}`). Audited as `task.start`. **409** for a task that runs on check failure |
 | GET | `/api/edit-proposals?kind=&status=` | the object's view permission | Edits the AI proposed (`kind`: script, check, task, policy, patch_policy; `status`: pending, applied, rejected, stale, superseded, failed), only for objects the caller may see |
 | GET | `/api/edit-proposals/{id}` | the object's view permission | `{proposal, current, proposed, stale, names}`: the object now and as the proposal would leave it |
 | POST | `/api/edit-proposals/{id}/apply` | the permission an edit by hand takes | Apply it as the caller through the console's own handlers. **409** when it is stale (the object changed), no longer pending, or a step is refused (status `failed`, the outcome names the step) |
@@ -517,15 +591,15 @@ Two profiles; details in [20-email-notifications](20-email-notifications.md).
 
 | Method | Path | Permission | Description |
 |--------|------|------------|-------------|
-| GET | `/api/policies` | `policies.view` | List policies |
+| GET | `/api/policies?q=&limit=&offset=` | `policies.view` | List policies → `{policies, total, limit?, offset?}`. Optional `q` (up to 200 characters), `limit` (`1`–`500`) and `offset` (`0`–`1000000`); invalid parameters return **400** |
 | POST | `/api/policies` | `policies.manage` | `{name,description}` |
 | PUT | `/api/policies/{id}` | `policies.manage` | Rename a policy / rewrite its description (`{name,description}`). Relabels only — checks, tasks and assignments are untouched. Audited as `policy.update` |
 | DELETE | `/api/policies/{id}` | `policies.manage` | Delete |
 | GET | `/api/policies/{id}/assignments` | `policies.view` | List assignments |
 | POST | `/api/policies/{id}/assignments` | `policies.manage` | `{scope_type: client\|site\|group\|agent, scope_id}` (`group` = department) |
 | DELETE | `/api/policies/assignments/{aid}` | `policies.manage` | Remove assignment. Assignments take optional `os` (`windows`/`macos`/`linux`) and `role` (`workstation`/`server`) filters, and `scope_type: global` (unrestricted principals only). Audited as `policy.assign` / `policy.unassign` |
-| GET/POST | `/api/policies/{id}/exclusions` | `policies.view` / `policies.manage` | List, or add `{agent_id}`: devices the policy leaves out whichever assignment reaches them. Audited as `policy.exclude` |
-| DELETE | `/api/policies/{id}/exclusions/{agentID}` | `policies.manage` | Put the device back. Audited as `policy.include` |
+| GET/POST | `/api/policies/{id}/exclusions` | `policies.view` / `policies.manage` | What the policy leaves out, whichever assignment reaches it. List → `{exclusions: [{scope_type, scope_id, name, created_by, created_at}]}` (a device also has `agent_id` and `hostname`), or add `{scope_type: client\|site\|group\|agent, scope_id}`. A client, site or department covers every device in it, including later ones. `{agent_id}` still adds a device. `global`, `os` and `role` are refused (400). Audited as `policy.exclude` |
+| DELETE | `/api/policies/{id}/exclusions/{scopeType}/{scopeID}` | `policies.manage` | Remove an exception; **404** when the policy has no such exception. `/exclusions/{agentID}` still removes a device. Audited as `policy.include` |
 | GET | `/api/policies/{id}/review` | `policies.view` | Everything switching the policy on puts into effect — scopes, tasks, checks, pending AI proposals — sealed with a `fingerprint`. Tasks need `tasks.view` and checks `checks.view`; a review missing either, or read by a restricted principal (who sees only its own scopes), has no fingerprint |
 | POST | `/api/policies/{id}/activate` | `policies.manage`, `tasks.view`, `checks.view` (+ `tasks.manage` / `checks.manage` when it carries AI proposals of them) | `{fingerprint}` of the review read. Switches the policy on and approves its AI proposals in one transaction; **409** when the policy changed after the review. Unrestricted principals only. Audited as `policy.activate` |
 | POST | `/api/policies/{id}/deactivate` | `policies.manage` | Switch the policy off: it applies nothing until activated again. Audited as `policy.deactivate` |
@@ -553,6 +627,7 @@ Two profiles; details in [20-email-notifications](20-email-notifications.md).
 | GET | `/api/reports/hardware?scope=&id=` | `reports.view` | Scope-filtered hardware inventory; each row has `last_logged_in_user` and `last_logged_in_user_at` |
 | GET | `/api/reports/machines?scope=&id=` | `reports.view` | Scope-filtered machine inventory |
 | GET | `/api/reports/compliance` | `reports.view` or `patches.view` | Patch compliance rows in caller scope |
+| GET | `/api/reports/compliance/csv?scope=&id=` | `reports.view` or `patches.view` | The same rows as a CSV download: patch counts, reboot status and scan freshness per device. 10 downloads a minute per account (429 beyond) |
 
 Report `scope` is `client`, `site`, or `group`; an explicitly requested scope
 must be visible to the caller.
@@ -561,18 +636,21 @@ must be visible to the caller.
 
 | Method | Path | Permission | Description |
 |--------|------|------------|-------------|
-| GET | `/api/devices/{id}/patches` | `patches.view` | Missing/current patch state for a device |
-| POST | `/api/devices/{id}/patches/scan` | `patches.manage` | Ask an online agent to scan; offline returns `503` |
+| GET | `/api/devices/{id}/patches` | `patches.view` | Missing/current patch state for a device, with `scan_state` (last attempt, last success, scan source and `freshness`) |
+| POST | `/api/devices/{id}/patches/scan` | `patches.manage` | `{refresh_metadata?:false}`. Ask an online agent to scan; returns `202` with `request_id`. A scan already pending returns `409`, offline `503`. Audited as `patch.scan` with `refresh_metadata` |
+| POST | `/api/patches/scan` | `patches.manage` | `{agent_ids?:[...], refresh_metadata?:false}`. Scan the listed devices (all in caller scope when omitted); any device outside the caller's scope refuses the whole request (`403`). Returns `202` with `dispatched`, `busy`, `offline` and `failed` counts |
 | POST | `/api/devices/{id}/patches/install` | `patches.manage` | `{identifiers:[...]}`; dispatch only explicitly approved identifiers |
 | POST | `/api/devices/{id}/reboot` | `patches.manage` | `{force?:false}`; default rejects an active native relay session |
-| GET | `/api/patches` | `patches.view` | Scope-filtered fleet catalog. Each patch carries per-state device counts and an `approval` of `pending`, `approved`, `declined` or `partial`; `?approval=pending\|approved\|declined` lists the patches with at least one device in that state |
-| POST | `/api/patches/{id}/approve` | `patches.manage` | `{scope_type,scope_id,decision}`; decision is `approve` or `decline`. Returns `devices`, how many changed state now. Approving again retries failed installs |
-| GET/POST | `/api/patch-policies` | `patches.policies.manage` | List/create global patch policy definitions. `timezone` is the IANA zone the window's days and minutes are in (default `UTC`) |
+| GET | `/api/patches` | `patches.view` | Scope-filtered fleet catalog. Each patch carries per-state device counts and an `approval` of `pending`, `approved`, `declined` or `partial`; `?approval=pending\|approved\|declined` lists the patches with at least one device in that state. `os_version` marks an update that installs a version of Windows or macOS. `fleet_decision`, `approved_for` and `declined_for` (`{count, name?, where?}`) say whom the recorded decisions are for; `without_decision_count` is the devices past pending that none of them covers |
+| GET | `/api/patches/{id}/devices` | `patches.view` | The in-scope devices that have the patch: `{devices:[{agent_id, hostname, client_id, client, site_id, site, group_id, group, status, declined, decide_client, decide_site, decide_group}], decisions:[{scope_type, scope_id, name, where, decision}], decide_fleet}`. `group` is the department. `decisions` are the recorded ones that cover a device the caller sees. `declined` is true when the patch was declined for that device by itself. The `decide_*` fields say which scopes the caller may approve or decline for |
+| POST | `/api/patches/{id}/approve` | `patches.manage` | `{scope_type,scope_id,decision,except_agent_ids?,confirm_fleet?}`; `scope_type` is empty for the fleet, `client`, `site`, `group` or `agent`; decision is `approve` or `decline`. `except_agent_ids` (up to 500) are devices inside the scope where the approval declines the patch instead; one outside the scope refuses the whole request (`400`). Approving an `os_version` patch for the fleet needs `confirm_fleet: true`, or returns **409** `fleet_confirmation_required`. Returns `devices`, how many changed state now. Approving again retries failed installs. Audited as `patch.approve` or `patch.decline` with the scope, its name, `devices` and the devices left out |
+| GET/POST | `/api/patch-policies` | `patches.policies.manage` | List (`?q=&limit=&offset=` → `{policies, total, limit?, offset?}`, bounds as for `/api/policies`) or create global patch policy definitions. `timezone` is the IANA zone the window's days and minutes are in (default `UTC`) |
 | PUT/DELETE | `/api/patch-policies/{id}` | `patches.policies.manage` | Update/delete a global definition. Without `timezone`, the policy keeps its zone. **409** when an edit tries to switch on an AI proposal (use activate). Unknown classifications or reboot modes, weekdays outside 0–6 and minutes outside 0–1439 are refused (400); `proposed_by`/`approved_by` in a request are ignored |
 | GET | `/api/patch-policies/{id}/review` | `patches.policies.manage` | The policy's settings and scopes, sealed with a `fingerprint`. A restricted principal sees only the scopes that intersect its own, without a fingerprint |
 | POST | `/api/patch-policies/{id}/activate` | `patches.policies.manage` | `{fingerprint}`. Switches the patch policy on, approving it when it is an AI proposal; **409** for a stale review. Unrestricted principals only. Audited as `patch.policy.activate` |
 | GET/POST | `/api/patch-policies/{id}/assignments` | `patches.policies.manage` | List/add client/site/agent/global assignment, with optional `os` and `role` filters |
-| GET/POST/DELETE | `/api/patch-policies/{id}/exclusions[/{agentID}]` | `patches.policies.manage` | Devices the patch policy leaves out |
+| GET/POST | `/api/patch-policies/{id}/exclusions` | `patches.policies.manage` | What the patch policy leaves out: a client, site, department or device, with the same body and answer as for `/api/policies`. Audited as `patch.policy.exclude` |
+| DELETE | `/api/patch-policies/{id}/exclusions/{scopeType}/{scopeID}` | `patches.policies.manage` | Remove an exception (`/exclusions/{agentID}` still removes a device). Audited as `patch.policy.include` |
 | DELETE | `/api/patch-policies/assignments/{aid}` | `patches.policies.manage` | Delete an assignment |
 
 Patch policy definitions are global and cannot be mutated by a restricted

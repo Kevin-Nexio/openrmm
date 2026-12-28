@@ -176,11 +176,11 @@ func TestScriptVariableEnvironmentRefusesWhatCannotBePassed(t *testing.T) {
 		t.Fatal("cmd accepted variables")
 	}
 	many := map[string]string{}
-	for i := 0; i < 39; i++ {
+	for i := 0; i < scriptvars.MaxTotalVariables+1; i++ {
 		many["KEY_"+strings.Repeat("A", i+1)] = "x"
 	}
 	if _, err := varEnvOver("sh", many, nil); err == nil || !strings.Contains(err.Error(), "too many") {
-		t.Fatalf("39 variables: %v", err)
+		t.Fatalf("%d variables: %v", scriptvars.MaxTotalVariables+1, err)
 	}
 	if _, err := varEnvOver("sh", map[string]string{"BIG": strings.Repeat("v", scriptvarsMaxEnvironmentBytes()+1)}, nil); err == nil {
 		t.Fatal("an environment over the payload budget was accepted")
@@ -198,3 +198,34 @@ func TestScriptVariableEnvironmentRefusesWhatCannotBePassed(t *testing.T) {
 }
 
 func scriptvarsMaxEnvironmentBytes() int { return scriptvars.MaxEnvironmentBytes }
+
+// Check-failure remediation built-ins (RMM_CHECK_* and RMM_ALERT_ID) are
+// accepted alongside the 6 device built-ins and 32 user variables (44 total),
+// while unknown RMM_* names stay refused.
+func TestCheckFailureBuiltinsAcceptedByAgent(t *testing.T) {
+	vars := scriptvars.Builtins(scriptvars.Device{
+		AgentID: "a1", Hostname: "srv-1", ClientID: "c1", ClientName: "Acme", SiteID: "s1", SiteName: "HQ",
+	})
+	for k, v := range scriptvars.CheckBuiltins(scriptvars.CheckRun{
+		CheckID: "chk-1", CheckName: "Spooler running", CheckType: "winservice",
+		CheckStatus: "failing", CheckOutput: "stopped", AlertID: "al-1",
+	}) {
+		vars[k] = v
+	}
+	for i := 0; i < 32; i++ {
+		vars["USER_VAR_"+strings.Repeat("X", i+1)] = "val"
+	}
+	if len(vars) != scriptvars.MaxTotalVariables {
+		t.Fatalf("len(vars) = %d, want %d", len(vars), scriptvars.MaxTotalVariables)
+	}
+	env, err := varEnvOver("bash", vars, []string{"RMM_CHECK_OUTPUT=preexisting"})
+	if err != nil {
+		t.Fatalf("varEnvOver rejected valid check built-ins: %v", err)
+	}
+	if len(env) != scriptvars.MaxTotalVariables {
+		t.Fatalf("len(env) = %d, want %d", len(env), scriptvars.MaxTotalVariables)
+	}
+	if _, err := varEnvOver("bash", map[string]string{"RMM_CHECK_UNKNOWN": "x"}, nil); err == nil {
+		t.Fatal("unknown RMM_CHECK_* variable was accepted")
+	}
+}

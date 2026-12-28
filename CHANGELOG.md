@@ -6,8 +6,972 @@ tag.
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-26
+
 ### Fixed
 
+- **The server and console images are published again.** Version 0.15.0 has
+  neither: their build on a release tag combined two cache options that Docker
+  does not accept together, and stopped before it began. This release is 0.15.0
+  with those images: the server, the console and the agents have the same code.
+  What is new is in the
+  [0.15.0 release notes](https://github.com/openrmm-project/openrmm/releases/tag/v0.15.0).
+  CI now refuses that combination
+  ([#433](https://github.com/openrmm-project/openrmm/pull/433)).
+
+## [0.15.0] - 2026-12-26
+
+### Added
+
+- **Choose where each patch is approved or declined.** The Catalog decided for
+  the whole fleet with one click. Approving, retrying and declining now ask
+  where the decision applies: every device, a client, a site, a department or
+  one device, and list the devices it reaches. Nothing is chosen beforehand
+  ([#424](https://github.com/openrmm-project/openrmm/pull/424)).
+  - An approval can leave devices out, for example one with software that does
+    not work with the update yet. The patch is declined there, and stays
+    declined until someone selects the device again.
+  - A console tab left open while the server was updated has to be reloaded
+    before it can approve a new version of Windows or macOS for every device.
+  - Restricted users choose among the scopes they may decide for. Their
+    approvals from the Catalog were refused before, because they were sent for
+    the whole fleet.
+  - The Catalog says what an approval leaves open. "Approved" also showed for a
+    patch approved for one client, as if it were for everybody. Under the badge
+    there is now how many devices are undecided or declined, or whom the
+    decision is for. Clicking it opens a panel with the devices on each side by
+    client, site and department, with a search.
+  - The audit log records where each decision applies and the devices left out.
+    In the API, `POST /api/patches/{id}/approve` accepts the scope `group`
+    (department), `except_agent_ids` and `confirm_fleet`.
+- **End-user remote access approval, active session indicator, and chat branding.**
+  ([#396](https://github.com/openrmm-project/openrmm/pull/396))
+  - Added a dedicated `devices.remote.approval` permission (granted only to the built-in `admin` role by default) and hierarchical tri-state remote desktop approval (`agent → department → site → client → false`, off by default), configurable from Clients & Sites (Client, Site, and Department 3-dots menus, plus bulk checkbox selection via `POST /api/devices/bulk/remote-approval`) and Device Detail (`PUT /api/{clients|sites|groups|devices}/{id}/remote-approval`). Setting a lower level (`site`, `department`, or `device`) to **Not required** explicitly disables approval for it even when a parent requires it. A restricted user cannot lift a requirement set above their scope, directly or by moving devices, and the console says how many devices stay exempt when a higher level is set to **Required**.
+  - Added human-reviewed AI/MCP proposals (`propose_remote_approval`, migration `053_remote_approval_proposals.sql`) that store pending changes (`GET/POST /api/remote-approval-proposals/{id}/{approve|reject}`) reviewed in **Clients & Sites** and **Devices** — never auto-approved and never covered by AI/MCP autonomy.
+  - Approval-gated native desktop sessions fail closed when no interactive user is signed in (`no_user`) or when the endpoint runs an agent `< 0.15.0` or sidecar `< 0.20.0`, block all capture/clipboard/file/input traffic until the local user clicks **Allow** (10-minute countdown with automatic denial and English timeout message when unanswered), prevent guests from joining while approval is pending, and record tamper-proof `remote.consent` entries from `/ws/agent` (migration `052_remote_approval_and_branding.sql`).
+  - Added a subtle, click-through top-center dark pill (`Remote session active`) on Windows, macOS, and Linux during active native technician desktop sessions, visible both locally and in the technician's stream.
+  - An approval lasts while the person who gave it has the screen. On Windows, macOS, and Linux, the session ends when they sign out, lock the screen, or another user takes it, and the next person is asked for their own approval.
+  - In sessions that required approval, the pill has an **End session** button. It ends the technician's session and those of the guests they let in, the console says the user ended it and does not reconnect by itself, and the audit log records `remote.ended_by_user`. **Lock input** is not available in these sessions, so the technician cannot keep the person from pressing it. **Ctrl+Alt+Delete** is not available in them on Windows.
+  - Added global Admin settings under **Configuration → Remote access → Native** to display the technician's account username in the remote session chat (`remote.show_technician_name`) and upload a custom company PNG/JPEG logo (`PUT/GET/DELETE /api/config/remote-logo`, normalized to a PNG up to 400×96, twice the 200×48 it is shown at, so it stays sharp on high-DPI screens, and cached by SHA-256 outside the macOS `.app` bundle, falling back to OpenRMM default). An optional company name (`remote.company_name`) appears next to the logo.
+  - The chat and approval windows on Windows, macOS, and Linux show the company logo, and the company name when set, on a light background. When neither is configured, both show the OpenRMM mark and name. The approval window shows the request, a countdown, and **Allow** and **Deny** buttons. Escape denies the request. Enter never approves it.
+  - Chat opens at the bottom right without taking focus. Messages show the sender and time, and session notices appear separately. The chat says when a guest joins the session, once the server reports the guest connected. Windows follows display scaling. Linux uses anti-aliased text on TrueColor displays and wraps messages to fit the window.
+- **Each device has a History tab: what it has done, newest first.** OS
+  patch installs and failures (with the error the agent reported), failed
+  patch scans, scripts and scheduled task runs, alerts raised and resolved,
+  restarts, agent updates, remote sessions and the changes people made to the
+  device, with online/offline on request. Restarts inferred from uptime on
+  devices without a boot ID are marked as estimates. Category buttons and "Problems only"
+  filter it, and failed entries expand to the error or the end of the job
+  output. Before, a failed OS update appeared nowhere: patch installs are not
+  jobs, and each result overwrote the last. Migration 055 adds
+  `device_events` for what is otherwise overwritten; the rest is read from
+  jobs, alert events and the audit log. `GET /api/devices/{id}/history`
+  serves it, each entry behind the permission that guards its source: those
+  from the audit log, remote sessions included, need `audit.view`. What
+  `device_events` holds is kept for `RMM_DEVICE_HISTORY_RETENTION_DAYS` (365).
+  See [docs/29-device-history.md](docs/29-device-history.md).
+  Thanks to ryantgrimes for the contribution in
+  [#381](https://github.com/openrmm-project/openrmm/pull/381).
+- **The macOS agents are signed as `io.openrmm.agent`, so an MDM can grant them
+  Full Disk Access.** Go's linker left the Intel agent unsigned and signed the
+  Apple Silicon one ad hoc as `a.out`, an identifier every Go binary shares.
+  macOS applies an MDM privacy grant only to signed code, named by a requirement
+  the code must still meet after it updates. The release now builds both macOS
+  agents on the macOS runner and signs them under `io.openrmm.agent`, with the
+  repository's signing identity when it has one
+  (`scripts/sign-macos-agent.sh`, `make agent-dist-darwin`). A profile can
+  then grant `SystemPolicyAllFiles` to `/usr/local/libexec/openrmm/rmm-agent`
+  with `identifier "io.openrmm.agent"`; see "Full Disk Access on macOS (MDM)"
+  in `docs/02-getting-started.md`. Thanks to ryantgrimes for the contribution
+  in [#386](https://github.com/openrmm-project/openrmm/pull/386).
+- **The macOS agent comes signed or ad hoc, like the remote-desktop bundle.**
+  Each release also publishes `rmm-agent-darwin-<arch>.adhoc`, the same agent
+  signed ad hoc under `io.openrmm.agent`. A Mac installed with
+  `install.sh --macos-bundle adhoc` now takes that agent too, at install and at
+  every self-update, so nothing on it depends on the project's certificate; the
+  choice is the one already recorded in `/etc/rmm-agent/remote-bundle`, and the
+  default stays the signed agent under its earlier name. A Mac that chose
+  `adhoc` before this release runs the signed agent until its first update
+  check after upgrading, then switches. The console's install command calls the
+  choice "Code signature (agent and remote desktop)". `make agent-dist`, which
+  has no `codesign`, publishes the `.adhoc` name as a copy, so a build without a
+  Mac still serves every Mac its update
+  ([#402](https://github.com/openrmm-project/openrmm/pull/402)).
+- **A policy can leave out a client, a site or a department, not only a
+  device.** This applies to policies and to patch policies. The exception
+  covers every device in that client, site or department, including the ones
+  that join later, and always wins over an assignment. Pick it in the
+  Exceptions tab of a policy or in the form of a patch policy; each exception
+  shows its kind and how many devices it leaves out, and so do the reviews.
+  `/api/policies/{id}/exclusions` and `/api/patch-policies/{id}/exclusions`
+  take `{scope_type, scope_id}`; `{agent_id}` keeps working. AI Chat and MCP can
+  propose the same with `exclude_scopes`. Existing exceptions are kept
+  (migration 057), and an exception is removed when its client, site,
+  department or device is deleted. See
+  [docs/10-monitoring-policies.md](docs/10-monitoring-policies.md)
+  ([#427](https://github.com/openrmm-project/openrmm/pull/427)).
+- **Pin, rename or delete assistant conversations from the ⋮ menu.**
+  Chat opens the most recently pinned conversation, or the newest one if
+  none are pinned. A renamed conversation keeps its title. Creating and
+  renaming both accept titles of up to 120 characters. Owners can also
+  rename and pin conversations with `PATCH /api/chat/sessions/{id}`.
+  Migration 054 adds `chat_sessions.pinned_at` and `chat_sessions.title_custom`.
+  Thanks to H4yuk for the contribution in
+  [#408](https://github.com/openrmm-project/openrmm/pull/408).
+- **Open a device from a console link.** `/?device=<device-id>` opens the
+  Devices detail panel after password, two-factor or single sign-on. Invalid
+  non-UUID values are ignored. Missing and out-of-scope devices show the same
+  generic load failure, and opening the panel does not start a remote session.
+  Thanks to comarcat for the contribution in
+  [#415](https://github.com/openrmm-project/openrmm/pull/415).
+
+### Changed
+
+- **Clients, sites, departments and devices are chosen in a tree everywhere.**
+  Most screens listed them one below the other, so two sites called "Main
+  office" looked the same. They now use the tree of a user's access scope, with
+  a search, and lists show each place with its client and site ("Acme ▸ Main
+  office"). It covers policy and patch policy assignments and exceptions, checks
+  and tasks, alert silences, script variables, **Run on device**, **Deploy to
+  many**, approving and declining patches, and the reviews of proposals
+  ([#430](https://github.com/openrmm-project/openrmm/pull/430)).
+  - Several assignments or exceptions can be added at once, and what is already
+    in the list is marked.
+  - **Deploy to many** searches the whole fleet instead of filtering by company,
+    site and department in turn, and a client, site or department can be
+    selected with one click.
+  - Clicking an empty area of **Access scope** on a user no longer switches it to
+    full access.
+- **The console image is built on nginx 1.30.9 (Alpine 3.24).** Its previous
+  base, `nginx:1.29-alpine`, is no longer rebuilt upstream; 1.30 is the
+  current stable line. Builds from source (`deploy/docker-compose.prod.yml`),
+  `deploy/.env.example` and the configuration checks in CI had stayed on
+  nginx 1.27.5 and now use the same image as the release, and CI checks that
+  each image is pinned the same way everywhere
+  ([#403](https://github.com/openrmm-project/openrmm/pull/403)).
+- **Images built from `main` carry Alpine's current packages.** The image
+  workflow still takes the Go and console builds from its layer cache, but now
+  rebuilds the stage each image ships, so its `apk upgrade` runs every time;
+  release images were already built without the cache. The production upgrade
+  runbook now builds without the cache for the same reason. Each image also
+  keeps a cache of its own: the two shared one, and the image built last
+  replaced the other's, which then rebuilt everything. The workflow policy
+  check requires both of any cached image build
+  ([#404](https://github.com/openrmm-project/openrmm/pull/404),
+  [#405](https://github.com/openrmm-project/openrmm/pull/405)).
+- **A new console tab uses the sign-in of one already open.** Each tab kept its
+  own session, so a console link opened from a ticketing or documentation system
+  asked for the password and second factor again while the console was signed in
+  one tab over. The session still lives only in open tabs of the same browser,
+  and the server checks it before anything opens. **Sign out** now signs out every
+  tab that shares the session at once, and ends a remote session open in a tab of
+  its own. With different accounts in different tabs, a new one shows the sign-in
+  page. The address of the remote viewer connects only when the console opened it.
+  See
+  [docs/13-security-rollout.md](docs/13-security-rollout.md#frontend-csp)
+  ([#423](https://github.com/openrmm-project/openrmm/pull/423)).
+- **Dependencies updated.** Go modules: `golang.org/x/crypto` 0.62.0
+  ([#419](https://github.com/openrmm-project/openrmm/pull/419)) and
+  `golang.org/x/image` 0.49.0
+  ([#420](https://github.com/openrmm-project/openrmm/pull/420)). Console: `ws`
+  8.23.4, used only by its tests
+  ([#422](https://github.com/openrmm-project/openrmm/pull/422)). Documentation
+  site: Astro 7.5.2 ([#421](https://github.com/openrmm-project/openrmm/pull/421))
+  and the action that uploads its pages
+  ([#418](https://github.com/openrmm-project/openrmm/pull/418)).
+
+### Fixed
+
+- **A failed Windows update says why.** The install script reported only
+  success or failure, so every failure arrived as `install failed`, and an
+  exception anywhere in the run failed the whole batch as `exit status 1`,
+  because the agent dropped PowerShell's stderr. Each update's error now
+  carries its install and download `ResultCode` and `HResult`; an exception is
+  recorded with its stage (search, licence terms, download, install) and
+  `HResult` against every update without a result; an update Windows Update no
+  longer offers is reported as `not offered`, and one the script leaves out as
+  failed, so no requested update is left without a result. The agent's own
+  PowerShell programs now return their stderr with a failure. The detail
+  travels in the existing error text: no protocol change.
+  Thanks to ryantgrimes for the contribution in
+  [#409](https://github.com/openrmm-project/openrmm/pull/409).
+- **An approved Windows update with licence terms installs.** Windows refuses to
+  install one, such as a feature update, until its terms are accepted. The agent
+  now accepts them for an update a person or a patch policy approved
+  ([#409](https://github.com/openrmm-project/openrmm/pull/409)).
+- **The console opens in a browser that blocks site data.** It read the saved
+  theme before drawing anything, which such a browser refuses, and the page
+  stayed blank. It now works without remembering the theme, the columns or the
+  sign-in after a reload. Encrypted remote sessions still need site data: the
+  browser has to remember each device's key to notice when it changes
+  ([#428](https://github.com/openrmm-project/openrmm/pull/428)).
+- **The development stack starts with the commands in the README.** On a new
+  database the server could not sign in: `docker-compose.yml` used the restricted
+  `openrmm_app` role, which has no login until someone gives it one. It now
+  connects as the owner, as the production Compose file does, and uses the
+  restricted role when `APP_DB_PASSWORD` is set. The guides also give the agent
+  the `-lab-mode` it needs over `ws://`, and CI starts this stack
+  ([#429](https://github.com/openrmm-project/openrmm/pull/429)).
+- **The server refuses the example `RMM_ADMIN_TOKEN`.** The value in
+  `.env.example` is public and long enough to pass the length check, so a server
+  that kept it accepted a token anyone can read. It now stops at startup and says
+  how to generate one. The development stack no longer has a default token
+  ([#429](https://github.com/openrmm-project/openrmm/pull/429)).
+- **A remote session ends with the access it was opened with.** When a
+  technician signs out, changes the password, or has the account disabled or
+  deleted, the server closes their desktop, terminal and file-transfer sessions
+  at once, and within 30 seconds when the sign-in expires or the role or scope
+  no longer allows them. The guests that technician let in leave too, and the
+  console says why instead of reconnecting
+  ([#426](https://github.com/openrmm-project/openrmm/pull/426)).
+- **A device that moves takes the patch decisions of its new place.** A patch
+  approved for a site stayed approved on a device moved to a site or department
+  where it is declined, and the next maintenance window installed it. The device
+  now takes the decisions of the new place when it moves, and an install leaves
+  out a patch that is declined for the device. A patch nobody decided on there
+  is pending again, for a person or a policy to approve
+  ([#432](https://github.com/openrmm-project/openrmm/pull/432)).
+- **A patch policy no longer approves Windows feature updates.** A feature
+  update (a new Windows version, or the move from Windows 10 to 11) has no
+  MSRC severity, so it was classified `other`, and a policy that auto-approves
+  `other` approved it. It now has a classification of its own, `upgrade`,
+  which installs only once a person approves it: a policy cannot list it,
+  automatic approval skips it, and the install claims it only with a recorded
+  approval. Feature updates a policy had already approved go back to pending.
+  An approved feature update is sent to the agent in a request of its own,
+  which the agent allows 6 hours instead of 45 minutes: the download of
+  several gigabytes plus an install that Windows Update runs at low priority.
+  The agent checks the category again and refuses a feature update in any
+  other request. The console shows the new classification, and the
+  auto-approve hint says feature updates are never approved automatically
+  ([#413](https://github.com/openrmm-project/openrmm/pull/413)).
+- **Windows security updates are classified `security` on any display
+  language.** The agent matched the English category name "Security Updates",
+  which a Windows in another language reports translated, so its security
+  updates were classified by severity instead and a policy that auto-approves
+  only `security` skipped them. Windows categories are now matched by their
+  IDs
+  ([#413](https://github.com/openrmm-project/openrmm/pull/413)).
+- **An install that reaches its time limit says so.** The agent stops the
+  package manager at the limit, and the result read only "exit status 1"; it
+  now says the install did not finish within the limit
+  ([#413](https://github.com/openrmm-project/openrmm/pull/413)).
+- **A running patch install holds back the agent's own update and the policy's
+  restart.** An agent that updated itself during an install lost its result. A
+  policy restart sent meanwhile waited on the device and could happen hours
+  later, outside the maintenance window. The result of an install that ends
+  while the connection is down is also no longer lost, and a program that a
+  package started no longer keeps an install from ending
+  ([#413](https://github.com/openrmm-project/openrmm/pull/413)).
+- **The Windows remote chat opens after the user approves the session.** On some
+  sessions Windows refused to register its window, because it reused a brush
+  that Windows had deleted along with the approval window. The chat also opens
+  again when its window is lost, and a new message brings it over other
+  always-on-top windows, without taking the keyboard focus. The remote session
+  log says why when it cannot open
+  ([#396](https://github.com/openrmm-project/openrmm/pull/396)).
+- **The Windows remote chat shows every message exactly as it was typed.** A
+  message or a guest name written as RTF could show as formatted text
+  ([#396](https://github.com/openrmm-project/openrmm/pull/396)).
+- **Notifications have a solid background.** They asked for a translucent fill
+  that the build leaves out, so a notification was see-through over the page
+  behind it. They now use the solid fill of menus and tooltips.
+  Thanks to H4yuk for the contribution in
+  [#407](https://github.com/openrmm-project/openrmm/pull/407).
+- **Danger buttons respond to the pointer.** The red buttons that delete, remove
+  or revoke asked for a stronger red fill on hover that the build leaves out, so
+  nothing changed under the pointer. Their border now turns red
+  ([#407](https://github.com/openrmm-project/openrmm/pull/407)).
+- **Rows and lists highlight under the pointer.** Table rows, the sidebar's
+  links, the assistant's conversations and other clickable lists asked for a
+  translucent grey on hover that the build left out. That hover is now
+  generated, in both themes. On the dark theme script and policy cards, which
+  have a fill of their own, take the solid grey. In Patches ▸ Compliance a device
+  no longer takes the colour of its site's row on the light theme
+  ([#407](https://github.com/openrmm-project/openrmm/pull/407)).
+- **Focused controls show one blue outline.** The build leaves the ring's own
+  colour out, so a focused field showed its blue border inside a fainter 2px ring
+  in the default blue, and a focused button that ring round its own border.
+  Fields, buttons, the code editor, the assistant's prompt box and a job card
+  opened from a link now show a single, stronger 2px blue ring
+  ([#407](https://github.com/openrmm-project/openrmm/pull/407)).
+- **The top bar and the assistant's prompt bar use the panel colour.** Both
+  asked for a translucent panel fill that the build left out, so they showed the
+  page colour instead. The theme button also gets a name that screen readers
+  announce ([#407](https://github.com/openrmm-project/openrmm/pull/407)).
+- **Creating a user says what is wrong.** The form only greyed out its button,
+  with a faint hint. It now lists the password rules with a tick or a cross on
+  each, says when a username or email address is already taken or an address is
+  malformed, marks those fields in red and keeps the server's error in the
+  dialog when creating fails
+  ([#407](https://github.com/openrmm-project/openrmm/pull/407)).
+- **Menus open toward the side with room.** On a narrow window the Columns menu
+  of Devices and Reports could open under the sidebar and be cut off. It and the
+  other drop-down menus now open toward the side that has room
+  ([#407](https://github.com/openrmm-project/openrmm/pull/407)).
+- **Deploy to many devices and New check fit their contents.** The deploy dialog
+  cut the labels of its company, site and department filters, and the
+  reliability fields of a new check were cramped. Both dialogs are wider and the
+  filters show their labels whole
+  ([#407](https://github.com/openrmm-project/openrmm/pull/407)).
+- **Changing or resetting a password lists the rules.** Change password and the
+  reset screen only checked the length, so a password the server refuses failed
+  on submit with an error in English. They now list the rules with a tick or a
+  cross, as the create-user form does. Editing a user's email address also
+  checks a new address before saving it
+  ([#407](https://github.com/openrmm-project/openrmm/pull/407)).
+- **Deleting a script or a patch policy asks first.** Both went at the first
+  click, while policies, tasks and checks ask. They now open the same dialog,
+  with the name of what is being deleted. For a script it also says that the
+  scheduled tasks using it will have nothing to run, and a delete the server
+  refuses shows why instead of doing nothing
+  ([#416](https://github.com/openrmm-project/openrmm/pull/416)).
+- **Fewer unnecessary restarts after macOS updates.** Every successful install,
+  even a Safari update, used to mark the Mac as needing a restart. The agent
+  now checks the update list and installer messages. If the list command fails,
+  the agent still requests a restart after a successful install. Updates run
+  separately so a failure leaves earlier results intact. Updates that need
+  a shutdown appear as **Failed** with instructions to finish them manually
+  ([#401](https://github.com/openrmm-project/openrmm/issues/401)).
+- **Inventory reports only export rows from the selected report and filters.**
+  Switching tabs or changing the client, site or department could put the
+  previous rows under new CSV headers, even after a request failed. The
+  download now waits for a successful response. Hiding every column disables
+  search and CSV export and shows a button to restore all columns for that
+  report. The selection is remembered across reloads.
+  Thanks to H4yuk for the contribution in
+  [#414](https://github.com/openrmm-project/openrmm/pull/414).
+- **A script or check that prints a NUL character is recorded.** The database
+  does not accept that character, so the result was refused: the job stayed
+  "sent" after the script had finished, a check kept its previous state, and the
+  agent sent the same result again every 20 seconds. The character is now
+  removed on the server, and results still waiting on a device are recorded
+  after the update
+  ([#425](https://github.com/openrmm-project/openrmm/pull/425)).
+- **The review of a proposed edit shows every change it makes.** An edit that
+  AI Chat or MCP proposed could name a device or policy by an id in uppercase or
+  without dashes. The review compared ids as text and left that change out,
+  while applying it worked. Ids are now brought to one form first, and a value
+  that is not an id is refused when the edit is proposed
+  ([#427](https://github.com/openrmm-project/openrmm/pull/427)).
+
+### Upgrade notes
+
+- Back up the database before upgrading. Migrations `052`
+  (`remote_approval_and_branding`) to `057` (`policy_scope_exceptions`) apply
+  automatically when the server starts. `055` builds indexes over `jobs`,
+  `alerts` and `audit_log`; writes to them wait while it runs. `057` changes how
+  policy exceptions are stored, so going back to 0.14.2 means restoring the
+  backup.
+- Upgrade every server and worker instance together: earlier versions do not
+  read policy exceptions after migration `057`.
+- Reload the console tabs that were open during the upgrade. Until then a new
+  tab asks for the password again, and approving a new version of Windows or
+  macOS for every device is refused.
+- A server that still has the `RMM_ADMIN_TOKEN` of `.env.example` no longer
+  starts: set your own, with `openssl rand -hex 32`. The development
+  `docker-compose.yml` has no default token, so `.env` needs one.
+- Update the agents to `0.15.0` (they self-update from `/dl/`), with
+  the native remote component `0.20.0`. The approval of remote sessions, the
+  reasons of failed Windows updates, accepted licence terms, the
+  classification of Windows feature updates, the 6-hour limit of their install
+  and fewer restarts on macOS need it. Older agents keep working, but the
+  server refuses a session that needs the user's approval on them, and they
+  still report a Windows feature update as `other`.
+- Feature updates that a patch policy had approved go back to pending: approve
+  them in Patches. A Mac that an earlier agent marked as needing a restart keeps
+  the mark until it restarts.
+- On Macs that chose the ad hoc signature, the agent switches to its ad hoc
+  build at the first update check after this upgrade.
+- What the History tab records on its own is kept for 365 days; set
+  `RMM_DEVICE_HISTORY_RETENTION_DAYS` only to change that.
+
+## [0.14.2] - 2026-12-16
+
+### Changed
+
+- **Dependencies updated.** Go modules: `golang.org/x/crypto` 0.61.0 and
+  `golang.org/x/text` 0.45.0; none of the code OpenRMM runs from them changed
+  ([#392](https://github.com/openrmm-project/openrmm/pull/392)). Console: the
+  Inter font 5.3.2, `postcss` 8.5.35, which builds it, and `ws` 8.23.2, used
+  only by its tests
+  ([#395](https://github.com/openrmm-project/openrmm/pull/395)). Documentation
+  site: Starlight 0.43.3, Astro 7.5.1 and the links validator 0.27.2, and
+  `semver` 7.8.6 in its lockfile, which fixes a regular expression denial of
+  service in range parsing (GHSA-rfgr-cjwv-66j6) that only the documentation
+  build reached ([#394](https://github.com/openrmm-project/openrmm/pull/394)).
+
+### Fixed
+
+- **A page turned on Devices before the sites and groups loaded no longer
+  jumps back to page 1.** When sites and groups answer after the devices, the
+  list becomes the organization tree a moment later, and that switch started
+  the list again at page 1, as if the viewer had picked another view. Only a
+  view the viewer picks does that now. The console smoke test answers sites
+  and groups late to cover it; this was also why its list paging step failed
+  now and then in CI ([#397](https://github.com/openrmm-project/openrmm/pull/397)).
+- **The dark theme no longer draws near-white borders.** Palette border colours
+  with an opacity, such as `border-ok/25`, are left out of the build on purpose
+  and fell back to Tailwind's gray-200: a near-white line on the dark theme
+  around summary cards, status pills, badges and the assistant's prompt, and
+  between table rows. On the dark theme they now draw the theme's line colour,
+  or no border where the element's soft fill already shows its edge. The light
+  theme looks as before. Thanks to H4yuk for the contribution in
+  [#388](https://github.com/openrmm-project/openrmm/pull/388).
+- **Code blocks keep a dark line under their header on the light theme.** Code
+  blocks, the script editor and command output are dark in both themes, but the
+  line under their header followed the theme and drew a near-white stroke
+  across them on the light theme, as did the border of the dry-run badge
+  ([#388](https://github.com/openrmm-project/openrmm/pull/388)).
+- **Native controls follow the dark theme.** The console declared no
+  `color-scheme`, so on the dark theme the browser drew checkboxes and radio
+  buttons as bright white squares, date and time pickers with a black icon on a
+  dark field, and number spinners, open select lists and Firefox's scrollbars in
+  their light look ([#388](https://github.com/openrmm-project/openrmm/pull/388)).
+- **Grey fills show on the light theme.** Cards and the elevated fill were the
+  same white there, so the active item of the sidebar and of the assistant's
+  list, loading skeletons, the disk usage track, pills without a border and the
+  hover of ghost buttons and clickable cards could not be seen. That fill is now
+  a light grey on the light theme, while buttons, menus, tooltips and anything
+  with a border of its own stay white; the scrollbar no longer turns charcoal
+  under the pointer. The dark theme looks as before. Thanks to H4yuk for the
+  contribution in [#390](https://github.com/openrmm-project/openrmm/pull/390).
+- **Status colours are readable on the light theme.** Green, amber, blue and
+  red status text fell short of the 4.5:1 contrast WCAG AA asks of small text,
+  down to 2.6:1 for amber inside its own pill. Each is darkened just enough to
+  reach it on cards, on the page and inside its pill. The success button's text
+  turns white on the light theme to stay readable on the darker green, and
+  status text inside code blocks keeps the dark palette's bright colours
+  ([#390](https://github.com/openrmm-project/openrmm/pull/390)).
+- **Table rows, menu items and select options highlight under the pointer on
+  the light theme.** The compliance, catalog and report rows hovered with a 2%
+  white overlay, and menu items and select options with the card or page
+  colour, all white, or nearly, on the light theme's white cards and menus.
+  There they now take the grey fill
+  ([#390](https://github.com/openrmm-project/openrmm/pull/390)).
+- **Sticky table headers in Reports and Patches stay solid with a bottom line.**
+  Their `bg-elevated/95` class is left out of the build on purpose, so the
+  header had no background and blurred scrolling rows behind it in both themes,
+  and its bottom border scrolled away under `border-collapse`. The sticky
+  headers now paint the solid card colour with an inset divider line underneath
+  ([#390](https://github.com/openrmm-project/openrmm/pull/390)).
+
+### Upgrade notes
+
+- No database migration.
+- Update the agents to `0.14.2` (they self-update from `/dl/`). The agent
+  changes only in its version number and the `golang.org/x/text` update above,
+  and the native remote component is unchanged.
+
+## [0.14.1] - 2026-12-14
+
+### Added
+
+- **Pagination and search across Devices, Clients & Sites, Jobs, Checks,
+  Policies, Scripts, Scheduled tasks, and Patches > Policies.** Each screen now
+  renders one bounded page at a time (50, 100 default, 250, or 500 items per
+  page, remembered per screen in `localStorage`, matching Reports and Patches)
+  alongside a search field with a clear action and explicit
+  empty/no-match/error states. List pagination bars (including Patches >
+  Compliance, Catalog, and Policies) stay hidden on a single page of 50 or
+  fewer items ([#380](https://github.com/openrmm-project/openrmm/pull/380)).
+- **Server-side list search and paging query parameters.** `GET /api/jobs` now
+  supports `status`, `q`, `limit` (`1`–`500`), `offset` (`0`–`1000000`),
+  `group_batches`, and `counts=0`, returning `{jobs, total, limit, offset,
+  next_offset?, counts?}` with a 2000-row expansion budget for grouped bulk
+  batches so multi-batch pages stay bounded while every returned batch stays
+  intact. `GET /api/checks`, `GET /api/tasks`, `GET /api/policies`,
+  `GET /api/scripts` (also `category`), and `GET /api/patch-policies` accept
+  optional `q`, `limit`, and `offset` parameters while remaining backward
+  compatible when omitted ([#380](https://github.com/openrmm-project/openrmm/pull/380)).
+- **A failed-update alert says what failed and opens the device.** The
+  `patch_failure` alert used to read only "N update(s) failed to install on
+  HOST". It now names the updates (title and KB, up to three, then "and N
+  more"), so notifications do too, and the alert detail lists each failed
+  update with the error the agent reported. Alert detail has an **Open device
+  details** button for any alert about a device (`devices.view`): a failed
+  update opens the device on its Patches tab, a failed job on its Jobs tab.
+  The device Patches tab shows a failed update's error under it. The titles
+  and errors a device reported are kept to one line each in the alert, without
+  control or invisible characters, and cut to a bounded length. A different
+  set of failed updates now counts as a new occurrence; the same ones seen
+  again do not, so alerts already open count one more occurrence once after
+  the upgrade, without a notification. Thanks to ryantgrimes for the
+  contribution in [#383](https://github.com/openrmm-project/openrmm/pull/383).
+
+### Fixed
+
+- **macOS updates are named by their title.** The macOS scanner stored the
+  whole detail line `softwareupdate -l` prints under each update as its name,
+  so Patches and alerts read "Title: macOS 27.2.1, Version: 27.2.1, Size:
+  6069131KiB, Recommended: YES, Action: restart,". The agent now reads the
+  title and version from that line ("macOS 27.2.1", "Safari 18.1") and reports
+  the version as well. The server tidies titles from agents that still send
+  the whole line, and replaces a title already stored that way at the next
+  scan. Thanks to ryantgrimes for the contribution in
+  [#385](https://github.com/openrmm-project/openrmm/pull/385).
+- **Patches > Compliance keeps every cell on one line.** When the table was
+  short of room, the browser narrowed the columns that could wrap: hostnames
+  broke at their hyphens (`AT-` / `REC-` / `01`), and OS names, status and
+  reboot badges split over two lines, even on wide screens. Every cell now
+  stays on one line. A long OS name is cut short with the full name in a
+  tooltip, and a Mac reads macOS, as in Devices. The Patches page uses the
+  full window width, as Devices does, and each row's Scan is an icon button
+  (with a tooltip and a screen-reader name). So the table fits in a 1920 px
+  window in English and Portuguese, and scrolls sideways in narrower ones
+  ([#379](https://github.com/openrmm-project/openrmm/pull/379),
+  [#384](https://github.com/openrmm-project/openrmm/pull/384)).
+- **Scoped job visibility and approval-queue paging.** `GET /api/jobs` now
+  enforces device access scope in SQL before `LIMIT`/`OFFSET`, so restricted
+  users no longer lose older in-scope jobs behind newer activity on other
+  tenants, and older `awaiting_approval` jobs stay reachable past 100 entries.
+  `JobsScreen` debounces search input, pauses live polling while searching or
+  on later pages, returns to page 1 when the approval queue drains to zero so
+  live updates resume, and surfaces API load errors instead of showing an empty
+  queue ([#380](https://github.com/openrmm-project/openrmm/pull/380)).
+- **Redacted search filtering on shared checks and tasks.** Searching checks or
+  scheduled tasks via `?q=` runs strictly after attachment redaction so
+  restricted principals cannot infer out-of-scope policy or device attachments
+  ([#380](https://github.com/openrmm-project/openrmm/pull/380)).
+- **Invalid search input validation.** List endpoints reject non-UTF-8 and
+  embedded NUL bytes in `q` and `category` with HTTP 400 instead of reaching
+  PostgreSQL ([#380](https://github.com/openrmm-project/openrmm/pull/380)).
+
+### Upgrade notes
+
+- No database migration.
+- Update the agents to `0.14.1` (they self-update from `/dl/`): a Mac then
+  reads each update's name and version itself. The server already tidies the
+  names older Mac agents send, so Macs read clean names before they update.
+  Nothing else in the agent changed, and the native remote component is
+  unchanged.
+- `GET /api/jobs` now answers `400` to a `limit` outside `1`–`500` or an
+  `offset` outside `0`–`1000000`, where it used to fall back to 100 jobs. Its
+  response keeps the `jobs` array and adds paging fields. The other list
+  endpoints answer as before when called without `q`, `limit` or `offset`.
+
+## [0.14.0] - 2026-12-12
+
+### Added
+
+- **Devices report whether the operating system needs a restart.** Updated
+  agents add a reboot observation to their 20-second heartbeat: `required`,
+  `not_required` or `unknown`, with a reason. Debian and Ubuntu read
+  `/var/run/reboot-required`; Windows reads the Component Based Servicing and
+  Windows Update restart markers; other systems, macOS included, report
+  `unknown`. Devices has a sortable restart-status column with filters,
+  Patches > Compliance shows the same status, and the device detail shows the
+  reason, first detection, last check, the last reboot request and an observed
+  boot change (Linux and macOS report a boot identity; Windows does not). An
+  observation older than two minutes, or from an offline device, is never shown
+  as healthy, and a retained requirement shows as last known. Sending a reboot
+  records a request and does not clear the requirement; repeated manual
+  requests are refused for 15 minutes (HTTP 409). Automatic policy reboots need
+  a fresh positive observation or a patch installation that requires one, and
+  run once per pending episode. Migration 048 adds the reboot state. Thanks to
+  Kevin-Nexio for the contribution in
+  [#328](https://github.com/openrmm-project/openrmm/pull/328).
+- **Configurable execution timeout for scheduled tasks and jobs.** Scheduled
+  tasks, ad-hoc script runs, library script runs, and bulk deployments now
+  accept an optional `timeout_sec` (`5`–`86400` seconds, default `600`s / 10m),
+  exposed in the console UI (including approval and policy activation reviews),
+  REST API, and AI/MCP tools (`propose_script`, `propose_bulk_deploy`,
+  `propose_task`, `propose_policy`, `propose_task_edit`, and
+  `run_preapproved_action`). In `run_preapproved_action`, timeouts up to 600s
+  (10m) may run automatically when AI autonomy allows; any timeout above 600s
+  requires human approval. Scheduled tasks copy
+  their timeout onto every scheduled and manual **Run now** job. Updated agents
+  enforce the per-job timeout and append `[timed out after <duration>]` to
+  `stderr` when exceeded, while older agents ignore the new `timeout_sec` wire
+  field and degrade gracefully to the historical 10-minute limit. Migration 047
+  adds `timeout_sec` to `tasks` and `jobs`.
+  - An explicit `null`, a fraction, a string or a value outside the range is
+    refused with **400** everywhere, never turned into the default. The console
+    marks such a value and keeps the form's submit button off.
+  - Time limits show exactly in the console (`1m 29s`, `23h 59m 59s`), not
+    rounded to whole minutes, including where a job or task is approved.
+  - **Run now** on a task is audited as `task.start`, with who ran it and the
+    timeout. `task.approve` and `job.autonomous` record the timeout too
+    ([#336](https://github.com/openrmm-project/openrmm/pull/336)).
+- **Patch scans report their freshness, and APT can refresh its catalog in
+  isolation.** Each scan request is tracked per device (pending, succeeded,
+  failed, timed out or offline) separately from the last good inventory, so a
+  failed or cached scan no longer erases known findings or approvals; a failed
+  attempt keeps the scan source of the findings it retains. The compliance
+  table and device patches show the last attempt, last success, scan source
+  (cached, refreshed, native or legacy) and whether the result is verified.
+  Freshness is informational: a clean device stays `compliant`.
+  **Refresh package metadata** runs `apt-get update` into a private catalog
+  with APT hooks cleared, without touching the host's catalog. **Scan all**
+  uses the new `POST /api/patches/scan`, which reports how many scans were
+  dispatched, busy, offline or failed. Failed scans retry with backoff, from
+  15 minutes up to six hours. Agents older than this release keep reporting as
+  before, as legacy scans. `patch.scan` audit entries record
+  `refresh_metadata`. Migration 049 adds `agent_patch_scan_state`. Thanks to
+  Kevin-Nexio for the contribution in
+  [#327](https://github.com/openrmm-project/openrmm/pull/327).
+- **Patches > Compliance downloads a patch status report and keeps scan
+  details folded.** **Download report** saves a CSV with each device's patch
+  counts, reboot status and scan freshness, built by the server from the
+  caller's own access (`GET /api/reports/compliance/csv`, `reports.view` or
+  `patches.view`, 10 downloads a minute per account). The last-scan column
+  shows one line per device; a row, or **Expand details** for all rows, opens
+  the full scan provenance. The assistant's `list_patches` now returns the
+  device's reboot status, marked as last known when the device is not reporting.
+- **Patches > Catalog and Compliance are paged.** Thousands of updates or
+  devices are drawn a page at a time (50, 100, 250 or 500 rows, remembered per
+  browser and per table), as Reports is. Each Catalog list (All, Pending,
+  Approved, Declined) and each search starts at its first page. In the
+  Compliance tree a page still holds that many devices, under repeated Client,
+  Site and Department rows; **Scan all** and **Download report** still cover
+  every device, not only the page.
+- **Patches opens devices and filters the Catalog by system.** A hostname in
+  Patches > Compliance opens the device's full panel, as in Devices and Clients
+  & Sites (with `devices.view`). Patches > Catalog has an operating-system
+  filter (Windows, macOS, Linux) that combines with the lists and the search;
+  the list counts follow the chosen system.
+- **Client/Site alert email recipient routing.** Configure alert email
+  recipients per Client or Site with explicit inheritance or replacement,
+  scoped existing-account selection and conflict-safe audited saves. Account
+  email addresses are shown only to editors who also hold `users.manage`. A
+  restricted editor's save keeps the selected accounts outside its access scope,
+  which the editor sees counted apart from selections that can no longer receive
+  alerts. New incidents capture their route for consistent recovery
+  notifications; current recipient rights are still enforced before delivery.
+  Migration 050 preserves automatic behavior for existing incidents. Upgrade all
+  server/worker instances together before configuring routes. Thanks to
+  Kevin-Nexio for the contribution in
+  [#324](https://github.com/openrmm-project/openrmm/pull/324).
+- **Tasks that run on check failure (#350).** A scheduled task can now use
+  the trigger **On check failure** (`schedule_kind` `on_check_failure`)
+  instead of a schedule. It is linked to one or more checks that run on the
+  device. When one of them fails on a device, the task runs on that device,
+  wherever the check applies, with no targets of its own.
+  - It runs once per alert, when the alert opens after the check's failure
+    count. An option on the task, off by default, also runs it on warning.
+  - It does not run for check timeouts, during maintenance windows or alert
+    suppressions, or while a previous run may still be going.
+  - It has its own limits: a cooldown (default 15 minutes) and a maximum
+    number of runs per check and device in 24 hours (default 3). These are
+    separate from the AI autonomy pause switch and circuit breaker.
+  - Server alert rules cannot be linked, and a policy cannot include such a
+    task. **Run now** and targets are refused.
+  - The script gets `RMM_CHECK_ID`, `RMM_CHECK_NAME`, `RMM_CHECK_TYPE`,
+    `RMM_CHECK_STATUS`, a one-line `RMM_CHECK_OUTPUT` (at most 1024
+    characters) and `RMM_ALERT_ID`. CMD scripts and agents before 0.14.0 do
+    not get them.
+  - Each run, a run over the limit and a failure to start appear on the
+    alert's timeline, with a link to the job. They are also audited as
+    `task.check_failure_run` by `scheduler`.
+  - Access follows the linked checks. A restricted user sees the task when one
+    of its checks reaches their scope, and changes it only when every check
+    is theirs to change. Linking needs `checks.view`.
+  - `propose_task` (AI Chat and MCP) can propose one; like every proposal, it
+    stays disabled until a person reviews it. `GET /api/tasks?agent_id=` lists
+    such a task with the devices its checks are on.
+  - Migration 051 adds `task_check_triggers`, `task_check_runs` and the
+    `trigger_*` columns on `tasks`
+    ([#352](https://github.com/openrmm-project/openrmm/pull/352)).
+
+### Changed
+
+- **A scheduled task no longer starts again over its previous run.** On a
+  device where the task's last run is unfinished and may still be running (it
+  was queued or sent less than its timeout, at least 10 minutes, plus 5 minutes
+  ago), the scheduler waits for that run to finish. A task whose timeout is
+  longer than its interval no longer stacks up runs
+  ([#336](https://github.com/openrmm-project/openrmm/pull/336)).
+- **A running job holds back the agent's self-update,** for up to 24 hours, so
+  an update no longer cuts a long job short. Needs the agent update
+  ([#336](https://github.com/openrmm-project/openrmm/pull/336)).
+- **The agent holds at most 4 MiB of a running script's output in memory** per
+  stream; it still reports up to 1 MiB of each. A job that may now run for hours
+  can no longer exhaust the agent's memory with output. Needs the agent update
+  ([#336](https://github.com/openrmm-project/openrmm/pull/336)).
+- **The console runs on React 19** (19.3.1, from 18.3.1). Screens behave as
+  before, except that a job opened from AI Chat, the dashboard or a device's
+  Jobs tab now scrolls into view on the Jobs page, as it was meant to; React 18
+  dropped the reference that scrolled it
+  ([#366](https://github.com/openrmm-project/openrmm/pull/366)).
+- **Dependencies updated.** Go modules: `golang.org/x/crypto` 0.60.0
+  ([#353](https://github.com/openrmm-project/openrmm/pull/353)),
+  `golang.org/x/sys` 0.51.0
+  ([#362](https://github.com/openrmm-project/openrmm/pull/362)),
+  `coreos/go-oidc` 3.22.0, which verifies single sign-on ID tokens
+  ([#355](https://github.com/openrmm-project/openrmm/pull/355)), and the MCP
+  Go SDK 1.9.1 ([#361](https://github.com/openrmm-project/openrmm/pull/361)).
+  Console: the Inter and JetBrains Mono fonts 5.3.1, `esbuild` 0.28.2 and
+  `postcss` 8.5.34, which build it, and `ws` 8.23.1, used only by its tests
+  ([#364](https://github.com/openrmm-project/openrmm/pull/364)).
+
+### Fixed
+
+- **A script parameter's list of values can be typed.** The field rebuilt its
+  text from the parsed list on every keystroke, so a comma or a space vanished
+  as soon as it was typed and a second value could only be pasted. It now keeps
+  what was typed and tidies the list when the field loses focus. Thanks to
+  ryantgrimes for the contribution in
+  [#371](https://github.com/openrmm-project/openrmm/pull/371).
+- **Checks run at their configured interval.** The interval was measured from
+  the arrival of the previous result instead of its dispatch, and the
+  scheduler looks for due checks every 30 seconds, so every check ran about
+  30 seconds late: a 60-second check every 90 seconds, a 5-minute check every
+  5 minutes 30. The interval now runs from one dispatch to the next; an
+  interval that is not a multiple of 30 seconds runs on the first scheduler
+  pass after it ([#374](https://github.com/openrmm-project/openrmm/pull/374)).
+- **Every configuration change is audited.** Creating, editing and deleting
+  checks, scheduled tasks, library scripts, clients and sites, creating and
+  deleting policies, creating departments and changing a device's description
+  or note left no audit entry. Each now records who did it and what it
+  touched: `check.create`, `task.update`, `script.delete`, `client.update`,
+  `policy.create`, `group.create`, `device.update` and so on. An edit lists the
+  fields that changed, never their content. Proposals from AI Chat and MCP
+  (checks, tasks, library scripts, policies, patch policies, script variables,
+  edit proposals and device moves or deletions) are recorded when they are
+  made, as `job.propose` already was for jobs
+  ([#375](https://github.com/openrmm-project/openrmm/pull/375)).
+- **Creating and deleting a user account is audited.** `user.create` records
+  who created the account, its role, how many access scopes it starts with and
+  whether it starts with full fleet access (no scopes). `user.delete` records
+  who removed an account and its username. Role, scope, status, address and
+  two-factor changes were already recorded. The audit log now names account
+  entries by the account name they recorded, so entries about a deleted
+  account no longer show only its ID
+  ([#372](https://github.com/openrmm-project/openrmm/pull/372)).
+- **MCP consumers behind one gateway no longer drain a shared rate limit.** The
+  MCP endpoint allowed a hard-coded 60 requests a minute per client address,
+  applied before authentication. Every consumer behind an aggregating gateway
+  (for example LiteLLM) arrives from the same address, and one proxied tool call
+  costs about three requests (`initialize`, `notifications/initialized`,
+  `tools/call`), so roughly 20 calls a minute across the whole fleet answered
+  `429` and the gateway reported a dropped MCP session. The budget now belongs to
+  the bearer token (`RMM_MCP_RATE_LIMIT`, default 300 a minute), applied after
+  authentication, with a per-address flood net in front of it
+  (`RMM_MCP_IP_RATE_LIMIT`, default 600 a minute). A gateway that carries many
+  consumers can raise the per-address net, ideally with `RMM_MCP_ALLOWED_IPS`
+  set to the gateway's address. Thanks to ryantgrimes for the contribution in
+  [#347](https://github.com/openrmm-project/openrmm/pull/347).
+- **Editing a task that carries its own script no longer empties it.** Saving
+  such a task in the console (an AI proposal, or one created through the API)
+  sent no script and reset its shell to bash. The editor now keeps both and
+  shows the script. An AI-proposed task can no longer be switched on from the
+  editor; that goes through its review, which shows the script in full
+  ([#336](https://github.com/openrmm-project/openrmm/pull/336)).
+- **AI Chat and MCP see the error output of a job the agent stopped.** Output
+  beginning with `[t`, `[f` or `[n`, such as `[timed out after 10m0s]` or
+  `[the agent stopped while this job was running…]`, was taken for cut-off JSON
+  and hidden from the assistant as "incomplete structured data"
+  ([#336](https://github.com/openrmm-project/openrmm/pull/336)).
+- **The theme button's label no longer widens the page on a phone.** The hidden
+  "Light mode"/"Dark mode" label sat centred above the button at the top right,
+  8 pixels past a 375-pixel screen, so the page could scroll sideways; on a
+  desktop it opened above the window and was cut off. It now opens below the
+  button, aligned to its right edge. The phone check in the browser tests now
+  measures the screen's layout width, so an overflow fails it every time instead
+  of only when the page rendered late
+  ([#368](https://github.com/openrmm-project/openrmm/pull/368)).
+
+### Security
+
+- **CI scans images with a Trivy image pinned by digest.** The container scans
+  in CI and in the image workflow ran `aquasec/trivy:0.58.1` by tag, which
+  Dependabot did not track. They now run Trivy 0.77.0, named by tag and digest
+  in `.github/trivy/Dockerfile`, which Dependabot keeps current, and the CI
+  scan reads each image from a saved archive instead of through the Docker
+  socket. The workflow policy check now requires a digest on every image a
+  workflow starts with `docker run`
+  ([#360](https://github.com/openrmm-project/openrmm/pull/360)).
+- **The console's runtime npm packages are audited in CI and release gates.**
+  Their code ships inside the console bundle, which the image scan cannot see
+  into. CI and the release gates now run `npm audit --omit=dev
+  --audit-level=high` on the console and install its packages without running
+  install scripts, as the frontend image build now does too. Dependabot now
+  proposes npm updates for the console and the docs site. `ws`, used only by
+  the console's tests, is updated to 8.23.0
+  ([#360](https://github.com/openrmm-project/openrmm/pull/360)).
+- **Built with Go 1.26.12.** Server, agents, the remote sidecar and the images
+  move from Go 1.26.11. It fixes five issues in `net/http` and
+  `mime/multipart` that govulncheck traced to the server's HTTP handlers and to
+  the agent's and AI client's outbound requests:
+  [GO-2026-7037](https://pkg.go.dev/vuln/GO-2026-7037),
+  [GO-2026-7039](https://pkg.go.dev/vuln/GO-2026-7039),
+  [GO-2026-7049](https://pkg.go.dev/vuln/GO-2026-7049),
+  [GO-2026-7051](https://pkg.go.dev/vuln/GO-2026-7051) and
+  [GO-2026-7052](https://pkg.go.dev/vuln/GO-2026-7052).
+  `golang.org/x/net`, which the agent reaches through `gorilla/websocket`'s
+  proxy support, moves to 0.64.0 with the matching fixes
+  ([#367](https://github.com/openrmm-project/openrmm/pull/367)).
+
+### Upgrade notes
+
+- Database migrations `047` (`job_task_timeout`) to `051`
+  (`check_failure_tasks`) apply automatically when the server starts. `047`
+  checks every row of `jobs` once and builds an index over its unfinished
+  jobs; job writes wait while it runs, as with `045` in 0.13.2.
+- Upgrade every server and worker instance together before configuring alert
+  email routes for a client or site (migration `050`).
+- Update the agents to `0.14.0` (they self-update from `/dl/`). Restart status,
+  patch scan freshness and the isolated APT refresh, the per-job timeout, the
+  check variables of tasks that run on check failure, the self-update hold
+  while a job runs and the output cap need it. Older agents keep working: they
+  report legacy scans, keep the 10-minute job limit and get no check
+  variables. The native remote component's code is unchanged; it is rebuilt
+  with Go 1.26.12.
+- The MCP rate limit is now 300 requests a minute per token
+  (`RMM_MCP_RATE_LIMIT`) behind a net of 600 a minute per address
+  (`RMM_MCP_IP_RATE_LIMIT`), instead of 60 a minute per address. Set them only
+  to change the defaults.
+
+## [0.13.2] - 2026-12-03
+
+### Added
+
+- **Choose how Macs are named.** On some networks a Mac's hostname is a name
+  the network gives it (reported: `imac.localdomain` on a UniFi network), not
+  the name set on the Mac. A new setting, **Users & Settings → Configuration
+  → Devices → macOS device name**, names Macs by the hostname their OS reports
+  (the default, as before) or by the **Computer Name** set on the Mac.
+  Changing it renames every Mac at once. The console keeps one Hostname
+  column, and device search finds a Mac by either name. Opening a Mac in
+  MeshCentral by hostname keeps using the hostname its OS reports. Thanks to
+  ryantgrimes for raising it in
+  [#335](https://github.com/openrmm-project/openrmm/pull/335)
+  ([#340](https://github.com/openrmm-project/openrmm/pull/340)).
+  - Needs the agent update: an older agent does not report the Computer Name,
+    and its Mac keeps its hostname. Migration 046 adds the reported names.
+
+### Security
+
+- **The release's SBOM is made away from the signing keys.** Syft, which
+  writes the SBOM, is a program the release workflow downloads when it runs.
+  It ran in the job that signs the release, where a compromised Syft release
+  could have read the signing keys and requested the job's OIDC token. It now
+  runs in a job of its own, with no secrets and a read-only token. The signing
+  job takes from it only a size-bounded file named `SBOM.spdx.json` that parses
+  as SPDX, takes the binaries by the IDs they were uploaded under (so an
+  artifact replaced under the same name is refused), and publishes via the
+  runner's `gh` CLI instead of a third-party release action. The workflow
+  policy check now keeps all third-party actions out of jobs that hold signing
+  keys ([#344](https://github.com/openrmm-project/openrmm/pull/344)).
+- **MCP server library updated to 1.9.0.** The MCP endpoint is built on the
+  official Go SDK, `modelcontextprotocol/go-sdk`, now 1.9.0: it bounds more
+  peer-controlled input and follows the MCP specification more strictly
+  (standard JSON-RPC error codes). The tools and their answers are unchanged
+  ([#343](https://github.com/openrmm-project/openrmm/pull/343)).
+- **Release workflow: `anchore/sbom-action/download-syft` 0.24.4** (Syft
+  1.57.2), which builds the release's SBOM. The pinned commit matches the
+  upstream `v0.24.4` tag. It runs only in CI
+  ([#342](https://github.com/openrmm-project/openrmm/pull/342)).
+
+### Changed
+
+- **Consistent Hostname headers and device Description in Reports.** The
+  reports and patch compliance tables now label the hostname column the same
+  way as the device list ("Hostname" instead of "Host") in every console
+  language. The software, hardware and agents reports also add a Description
+  column right after the hostname: the text an operator gives a device in its
+  Notes tab, already shown in the device list. Report search and the console's
+  CSV download include it, and the streamed CSV export (`export_inventory`)
+  adds `description` as its last column
+  ([#339](https://github.com/openrmm-project/openrmm/pull/339)).
+
+### Fixed
+
+- **The device inventory's Storage card shows disks, inside its box.** macOS
+  reports every mount, and the card listed them all: the long path of an
+  internal asset volume pushed the text out of the card, device and automount
+  file systems (`devfs`, `autofs`) showed 0 GB with an empty bar, and the
+  system's own APFS volumes (`/System/Volumes/Preboot`, `VM`, `Update`, `Data`)
+  repeated the startup disk's numbers. On a Mac the card now shows the startup
+  disk once, as `/`, and external volumes under `/Volumes`, as Finder does.
+  On Linux, the read-only `squashfs` image of every installed snap
+  (`/snap/<name>/<revision>`) no longer shows as a full disk. With an older
+  agent, the raw JSON view keeps every mount. On every OS, a long mount path
+  ends in an ellipsis (whole on hover), and a volume under 10 GB shows one
+  decimal (`0.5 GB`) instead of `0 GB`. The console filter works with every
+  agent version.
+  - The updated agent no longer reports these mounts at all, in the inventory
+    and in the `disk` device query (AI chat and MCP `query_device`): on a Mac
+    it skips volumes flagged hidden from Finder (`nobrowse`) and under
+    `/System/`, keeping `/`; everywhere it skips `devfs`, `autofs` and
+    `squashfs`, and a mount with no size. It no longer reads the usage of an
+    automount point, which could make the system mount it
+    ([#341](https://github.com/openrmm-project/openrmm/pull/341)).
+- **The scheduler no longer slows down as job history grows.** Every 30
+  seconds it looks up, for each task on each connected device, when the task
+  last ran there. That lookup read every job the task had ever created, on
+  every device, and jobs are kept. Migration 045 adds an index that answers it
+  from one entry (`idx_jobs_task_agent_created`) and drops `idx_jobs_task`,
+  which it replaces. A device's task list uses the same lookup.
+  - Measured on a 3-vCPU lab VM with 6 million jobs: a lookup went from about
+    70 ms to 0.3 ms, and 200 of them from about 10 s to under 20 ms.
+  - Upgrade: the migration builds the index over the `jobs` table once, when
+    the server starts; job writes wait while it runs. It took 5 seconds for 6
+    million jobs (2.2 GB) on that VM. The index takes about 40 bytes per task
+    run ([#337](https://github.com/openrmm-project/openrmm/pull/337)).
+- **The quick start's first-admin step works with the console allow-list.**
+  Step 4 of `deploy/QUICKSTART.md` sent the bootstrap request to the console's
+  name, through Caddy. With `CONSOLE_ALLOWED_RANGES` set to an office range, as
+  step 2 recommends, Caddy refused it with 403. The request comes from the
+  server itself, and Caddy sees the server's own address over IPv4, or the
+  Docker network's gateway over IPv6 and loopback. Step 4 now goes to the
+  console's local port, `127.0.0.1:9443`, which also answers before the
+  certificates are ready. Troubleshooting covers both 403 answers, and step 2
+  asks for the office's IPv6 prefix too
+  ([#338](https://github.com/openrmm-project/openrmm/pull/338)).
+
+### Upgrade notes
+
+- Database migrations `045` (`task_last_run_index`) and `046`
+  (`macos_device_name`) apply automatically when the server starts. `045`
+  builds an index over the `jobs` table once, and job writes wait while it
+  runs: 5 seconds for 6 million jobs on a 3-vCPU VM.
+- Update the agents to `0.13.2` (they self-update from `/dl/`). The Computer
+  Name option and the agent's storage filter need it; the console's Storage
+  fix works with every agent. The native remote component is unchanged.
+
+## [0.13.1] - 2026-11-28
+
+### Added
+
+- **Group devices and patch compliance by client, site, and department.** Both
+  tables offer expandable organization groups (showing departments under sites
+  that use them) and remember the chosen view. Search and filters open matching
+  branches, and bulk scans include every matching device in collapsed groups.
+  The compliance report adds `client_id`, `site_id`, and `group_id` without
+  changing access scope. Thanks to Kevin-Nexio for the contribution in
+  [#320](https://github.com/openrmm-project/openrmm/pull/320).
+
+### Security
+
+- **Recheck queued alert recipients before delivery.** Before each SMTP attempt,
+  verify the current account, address, access, and subscriptions against the
+  device scope and rule recorded when the message was queued. Queue all
+  recipients and consume the pending incident transition in one transaction.
+  Migration 044 adds optional delivery context and keeps old outbox rows.
+  Thanks to Kevin-Nexio for the contribution in
+  [#322](https://github.com/openrmm-project/openrmm/pull/322).
+
+### Fixed
+
+- **Audit log: aligned filters and a two-line detail.**
+  - **Filter bar:**
+    - The Target ID field now lines up with the other filters. Its hint, which
+      sat under the box and lifted it, is now the field's tooltip.
+    - Export CSV stays to the right of Target ID. On a narrow window they move
+      to the next line together, rather than the button dropping under the
+      dates.
+  - **Detail column:** shows two lines. A longer detail gets an "Expand details"
+    button that shows the rest in place. The CSV export still carries every
+    detail in full ([#332](https://github.com/openrmm-project/openrmm/pull/332)).
+- **Console OS labels show the product name instead of Go GOOS.** Devices and
+  reports now display `macOS`, `Windows`, and `Linux` rather than raw `darwin`
+  or lowercase identifiers. Thanks to ryantgrimes for the contribution in
+  [#329](https://github.com/openrmm-project/openrmm/pull/329).
+- **English placeholder and button in the macOS native chat window.** The
+  in-session chat window on macOS now uses `"Type a message…"` and `"Send"`,
+  matching Windows and Linux. Thanks to ryantgrimes for the contribution in
+  [#331](https://github.com/openrmm-project/openrmm/pull/331).
 - **A refused database password now says what usually causes it.** When
   PostgreSQL refuses the server's password (SQLSTATE 28P01), the server log
   adds that the bundled postgres container sets the password only when it

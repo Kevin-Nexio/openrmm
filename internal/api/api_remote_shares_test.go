@@ -386,6 +386,32 @@ func TestRemoteShareLifecycle(t *testing.T) {
 		t.Error("coming back is not marked in the audit log")
 	}
 
+	// A guest leaves at once with a technician who signs out.
+	for _, v := range srv.presence.ForUser(agent.ID, tech.ID, "native") {
+		srv.presence.Remove(agent.ID, v.SessionID)
+	}
+	login := auth.Hash(auth.NewToken())
+	must(st.CreateSession(ctx, tech.ID, login, time.Now().Add(time.Hour)))
+	left := create(map[string]any{"mode": "view", "minutes": 60})
+	rec = call(http.MethodPost, "/api/guest/join", "", map[string]any{"token": left.Token, "code": left.Code, "name": "Left"})
+	must(json.Unmarshal(rec.Body.Bytes(), &joined))
+	srv.presence.Join(remote.Viewer{SessionID: "tech-tab-4", AgentID: agent.ID, User: tech.ID, Kind: "native", Login: login})
+	if rec := call(http.MethodPost, "/api/remote-shares/"+left.Share.ID+"/accept", asTech, nil); rec.Code != http.StatusOK {
+		t.Fatalf("accept: %d %s", rec.Code, rec.Body)
+	}
+	if rec := call(http.MethodPost, "/api/guest/session", "Guest "+joined.Credential, nil); rec.Code != http.StatusCreated {
+		t.Fatalf("guest session: %d %s", rec.Code, rec.Body)
+	}
+	<-agentFrames
+	if !srv.guests.connected(left.Share.ID) {
+		t.Fatal("the guest has no session to lose")
+	}
+	must(st.DeleteSession(ctx, login))
+	srv.endRemoteWithoutAccess(login)
+	if srv.guests.connected(left.Share.ID) {
+		t.Fatal("the guest stayed on the device after their technician signed out")
+	}
+
 	// A guest whose technician is disabled loses the screen within one sweep,
 	// and a guest cannot ask for session after session.
 	swept := create(map[string]any{"mode": "view", "minutes": 60})

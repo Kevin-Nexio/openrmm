@@ -95,23 +95,26 @@ func listOrg(ctx context.Context, tc ToolContext) (any, error) {
 		return nil, err
 	}
 	type dept struct {
-		ID   string `json:"id"`
-		Name string `json:"name"`
+		ID                     string `json:"id"`
+		Name                   string `json:"name"`
+		RemoteApprovalRequired *bool  `json:"remote_approval_required,omitempty"`
 	}
 	type site struct {
-		ID          string `json:"id"`
-		Name        string `json:"name"`
-		Departments []dept `json:"departments"`
+		ID                     string `json:"id"`
+		Name                   string `json:"name"`
+		RemoteApprovalRequired *bool  `json:"remote_approval_required,omitempty"`
+		Departments            []dept `json:"departments"`
 	}
 	type client struct {
-		ID    string `json:"id"`
-		Name  string `json:"name"`
-		Sites []site `json:"sites"`
+		ID                     string `json:"id"`
+		Name                   string `json:"name"`
+		RemoteApprovalRequired *bool  `json:"remote_approval_required,omitempty"`
+		Sites                  []site `json:"sites"`
 	}
 	bySite := map[string][]dept{}
 	for _, g := range groups {
 		if g.SiteID != nil {
-			bySite[*g.SiteID] = append(bySite[*g.SiteID], dept{g.ID, g.Name})
+			bySite[*g.SiteID] = append(bySite[*g.SiteID], dept{g.ID, g.Name, g.RemoteApprovalRequired})
 		}
 	}
 	byClient := map[string][]site{}
@@ -120,7 +123,7 @@ func listOrg(ctx context.Context, tc ToolContext) (any, error) {
 		if d == nil {
 			d = []dept{}
 		}
-		byClient[s.ClientID] = append(byClient[s.ClientID], site{s.ID, s.Name, d})
+		byClient[s.ClientID] = append(byClient[s.ClientID], site{s.ID, s.Name, s.RemoteApprovalRequired, d})
 	}
 	out := make([]client, 0, len(clients))
 	for _, c := range clients {
@@ -128,7 +131,7 @@ func listOrg(ctx context.Context, tc ToolContext) (any, error) {
 		if ss == nil {
 			ss = []site{}
 		}
-		out = append(out, client{c.ID, c.Name, ss})
+		out = append(out, client{c.ID, c.Name, c.RemoteApprovalRequired, ss})
 	}
 	return map[string]any{"clients": out}, nil
 }
@@ -231,6 +234,7 @@ func proposeMoveDevices(ctx context.Context, tc ToolContext, args json.RawMessag
 	if err != nil {
 		return nil, err
 	}
+	auditDeviceOperation(ctx, tc, op)
 	return deviceOpResult(op), nil
 }
 
@@ -253,7 +257,17 @@ func proposeDeleteDevices(ctx context.Context, tc ToolContext, args json.RawMess
 	if err != nil {
 		return nil, err
 	}
+	auditDeviceOperation(ctx, tc, op)
 	return deviceOpResult(op), nil
+}
+
+// auditDeviceOperation records a proposed move or deletion of devices.
+func auditDeviceOperation(ctx context.Context, tc ToolContext, op *models.DeviceOperation) {
+	detail := map[string]any{"operation": op.Kind, "devices": len(op.AgentIDs)}
+	if op.SiteID != nil {
+		detail["site_id"] = *op.SiteID
+	}
+	tc.auditProposal(ctx, tc.Store, "device_operation.propose", op.ID, detail)
 }
 
 func deviceOpResult(op *models.DeviceOperation) map[string]any {

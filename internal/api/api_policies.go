@@ -13,6 +13,11 @@ import (
 )
 
 func (s *Server) listPolicies(w http.ResponseWriter, r *http.Request) {
+	p, errMsg := parseListQuery(r, 0)
+	if errMsg != "" {
+		writeErr(w, http.StatusBadRequest, errMsg)
+		return
+	}
 	var policies []models.Policy
 	var err error
 	if uid := s.scopeUserID(r); uid != "" {
@@ -24,7 +29,22 @@ func (s *Server) listPolicies(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"policies": policies})
+	if p.Q != "" {
+		matched := policies[:0]
+		for _, pol := range policies {
+			if anyContainsFold(p.Q, pol.Name, pol.Description, pol.ProposedBy) {
+				matched = append(matched, pol)
+			}
+		}
+		policies = matched
+	}
+	policies, total := slicePage(policies, p.Limit, p.Offset)
+	resp := map[string]any{"policies": policies, "total": total}
+	if p.HasPagination {
+		resp["limit"] = p.Limit
+		resp["offset"] = p.Offset
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) createPolicy(w http.ResponseWriter, r *http.Request) {
@@ -45,6 +65,7 @@ func (s *Server) createPolicy(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.auditConfig(r, "policy.create", p.ID, map[string]any{"name": p.Name})
 	writeJSON(w, http.StatusCreated, p)
 }
 
@@ -86,10 +107,15 @@ func (s *Server) deletePolicy(w http.ResponseWriter, r *http.Request) {
 	if !s.requirePolicy(w, r, id, true) {
 		return
 	}
+	detail := map[string]any{}
+	if p, err := s.store.GetPolicy(r.Context(), id); err == nil {
+		detail["name"] = p.Name
+	}
 	if err := s.store.DeletePolicy(r.Context(), id); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.auditConfig(r, "policy.delete", id, detail)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
@@ -175,10 +201,10 @@ func (s *Server) reviewPolicy(w http.ResponseWriter, r *http.Request) {
 	// with a section left out cannot seal what was not shown, so it carries no
 	// fingerprint and cannot be used to activate.
 	if !hasPermission(r, models.PermTasksView) {
-		review.Tasks, review.Fingerprint = []models.Task{}, ""
+		review.Tasks, review.CheckFailureTasks, review.Fingerprint = []models.Task{}, []models.Task{}, ""
 	}
 	if !hasPermission(r, models.PermChecksView) {
-		review.Checks, review.Fingerprint = []models.Check{}, ""
+		review.Checks, review.CheckFailureTasks, review.Fingerprint = []models.Check{}, []models.Task{}, ""
 	}
 	// A restricted principal sees the scopes it controls, as the assignment
 	// listing shows them, never the other clients the policy reaches. It cannot
@@ -191,13 +217,10 @@ func (s *Server) reviewPolicy(w http.ResponseWriter, r *http.Request) {
 		if review.Assignments == nil {
 			review.Assignments = []models.PolicyAssignment{}
 		}
-		visible := review.Exclusions[:0]
-		for _, e := range review.Exclusions {
-			if s.agentAllowed(r, e.AgentID) {
-				visible = append(visible, e)
-			}
+		if review.Exclusions, err = s.visibleExclusions(r, review.Exclusions); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
 		}
-		review.Exclusions = visible
 		// A check or task the policy shares names the other policies and
 		// devices it is attached to: only those this principal may see.
 		for i := range review.Tasks {
@@ -206,6 +229,23 @@ func (s *Server) reviewPolicy(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		visibleCF := review.CheckFailureTasks[:0]
+		for i := range review.CheckFailureTasks {
+			ok, _, err := s.taskAccess(r, &review.CheckFailureTasks[i])
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			if !ok {
+				continue
+			}
+			if err := s.redactTask(r, &review.CheckFailureTasks[i]); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			visibleCF = append(visibleCF, review.CheckFailureTasks[i])
+		}
+		review.CheckFailureTasks = visibleCF
 		for i := range review.Checks {
 			if err := s.redactCheck(r, &review.Checks[i]); err != nil {
 				writeErr(w, http.StatusInternalServerError, err.Error())

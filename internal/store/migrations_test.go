@@ -350,13 +350,36 @@ func assertCurrentMigrationState(t *testing.T, st *Store) {
 	}
 	assertColumnExists(t, st, "jobs", "task_id")
 	assertColumnExists(t, st, "users", "totp_pending_secret")
-	var taskIndex *string
-	if err := st.pool.QueryRow(ctx, `SELECT to_regclass('idx_jobs_task')::text`).Scan(&taskIndex); err != nil {
-		t.Fatalf("check idx_jobs_task: %v", err)
+	// Migration 045 replaced idx_jobs_task with idx_jobs_task_agent_created,
+	// whose leading column serves the same lookups.
+	var taskIndex, oldTaskIndex *string
+	if err := st.pool.QueryRow(ctx, `SELECT to_regclass('idx_jobs_task_agent_created')::text, to_regclass('idx_jobs_task')::text`).Scan(&taskIndex, &oldTaskIndex); err != nil {
+		t.Fatalf("check the task indexes on jobs: %v", err)
 	}
 	if taskIndex == nil {
-		t.Fatal("idx_jobs_task was not created")
+		t.Fatal("idx_jobs_task_agent_created was not created")
 	}
+	if oldTaskIndex != nil {
+		t.Fatal("idx_jobs_task is still there after migration 045")
+	}
+	// Tasks that run on check failure (#350).
+	assertColumnExists(t, st, "tasks", "trigger_cooldown_sec")
+	assertColumnExists(t, st, "jobs", "requires_check_vars")
+	assertColumnExists(t, st, "check_states", "last_timed_out")
+	var triggers, runs *string
+	if err := st.pool.QueryRow(ctx, `SELECT to_regclass('task_check_triggers')::text, to_regclass('task_check_runs')::text`).Scan(&triggers, &runs); err != nil {
+		t.Fatalf("check the check-failure task tables: %v", err)
+	}
+	if triggers == nil || runs == nil {
+		t.Fatal("the check-failure task tables were not created")
+	}
+	// Hierarchical remote access approval policy & consent tracking (#370).
+	assertColumnExists(t, st, "clients", "remote_approval_required")
+	assertColumnExists(t, st, "sites", "remote_approval_required")
+	assertColumnExists(t, st, "device_groups", "remote_approval_required")
+	assertColumnExists(t, st, "agents", "remote_approval_required")
+	assertColumnExists(t, st, "remote_sessions", "require_approval")
+	assertColumnExists(t, st, "remote_sessions", "consent_decision")
 }
 
 func assertColumnExists(t *testing.T, st *Store, table, column string) {

@@ -167,6 +167,15 @@ type Config struct {
 	// queries on navigation), so this needs headroom. Default 600.
 	APIRateLimit int
 
+	// MCPRateLimit is the per-token request budget per minute for the MCP door.
+	// This is the budget that matters: consumers behind an aggregating gateway
+	// share one source address, so an IP-keyed limit is shared fate. Default 300.
+	MCPRateLimit int
+
+	// MCPIPRateLimit is the per-source-address safety net applied to the MCP
+	// door before authentication. Default 600, like RMM_API_RATE_LIMIT.
+	MCPIPRateLimit int
+
 	// MetricsToken guards the Prometheus /metrics endpoint. When empty (default)
 	// the endpoint is disabled; when set, scrapers must send it as a bearer token.
 	MetricsToken string
@@ -187,10 +196,13 @@ type Config struct {
 	CheckResultRetentionDays  int
 	NotificationRetentionDays int
 	// AuditRetentionDays bounds only the MACHINE-written audit entries
-	// (job.automated, job.result). Everything a person did is kept regardless of
-	// age — that record is the reason the log exists, and it is small. 0 keeps
-	// even the machine entries forever.
+	// (job.automated, job.result, task.check_failure_run). Everything a person
+	// did is kept regardless of age — that record is the reason the log
+	// exists, and it is small. 0 keeps even the machine entries forever.
 	AuditRetentionDays int
+	// DeviceHistoryRetentionDays bounds device_events: what each device's
+	// History tab keeps of its own (docs/29-device-history.md).
+	DeviceHistoryRetentionDays int
 
 	// Sign in through an external identity provider (OpenID Connect). Off by
 	// default: a console that suddenly accepts a third party's word about who
@@ -372,12 +384,15 @@ func Load() (*Config, error) {
 		CORSOrigins:                splitCSV(env("RMM_CORS_ORIGINS", "*")),
 		SettingsEncryptionKey:      settingsKey,
 		APIRateLimit:               envInt("RMM_API_RATE_LIMIT", 600),
+		MCPRateLimit:               envInt("RMM_MCP_RATE_LIMIT", 300),
+		MCPIPRateLimit:             envInt("RMM_MCP_IP_RATE_LIMIT", 600),
 		MetricsToken:               os.Getenv("RMM_METRICS_TOKEN"),
 		SupportEndpoint:            env("RMM_SUPPORT_ENDPOINT", "https://openrmm.io/api/support/usage"),
 		AlertRetentionDays:         envInt("RMM_ALERT_RETENTION_DAYS", 90),
 		CheckResultRetentionDays:   envInt("RMM_CHECK_RESULT_RETENTION_DAYS", 90),
 		NotificationRetentionDays:  envInt("RMM_NOTIFICATION_RETENTION_DAYS", 90),
 		AuditRetentionDays:         envInt("RMM_AUDIT_RETENTION_DAYS", 90),
+		DeviceHistoryRetentionDays: envInt("RMM_DEVICE_HISTORY_RETENTION_DAYS", 365),
 
 		OIDCEnabled:       os.Getenv("RMM_OIDC_ENABLED") == "true",
 		OIDCIssuer:        strings.TrimRight(os.Getenv("RMM_OIDC_ISSUER"), "/"),
@@ -408,6 +423,11 @@ func Load() (*Config, error) {
 	}
 	if len(c.AdminToken) < 32 {
 		return nil, fmt.Errorf("RMM_ADMIN_TOKEN is too weak: use at least 32 characters (e.g. `openssl rand -hex 32`)")
+	}
+	// The value .env.example carries is long enough to pass the check above, and
+	// it is public: whoever knows it is an administrator of a server that kept it.
+	if strings.HasPrefix(strings.ToLower(c.AdminToken), "change-me") {
+		return nil, fmt.Errorf("RMM_ADMIN_TOKEN still has the public example value: replace it with a generated one (e.g. `openssl rand -hex 32`)")
 	}
 	if os.Getenv("RMM_REQUIRE_SETTINGS_ENCRYPTION_KEY") == "true" && len(c.SettingsEncryptionKey) < 32 {
 		return nil, fmt.Errorf("RMM_SETTINGS_ENCRYPTION_KEY is required and must contain at least 32 characters")

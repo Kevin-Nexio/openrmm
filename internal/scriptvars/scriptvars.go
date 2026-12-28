@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/p1ngu/rmm/internal/config"
 	"github.com/p1ngu/rmm/internal/secretcrypto"
@@ -46,6 +47,85 @@ const (
 	BuiltinSiteID        = "RMM_SITE_ID"
 	BuiltinSiteName      = "RMM_SITE_NAME"
 )
+
+// A task that runs on check failure also gets the check that started it, as
+// it was then. The output is the device's own text: CheckContext keeps it to
+// one line of MaxCheckOutputVar characters.
+const (
+	BuiltinCheckID     = "RMM_CHECK_ID"
+	BuiltinCheckName   = "RMM_CHECK_NAME"
+	BuiltinCheckType   = "RMM_CHECK_TYPE"
+	BuiltinCheckStatus = "RMM_CHECK_STATUS"
+	BuiltinCheckOutput = "RMM_CHECK_OUTPUT"
+	BuiltinAlertID     = "RMM_ALERT_ID"
+
+	MaxCheckOutputVar = 1024
+	maxCheckNameVar   = 256
+
+	// MaxTotalVariables bounds the combined environment map sent to an agent:
+	// up to 32 user variables plus 6 device built-ins and 6 check built-ins.
+	MaxTotalVariables = 44
+)
+
+// IsBuiltin reports whether name is a server-supplied RMM_* built-in variable
+// (device context or check-failure context).
+func IsBuiltin(name string) bool {
+	switch name {
+	case BuiltinAgentID, BuiltinAgentHostname, BuiltinClientID, BuiltinClientName, BuiltinSiteID, BuiltinSiteName,
+		BuiltinCheckID, BuiltinCheckName, BuiltinCheckType, BuiltinCheckStatus, BuiltinCheckOutput, BuiltinAlertID:
+		return true
+	default:
+		return false
+	}
+}
+
+// CheckRun is the check that started a task, for CheckBuiltins.
+type CheckRun struct {
+	CheckID, CheckName, CheckType, CheckStatus, CheckOutput, AlertID string
+}
+
+// CheckBuiltins returns the RMM_CHECK_* variables of a run, each one line.
+func CheckBuiltins(r CheckRun) map[string]string {
+	return map[string]string{
+		BuiltinCheckID:     OneLine(r.CheckID, 64),
+		BuiltinCheckName:   OneLine(r.CheckName, maxCheckNameVar),
+		BuiltinCheckType:   OneLine(r.CheckType, 64),
+		BuiltinCheckStatus: OneLine(r.CheckStatus, 32),
+		BuiltinCheckOutput: OneLine(r.CheckOutput, MaxCheckOutputVar),
+		BuiltinAlertID:     OneLine(r.AlertID, 64),
+	}
+}
+
+// OneLine makes text a device reported safe to carry as one variable value:
+// valid UTF-8, every control, invisible formatting and line or paragraph
+// separator character a space, runs of white space one space, trimmed, and at
+// most max characters. ValidValue refuses NUL and line breaks; this never
+// leaves one.
+func OneLine(text string, max int) string {
+	text = strings.ToValidUTF8(text, "")
+	var b strings.Builder
+	n, space := 0, false
+	for _, r := range text {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) || unicode.IsSpace(r) {
+			space = b.Len() > 0
+			continue
+		}
+		if space {
+			if n+1 >= max {
+				break
+			}
+			b.WriteByte(' ')
+			n++
+			space = false
+		}
+		if n >= max {
+			break
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return b.String()
+}
 
 var userName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 

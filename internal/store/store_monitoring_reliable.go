@@ -157,11 +157,14 @@ func (s *Store) ExpireCheckExecutions(ctx context.Context, now time.Time, limit 
 	return out, rows.Err()
 }
 
+const checkStateCols = `check_id, agent_id, status, consecutive_failures, consecutive_successes,
+	last_value, last_output, last_result_at, last_dispatch_at, reconciled_at, last_timed_out, updated_at`
+
 func scanCheckState(row pgx.Row) (*models.CheckState, error) {
 	var st models.CheckState
 	err := row.Scan(&st.CheckID, &st.AgentID, &st.Status,
 		&st.ConsecutiveFailures, &st.ConsecutiveSuccesses, &st.LastValue,
-		&st.LastOutput, &st.LastResultAt, &st.LastDispatchAt, &st.ReconciledAt, &st.UpdatedAt)
+		&st.LastOutput, &st.LastResultAt, &st.LastDispatchAt, &st.ReconciledAt, &st.LastTimedOut, &st.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -173,20 +176,24 @@ func scanCheckState(row pgx.Row) (*models.CheckState, error) {
 
 func (s *Store) GetCheckState(ctx context.Context, checkID, agentID string) (*models.CheckState, error) {
 	return scanCheckState(s.pool.QueryRow(ctx, `
-		SELECT check_id, agent_id, status, consecutive_failures, consecutive_successes,
-		       last_value, last_output, last_result_at, last_dispatch_at, reconciled_at, updated_at
+		SELECT `+checkStateCols+`
 		FROM check_states WHERE check_id=$1 AND agent_id=$2`, checkID, agentID))
 }
 
-// LastCheckActivity is the scheduler cadence anchor. Dispatch time is included
-// so a timeout on a five-minute check does not cause an immediate extra run
-// merely because no result row was produced.
+// LastCheckActivity is the scheduler cadence anchor: the last dispatch, so the
+// interval runs from one dispatch to the next. The result's arrival time is
+// not used, because it is always a little later than its dispatch and would
+// push every run to the following scheduler tick (a 60-second check ran every
+// 90 seconds). A dispatch that timed out still counts, so a timeout does not
+// cause an immediate extra run. Results recorded before check executions
+// existed have no dispatch, so their time is the anchor only when there is
+// none.
 func (s *Store) LastCheckActivity(ctx context.Context, checkID, agentID string) (time.Time, error) {
 	var at *time.Time
-	err := s.pool.QueryRow(ctx, `SELECT GREATEST(
-		(SELECT max(ran_at) FROM check_results WHERE check_id=$1 AND agent_id=$2),
+	err := s.pool.QueryRow(ctx, `SELECT COALESCE(
 		(SELECT max(dispatched_at) FROM check_executions
-		 WHERE check_id=$1 AND agent_id=$2 AND status<>'canceled')
+		 WHERE check_id=$1 AND agent_id=$2 AND status<>'canceled'),
+		(SELECT max(ran_at) FROM check_results WHERE check_id=$1 AND agent_id=$2)
 	)`, checkID, agentID).Scan(&at)
 	if err != nil || at == nil {
 		return time.Time{}, err
@@ -223,8 +230,7 @@ func (s *Store) RecordCheckResult(ctx context.Context, r *models.CheckResult) (*
 		dispatchedAt = &dispatched
 		if status == models.CheckExecutionCompleted || status == models.CheckExecutionCanceled {
 			st, stateErr := scanCheckState(tx.QueryRow(ctx, `
-				SELECT check_id, agent_id, status, consecutive_failures, consecutive_successes,
-				       last_value, last_output, last_result_at, last_dispatch_at, reconciled_at, updated_at
+				SELECT `+checkStateCols+`
 				FROM check_states WHERE check_id=$1 AND agent_id=$2`, r.CheckID, r.AgentID))
 			if stateErr != nil && !errors.Is(stateErr, ErrNotFound) {
 				return nil, "", stateErr
@@ -260,8 +266,7 @@ func (s *Store) RecordCheckResult(ctx context.Context, r *models.CheckResult) (*
 		RETURNING ran_at`, r.ID, r.CheckID, r.AgentID, r.ExecutionID, r.Status, r.Value, r.Output).Scan(&ranAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		st, stateErr := scanCheckState(tx.QueryRow(ctx, `
-			SELECT check_id, agent_id, status, consecutive_failures, consecutive_successes,
-			       last_value, last_output, last_result_at, last_dispatch_at, reconciled_at, updated_at
+			SELECT `+checkStateCols+`
 			FROM check_states WHERE check_id=$1 AND agent_id=$2`, r.CheckID, r.AgentID))
 		if stateErr != nil {
 			return nil, "", stateErr
@@ -291,8 +296,7 @@ func (s *Store) RecordCheckResult(ctx context.Context, r *models.CheckResult) (*
 		}
 		if lastDispatch != nil && lastDispatch.After(*dispatchedAt) {
 			st, stateErr := scanCheckState(tx.QueryRow(ctx, `
-				SELECT check_id, agent_id, status, consecutive_failures, consecutive_successes,
-				       last_value, last_output, last_result_at, last_dispatch_at, reconciled_at, updated_at
+				SELECT `+checkStateCols+`
 				FROM check_states WHERE check_id=$1 AND agent_id=$2`, r.CheckID, r.AgentID))
 			if stateErr != nil {
 				return nil, "", stateErr
@@ -332,8 +336,7 @@ func (s *Store) RecordCheckResult(ctx context.Context, r *models.CheckResult) (*
 	// A late success still counts: the check did pass.
 	if timeoutEffect == models.TimeoutEffectIgnored && r.Status != models.CheckPassing {
 		st, stateErr := scanCheckState(tx.QueryRow(ctx, `
-			SELECT check_id, agent_id, status, consecutive_failures, consecutive_successes,
-			       last_value, last_output, last_result_at, last_dispatch_at, reconciled_at, updated_at
+			SELECT `+checkStateCols+`
 			FROM check_states WHERE check_id=$1 AND agent_id=$2`, r.CheckID, r.AgentID))
 		if errors.Is(stateErr, ErrNotFound) {
 			st = &models.CheckState{CheckID: r.CheckID, AgentID: r.AgentID, Status: models.CheckUnknown}
@@ -355,15 +358,16 @@ func (s *Store) RecordCheckResult(ctx context.Context, r *models.CheckResult) (*
 		(r.Status == models.CheckWarning || r.Status == models.CheckFailing) {
 		failureUpdate = `check_states.consecutive_failures`
 	}
+	lastTimedOut := (r.TimedOut || timeoutEffect == models.TimeoutEffectCounted) && r.Status != models.CheckPassing
 	st, err := scanCheckState(tx.QueryRow(ctx, `
 		INSERT INTO check_states (
 			check_id, agent_id, status, consecutive_failures, consecutive_successes,
-			last_value, last_output, last_result_at, updated_at
+			last_value, last_output, last_result_at, last_timed_out, updated_at
 		) VALUES (
 			$1,$2,$3,
 			CASE WHEN $3 IN ('warning','failing') THEN 1 ELSE 0 END,
 			CASE WHEN $3='passing' THEN 1 ELSE 0 END,
-			$4,$5,$6,$6
+			$4,$5,$6,$7,$6
 		)
 		ON CONFLICT (check_id, agent_id) DO UPDATE SET
 			status=EXCLUDED.status,
@@ -374,11 +378,11 @@ func (s *Store) RecordCheckResult(ctx context.Context, r *models.CheckResult) (*
 			last_value=EXCLUDED.last_value,
 			last_output=EXCLUDED.last_output,
 			last_result_at=EXCLUDED.last_result_at,
+			last_timed_out=EXCLUDED.last_timed_out,
 			reconciled_at=NULL,
 			updated_at=EXCLUDED.updated_at
-		RETURNING check_id, agent_id, status, consecutive_failures, consecutive_successes,
-		          last_value, last_output, last_result_at, last_dispatch_at, reconciled_at, updated_at`,
-		r.CheckID, r.AgentID, r.Status, r.Value, r.Output, ranAt))
+		RETURNING `+checkStateCols,
+		r.CheckID, r.AgentID, r.Status, r.Value, r.Output, ranAt, lastTimedOut))
 	if err != nil {
 		return nil, "", err
 	}
@@ -407,8 +411,7 @@ func (s *Store) RecordCheckTimeout(ctx context.Context, e *models.CheckExecution
 	}
 	if executionStatus != models.CheckExecutionTimedOut {
 		st, err := scanCheckState(tx.QueryRow(ctx, `
-			SELECT check_id, agent_id, status, consecutive_failures, consecutive_successes,
-			       last_value, last_output, last_result_at, last_dispatch_at, reconciled_at, updated_at
+			SELECT `+checkStateCols+`
 			FROM check_states WHERE check_id=$1 AND agent_id=$2`, e.CheckID, e.AgentID))
 		if err != nil {
 			return nil, false, err
@@ -426,8 +429,7 @@ func (s *Store) RecordCheckTimeout(ctx context.Context, e *models.CheckExecution
 	}
 	if lastDispatch != nil && lastDispatch.After(e.DispatchedAt) {
 		st, err := scanCheckState(tx.QueryRow(ctx, `
-			SELECT check_id, agent_id, status, consecutive_failures, consecutive_successes,
-			       last_value, last_output, last_result_at, last_dispatch_at, reconciled_at, updated_at
+			SELECT `+checkStateCols+`
 			FROM check_states WHERE check_id=$1 AND agent_id=$2`, e.CheckID, e.AgentID))
 		if err != nil {
 			return nil, false, err
@@ -449,8 +451,7 @@ func (s *Store) RecordCheckTimeout(ctx context.Context, e *models.CheckExecution
 			return nil, false, err
 		}
 		st, err := scanCheckState(tx.QueryRow(ctx, `
-			SELECT check_id, agent_id, status, consecutive_failures, consecutive_successes,
-			       last_value, last_output, last_result_at, last_dispatch_at, reconciled_at, updated_at
+			SELECT `+checkStateCols+`
 			FROM check_states WHERE check_id=$1 AND agent_id=$2`, e.CheckID, e.AgentID))
 		if errors.Is(err, ErrNotFound) {
 			st = &models.CheckState{CheckID: e.CheckID, AgentID: e.AgentID, Status: models.CheckUnknown}
@@ -466,18 +467,18 @@ func (s *Store) RecordCheckTimeout(ctx context.Context, e *models.CheckExecution
 	st, err := scanCheckState(tx.QueryRow(ctx, `
 		INSERT INTO check_states (
 			check_id, agent_id, status, consecutive_failures, consecutive_successes,
-			last_output, last_result_at, last_dispatch_at, updated_at
-		) VALUES ($1,$2,'failing',1,0,$3,$4,$5,$4)
+			last_output, last_result_at, last_dispatch_at, last_timed_out, updated_at
+		) VALUES ($1,$2,'failing',1,0,$3,$4,$5,true,$4)
 		ON CONFLICT (check_id, agent_id) DO UPDATE SET
 			status='failing',
 			consecutive_failures=check_states.consecutive_failures + 1,
 			consecutive_successes=0,
 			last_output=EXCLUDED.last_output,
 			last_result_at=EXCLUDED.last_result_at,
+			last_timed_out=true,
 			reconciled_at=NULL,
 			updated_at=EXCLUDED.updated_at
-		RETURNING check_id, agent_id, status, consecutive_failures, consecutive_successes,
-		          last_value, last_output, last_result_at, last_dispatch_at, reconciled_at, updated_at`,
+		RETURNING `+checkStateCols,
 		e.CheckID, e.AgentID, output, now, e.DispatchedAt))
 	if err != nil {
 		return nil, false, err
@@ -499,13 +500,12 @@ func (s *Store) MarkCheckUnknown(ctx context.Context, checkID, agentID, output s
 	return scanCheckState(s.pool.QueryRow(ctx, `
 		INSERT INTO check_states (
 			check_id, agent_id, status, consecutive_failures, consecutive_successes,
-			last_output, updated_at
-		) VALUES ($1,$2,'unknown',0,0,$3,$4)
+			last_output, last_timed_out, updated_at
+		) VALUES ($1,$2,'unknown',0,0,$3,false,$4)
 		ON CONFLICT (check_id, agent_id) DO UPDATE SET
 			status='unknown', consecutive_failures=0, consecutive_successes=0,
-			last_output=EXCLUDED.last_output, reconciled_at=NULL, updated_at=EXCLUDED.updated_at
-		RETURNING check_id, agent_id, status, consecutive_failures, consecutive_successes,
-		          last_value, last_output, last_result_at, last_dispatch_at, reconciled_at, updated_at`,
+			last_output=EXCLUDED.last_output, last_timed_out=false, reconciled_at=NULL, updated_at=EXCLUDED.updated_at
+		RETURNING `+checkStateCols,
 		checkID, agentID, output, at))
 }
 
@@ -513,9 +513,7 @@ func (s *Store) ListUnreconciledCheckStates(ctx context.Context, limit int) ([]m
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.pool.Query(ctx, `SELECT check_id, agent_id, status,
-		consecutive_failures, consecutive_successes, last_value, last_output,
-		last_result_at, last_dispatch_at, reconciled_at, updated_at
+	rows, err := s.pool.Query(ctx, `SELECT `+checkStateCols+`
 		FROM check_states
 		WHERE reconciled_at IS NULL OR reconciled_at < updated_at
 		ORDER BY updated_at, check_id, agent_id LIMIT $1`, limit)

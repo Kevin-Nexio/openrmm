@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
 import { transformSync } from 'esbuild';
+import { scopeGlobals } from './scope-tree-helpers.mjs';
 
 // Exercise the real JSX and event handlers without starting a server/browser.
 // Database-backed router E2E tests complement these console user flows in CI.
@@ -17,6 +18,7 @@ function harness(extra = {}) {
   const states = [], effects = [], refs = [];
   let cursor = 0;
   const sandbox = {
+    ...scopeGlobals(),
     React: { createElement(type, props, ...children) {
       if (typeof type === 'function') return type({ ...props, children });
       return { type, props: props || {}, children };
@@ -265,7 +267,7 @@ test('moving an existing check requires saving the new targets before turning on
     policies: [{ id: 'site-policy', name: 'Site policy' }],
   };
   let tree = ui.render('CheckEditor', props);
-  ui.find(tree, (n) => n.type === 'Combobox')[0].props.onChange('pol:site-policy');
+  ui.find(tree, (n) => n.type === 'Combobox')[0].props.onChange('site-policy');
   tree = ui.render('CheckEditor', props);
   ui.find(tree, (n) => n.type === 'button' && n.props['aria-label'] === 'action.remove: TEST-PC')[0].props.onClick();
   tree = ui.render('CheckEditor', props);

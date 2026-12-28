@@ -77,6 +77,13 @@ type Service struct {
 	cfg      *config.Config
 }
 
+// checkRunStore is implemented by the PostgreSQL store, for tasks that run on
+// check failure.
+type checkRunStore interface {
+	CreateJobForCheckRun(ctx context.Context, j *models.Job, runID string) (*models.Job, error)
+	CheckRunForJob(ctx context.Context, jobID string) (*models.TaskCheckRun, error)
+}
+
 // scriptVariableStore is implemented by the PostgreSQL store. Fakes used by
 // unit tests are not, and then a job carries no variables.
 type scriptVariableStore interface {
@@ -178,11 +185,18 @@ func (s *Service) ProposeQuery(ctx context.Context, agentID string, req protocol
 	return s.store.GetJob(ctx, j.ID)
 }
 
+func resolveJobTimeout(timeoutSec []int) (int, error) {
+	if len(timeoutSec) == 0 {
+		return models.DefaultJobTimeoutSec, nil
+	}
+	return models.NormalizeJobTimeout(timeoutSec[0])
+}
+
 // ProposeScriptWithParams creates an approval-gated run of a library script
 // with declared parameters: what the AI does with a released script when its
 // role may not run releases on its own.
-func (s *Service) ProposeScriptWithParams(ctx context.Context, agentID string, sc *models.Script, params map[string]string, description, createdBy string) (*models.Job, error) {
-	return s.RunScriptWithParams(ctx, agentID, sc, params, description, createdBy, true)
+func (s *Service) ProposeScriptWithParams(ctx context.Context, agentID string, sc *models.Script, params map[string]string, description, createdBy string, timeoutSec ...int) (*models.Job, error) {
+	return s.RunScriptWithParams(ctx, agentID, sc, params, description, createdBy, true, timeoutSec...)
 }
 
 // RunScriptWithParams creates a run of a library script with declared
@@ -190,7 +204,11 @@ func (s *Service) ProposeScriptWithParams(ctx context.Context, agentID string, s
 // once, as an ad hoc job that skips approval is: the API passes false only for a
 // person it lets skip approval (the instance allows it and they hold jobs.manage
 // and settings.manage); the AI's tools always pass true.
-func (s *Service) RunScriptWithParams(ctx context.Context, agentID string, sc *models.Script, params map[string]string, description, createdBy string, requireApproval bool) (*models.Job, error) {
+func (s *Service) RunScriptWithParams(ctx context.Context, agentID string, sc *models.Script, params map[string]string, description, createdBy string, requireApproval bool, timeoutSec ...int) (*models.Job, error) {
+	timeout, err := resolveJobTimeout(timeoutSec)
+	if err != nil {
+		return nil, err
+	}
 	if sc != nil && sc.Pending {
 		return nil, ErrScriptPending
 	}
@@ -221,13 +239,13 @@ func (s *Service) RunScriptWithParams(ctx context.Context, agentID string, sc *m
 	}
 	j, err := s.store.CreateJob(ctx, &models.Job{
 		AgentID: agentID, Type: models.JobRunScript, Description: description, Shell: sc.Shell, Script: sc.Body,
-		Status: status, RequiresApproval: requireApproval, CreatedBy: createdBy,
+		TimeoutSec: timeout, Status: status, RequiresApproval: requireApproval, CreatedBy: createdBy,
 		ScriptID: &scriptID, Params: params, Variables: sc.Variables,
 	})
 	if err != nil {
 		return nil, err
 	}
-	s.audit(ctx, createdBy, "job.propose", j.ID, map[string]any{"agent": agentID, "host": a.Hostname, "shell": sc.Shell, "script_id": sc.ID, "requires_approval": requireApproval})
+	s.audit(ctx, createdBy, "job.propose", j.ID, map[string]any{"agent": agentID, "host": a.Hostname, "shell": sc.Shell, "script_id": sc.ID, "timeout_sec": timeout, "requires_approval": requireApproval})
 	if !requireApproval {
 		s.dispatch(ctx, j)
 	}
@@ -276,6 +294,14 @@ func (s *Service) StartAutonomous(ctx context.Context, j *models.Job, basis, rel
 	default:
 		return nil, fmt.Errorf("unknown autonomy %q", j.Autonomy)
 	}
+	timeout, err := models.NormalizeJobTimeout(j.TimeoutSec)
+	if err != nil {
+		return nil, err
+	}
+	if timeout > models.MaxAutonomousJobTimeoutSec {
+		return nil, fmt.Errorf("autonomous jobs may not exceed %d seconds", models.MaxAutonomousJobTimeoutSec)
+	}
+	j.TimeoutSec = timeout
 	j.Status = models.JobPending
 	j.RequiresApproval = false
 	j.ApprovedBy = &basis
@@ -283,7 +309,7 @@ func (s *Service) StartAutonomous(ctx context.Context, j *models.Job, basis, rel
 	if err != nil {
 		return nil, err
 	}
-	detail := map[string]any{"agent": created.AgentID, "host": a.Hostname, "autonomy": created.Autonomy, "basis": basis}
+	detail := map[string]any{"agent": created.AgentID, "host": a.Hostname, "autonomy": created.Autonomy, "basis": basis, "timeout_sec": created.TimeoutSec}
 	if created.ScriptID != nil {
 		detail["script_id"] = *created.ScriptID
 	}
@@ -303,7 +329,7 @@ func (s *Service) StartAutonomous(ctx context.Context, j *models.Job, basis, rel
 	// An autonomous job runs now or not at all. Left pending for a device that
 	// is offline, it would run whenever the device came back — after autonomy
 	// was paused, or the release withdrawn, perhaps hours later.
-	msg := protocol.JobMsg{JobID: created.ID, Type: created.Type, Shell: created.Shell, Script: created.Script, Params: created.Params, ExpiresAt: time.Now().Add(AutonomousDispatchWindow)}
+	msg := protocol.JobMsg{JobID: created.ID, Type: created.Type, Shell: created.Shell, Script: created.Script, TimeoutSec: created.TimeoutSec, Params: created.Params, ExpiresAt: time.Now().Add(AutonomousDispatchWindow)}
 	revision, err := s.attachVars(ctx, &msg, created)
 	if err != nil {
 		_ = s.store.SetJobResult(ctx, created.ID, models.JobFailed, 2, "", err.Error())
@@ -330,7 +356,11 @@ const AutonomousDispatchWindow = 30 * time.Second
 
 // Propose creates a job. If requireApproval is true the job lands in
 // awaiting_approval and is NOT dispatched until a human approves it.
-func (s *Service) Propose(ctx context.Context, agentID, shell, script, description, createdBy string, requireApproval bool) (*models.Job, error) {
+func (s *Service) Propose(ctx context.Context, agentID, shell, script, description, createdBy string, requireApproval bool, timeoutSec ...int) (*models.Job, error) {
+	timeout, err := resolveJobTimeout(timeoutSec)
+	if err != nil {
+		return nil, err
+	}
 	if !models.SupportedShell(shell) {
 		return nil, fmt.Errorf("unsupported shell %q", shell)
 	}
@@ -354,6 +384,7 @@ func (s *Service) Propose(ctx context.Context, agentID, shell, script, descripti
 		Description:      description,
 		Shell:            shell,
 		Script:           script,
+		TimeoutSec:       timeout,
 		Status:           status,
 		RequiresApproval: requireApproval,
 		CreatedBy:        createdBy,
@@ -362,7 +393,7 @@ func (s *Service) Propose(ctx context.Context, agentID, shell, script, descripti
 	if err != nil {
 		return nil, err
 	}
-	s.audit(ctx, createdBy, "job.propose", j.ID, map[string]any{"agent": agentID, "host": s.hostname(ctx, agentID), "shell": shell, "requires_approval": requireApproval})
+	s.audit(ctx, createdBy, "job.propose", j.ID, map[string]any{"agent": agentID, "host": s.hostname(ctx, agentID), "shell": shell, "timeout_sec": timeout, "requires_approval": requireApproval})
 	if !requireApproval {
 		s.dispatch(ctx, j)
 	}
@@ -376,9 +407,13 @@ func (s *Service) Propose(ctx context.Context, agentID, shell, script, descripti
 // them against the definitions. It waits for approval — the approver reads the
 // script and the names it receives — unless requireApproval is false, which the
 // API passes only for a person it lets skip approval.
-func (s *Service) ProposeWithVariables(ctx context.Context, agentID, shell, script, description, createdBy string, variables []string, requireApproval bool) (*models.Job, error) {
+func (s *Service) ProposeWithVariables(ctx context.Context, agentID, shell, script, description, createdBy string, variables []string, requireApproval bool, timeoutSec ...int) (*models.Job, error) {
 	if len(variables) == 0 {
-		return s.Propose(ctx, agentID, shell, script, description, createdBy, requireApproval)
+		return s.Propose(ctx, agentID, shell, script, description, createdBy, requireApproval, timeoutSec...)
+	}
+	timeout, err := resolveJobTimeout(timeoutSec)
+	if err != nil {
+		return nil, err
 	}
 	if !models.SupportedShell(shell) {
 		return nil, fmt.Errorf("unsupported shell %q", shell)
@@ -404,12 +439,12 @@ func (s *Service) ProposeWithVariables(ctx context.Context, agentID, shell, scri
 	}
 	j, err := s.store.CreateJob(ctx, &models.Job{
 		AgentID: agentID, Type: models.JobRunScript, Description: description, Shell: shell, Script: script,
-		Status: status, RequiresApproval: requireApproval, CreatedBy: createdBy, Variables: variables,
+		TimeoutSec: timeout, Status: status, RequiresApproval: requireApproval, CreatedBy: createdBy, Variables: variables,
 	})
 	if err != nil {
 		return nil, err
 	}
-	s.audit(ctx, createdBy, "job.propose", j.ID, map[string]any{"agent": agentID, "host": a.Hostname, "shell": shell, "variables": variables, "requires_approval": requireApproval})
+	s.audit(ctx, createdBy, "job.propose", j.ID, map[string]any{"agent": agentID, "host": a.Hostname, "shell": shell, "timeout_sec": timeout, "variables": variables, "requires_approval": requireApproval})
 	if !requireApproval {
 		s.dispatch(ctx, j)
 	}
@@ -424,7 +459,41 @@ func (s *Service) ProposeWithVariables(ctx context.Context, agentID, shell, scri
 var ErrScriptPending = errors.New("the library script is a proposal awaiting review; approve it first")
 
 func (s *Service) RunAutomated(ctx context.Context, agentID, shell, script, description string, taskID *string, library ...*models.Script) (*models.Job, error) {
-	if len(library) > 0 && library[0] != nil && library[0].Pending {
+	return s.RunAutomatedWithTimeout(ctx, agentID, shell, script, description, taskID, models.DefaultJobTimeoutSec, library...)
+}
+
+// RunAutomatedWithTimeout is RunAutomated with an explicit per-job execution
+// timeout (normalized against 5..86400s, defaulting to 600s when 0).
+func (s *Service) RunAutomatedWithTimeout(ctx context.Context, agentID, shell, script, description string, taskID *string, timeoutSec int, library ...*models.Script) (*models.Job, error) {
+	return s.runAutomated(ctx, agentID, shell, script, description, taskID, timeoutSec, firstScript(library), "")
+}
+
+// RunForCheckRun is RunAutomatedWithTimeout for a task that runs on check
+// failure: the job is linked to its run before it is sent, so its dispatch
+// carries the check's RMM_CHECK_* variables.
+func (s *Service) RunForCheckRun(ctx context.Context, agentID, shell, script, description string, taskID *string, timeoutSec int, library *models.Script, runID string) (*models.Job, error) {
+	if runID == "" {
+		return nil, fmt.Errorf("check run is required")
+	}
+	if _, ok := s.store.(checkRunStore); !ok {
+		return nil, fmt.Errorf("check runs are not available")
+	}
+	return s.runAutomated(ctx, agentID, shell, script, description, taskID, timeoutSec, library, runID)
+}
+
+func firstScript(library []*models.Script) *models.Script {
+	if len(library) > 0 {
+		return library[0]
+	}
+	return nil
+}
+
+func (s *Service) runAutomated(ctx context.Context, agentID, shell, script, description string, taskID *string, timeoutSec int, library *models.Script, checkRunID string) (*models.Job, error) {
+	timeout, err := models.NormalizeJobTimeout(timeoutSec)
+	if err != nil {
+		return nil, err
+	}
+	if library != nil && library.Pending {
 		return nil, ErrScriptPending
 	}
 	if !models.SupportedShell(shell) {
@@ -446,13 +515,14 @@ func (s *Service) RunAutomated(ctx context.Context, agentID, shell, script, desc
 		Description:      description,
 		Shell:            shell,
 		Script:           script,
+		TimeoutSec:       timeout,
 		Status:           models.JobPending,
 		RequiresApproval: false,
 		CreatedBy:        "scheduler",
 		TaskID:           taskID,
 	}
-	if len(library) > 0 && library[0] != nil {
-		sc := library[0]
+	if library != nil {
+		sc := library
 		if len(sc.Params) > 0 {
 			return nil, fmt.Errorf("scheduled library scripts cannot require interactive parameters")
 		}
@@ -462,13 +532,34 @@ func (s *Service) RunAutomated(ctx context.Context, agentID, shell, script, desc
 		j.ScriptID = &sc.ID
 		j.Variables = sc.Variables
 	}
-	j, err = s.store.CreateJob(ctx, j)
-	if err != nil {
-		return nil, err
+	var created *models.Job
+	if checkRunID != "" {
+		j.RequiresCheckVars = true
+		// Create and link the job in one transaction so DispatchPending can
+		// never observe an unlinked pending check-failure job on reconnect.
+		created, err = s.store.(checkRunStore).CreateJobForCheckRun(ctx, j, checkRunID)
+		if err != nil {
+			return nil, fmt.Errorf("create and link job for check run: %w", err)
+		}
+	} else {
+		created, err = s.store.CreateJob(ctx, j)
+		if err != nil {
+			return nil, err
+		}
 	}
-	s.audit(ctx, "scheduler", "job.automated", j.ID, map[string]any{"agent": agentID, "host": s.hostname(ctx, agentID), "task": taskID, "shell": shell})
+	j = created
+	detail := map[string]any{"agent": agentID, "host": s.hostname(ctx, agentID), "task": taskID, "shell": shell, "timeout_sec": timeout}
+	if checkRunID != "" {
+		detail["check_run"] = checkRunID
+	}
+	s.audit(ctx, "scheduler", "job.automated", j.ID, detail)
 	s.dispatch(ctx, j)
-	return s.store.GetJob(ctx, j.ID)
+	if latest, err := s.store.GetJob(ctx, j.ID); err == nil {
+		return latest, nil
+	}
+	// Never return an error after dispatch already sent the job; doing so
+	// would let the caller mark an executing run as failed.
+	return j, nil
 }
 
 // Approve transitions an awaiting_approval job to pending and dispatches it.
@@ -566,16 +657,25 @@ func (s *Service) checkFleetCanRunShell(ctx context.Context, agentIDs []string, 
 // ProposeBatch creates one approval-gated job per agent, all sharing a fresh
 // batch_id, for a bulk/mass deployment. Nothing is dispatched until the batch is
 // approved (ApproveBatch) — the same human-in-the-loop guardrail, once for many.
-func (s *Service) ProposeBatch(ctx context.Context, agentIDs []string, shell, script, description, createdBy string) ([]models.Job, string, error) {
+func (s *Service) ProposeBatch(ctx context.Context, agentIDs []string, shell, script, description, createdBy string, timeoutSec ...int) ([]models.Job, string, error) {
+	timeout, err := resolveJobTimeout(timeoutSec)
+	if err != nil {
+		return nil, "", err
+	}
 	if !models.SupportedShell(shell) {
 		return nil, "", fmt.Errorf("unsupported shell %q", shell)
 	}
-	return s.proposeBatchJobs(ctx, agentIDs, models.Job{Type: models.JobRunScript, Description: description, Shell: shell, Script: script}, createdBy)
+	return s.proposeBatchJobs(ctx, agentIDs, models.Job{Type: models.JobRunScript, Description: description, Shell: shell, Script: script, TimeoutSec: timeout}, createdBy)
 }
 
 // proposeBatchJobs creates one approval-gated copy of tmpl per agent, all
 // sharing a fresh batch_id.
 func (s *Service) proposeBatchJobs(ctx context.Context, agentIDs []string, tmpl models.Job, createdBy string) ([]models.Job, string, error) {
+	timeout, err := models.NormalizeJobTimeout(tmpl.TimeoutSec)
+	if err != nil {
+		return nil, "", err
+	}
+	tmpl.TimeoutSec = timeout
 	batchID := uuid.NewString()
 	out := make([]models.Job, 0, len(agentIDs))
 	for _, agentID := range agentIDs {
@@ -591,7 +691,7 @@ func (s *Service) proposeBatchJobs(ctx context.Context, agentIDs []string, tmpl 
 		}
 		out = append(out, *created)
 	}
-	detail := map[string]any{"agents": len(out), "shell": tmpl.Shell}
+	detail := map[string]any{"agents": len(out), "shell": tmpl.Shell, "timeout_sec": tmpl.TimeoutSec}
 	if tmpl.ScriptID != nil {
 		detail["script_id"] = *tmpl.ScriptID
 	}
@@ -611,7 +711,11 @@ type BatchInfo struct {
 // approval-gated batch per company. Agents with no company (no site) form their
 // own batch. Callers pass already-resolved + access-scoped agent ids. Shared by
 // the REST /jobs/bulk handler and the AI propose_bulk_deploy tool.
-func (s *Service) ProposeBulk(ctx context.Context, agentIDs []string, shell, script, description, createdBy string) ([]BatchInfo, error) {
+func (s *Service) ProposeBulk(ctx context.Context, agentIDs []string, shell, script, description, createdBy string, timeoutSec ...int) ([]BatchInfo, error) {
+	timeout, err := resolveJobTimeout(timeoutSec)
+	if err != nil {
+		return nil, err
+	}
 	// Checked for the whole target set before anything is created, and the whole
 	// deployment is refused if any device is too old. Creating the compatible
 	// jobs and dropping the rest would leave a half-targeted deployment behind
@@ -624,7 +728,7 @@ func (s *Service) ProposeBulk(ctx context.Context, agentIDs []string, shell, scr
 	if !models.SupportedShell(shell) {
 		return nil, fmt.Errorf("unsupported shell %q", shell)
 	}
-	return s.proposeByCompany(ctx, agentIDs, models.Job{Type: models.JobRunScript, Description: description, Shell: shell, Script: script}, createdBy)
+	return s.proposeByCompany(ctx, agentIDs, models.Job{Type: models.JobRunScript, Description: description, Shell: shell, Script: script, TimeoutSec: timeout}, createdBy)
 }
 
 // ProposeBulkScript is ProposeBulk for a saved library script. Each job runs
@@ -638,7 +742,11 @@ func (s *Service) ProposeBulk(ctx context.Context, agentIDs []string, shell, scr
 // old for the shell, the parameters or the variables, or a variable with no
 // value for that device. The same reasoning as ProposeBulk: a partial
 // deployment would not be the one the approver is shown.
-func (s *Service) ProposeBulkScript(ctx context.Context, agentIDs []string, sc *models.Script, params map[string]string, description, createdBy string) ([]BatchInfo, error) {
+func (s *Service) ProposeBulkScript(ctx context.Context, agentIDs []string, sc *models.Script, params map[string]string, description, createdBy string, timeoutSec ...int) ([]BatchInfo, error) {
+	timeout, err := resolveJobTimeout(timeoutSec)
+	if err != nil {
+		return nil, err
+	}
 	if sc == nil {
 		return nil, fmt.Errorf("script required")
 	}
@@ -666,7 +774,7 @@ func (s *Service) ProposeBulkScript(ctx context.Context, agentIDs []string, sc *
 	}
 	scriptID := sc.ID
 	return s.proposeByCompany(ctx, agentIDs, models.Job{
-		Type: models.JobRunScript, Description: description, Shell: sc.Shell, Script: sc.Body,
+		Type: models.JobRunScript, Description: description, Shell: sc.Shell, Script: sc.Body, TimeoutSec: timeout,
 		ScriptID: &scriptID, Params: params, Variables: sc.Variables,
 	}, createdBy)
 }
@@ -828,9 +936,14 @@ func (s *Service) dispatch(ctx context.Context, j *models.Job) {
 	if j.Autonomy != models.AutonomyNone {
 		return
 	} // autonomous jobs run now or never
-	msg := protocol.JobMsg{JobID: j.ID, Type: j.Type, Shell: j.Shell, Script: j.Script, Params: j.Params}
+	msg := protocol.JobMsg{JobID: j.ID, Type: j.Type, Shell: j.Shell, Script: j.Script, TimeoutSec: j.TimeoutSec, Params: j.Params}
 	revision, err := s.attachVars(ctx, &msg, j)
 	if err != nil {
+		if j.Status == models.JobSent {
+			// Already delivered to the agent; it may still be executing across a
+			// brief reconnect. Do not fail it and discard its eventual result.
+			return
+		}
 		_ = s.store.SetJobResult(ctx, j.ID, models.JobFailed, 2, "", err.Error())
 		return
 	}
@@ -843,6 +956,9 @@ func (s *Service) dispatch(ctx context.Context, j *models.Job) {
 		sent, err = s.store.(scriptVariableStore).WithScriptVariablesDispatch(ctx, j.AgentID, revision, send)
 	}
 	if err != nil {
+		if j.Status == models.JobSent {
+			return // as above: the delivered run stands
+		}
 		_ = s.store.SetJobResult(ctx, j.ID, models.JobFailed, 2, "", "device scope changed before script variable dispatch")
 		return
 	}
@@ -897,6 +1013,24 @@ func (s *Service) attachVars(ctx context.Context, msg *protocol.JobMsg, j *model
 	if err := scriptvars.CheckShell(j.Shell, len(j.Variables)); err != nil {
 		return zero, err
 	}
+	var checkRun *models.TaskCheckRun
+	if j.RequiresCheckVars || j.TaskID != nil {
+		if runs, ok := s.store.(checkRunStore); ok {
+			run, err := runs.CheckRunForJob(ctx, j.ID)
+			switch {
+			case err == nil:
+				checkRun = run
+			case errors.Is(err, store.ErrNotFound):
+				if j.RequiresCheckVars {
+					return zero, fmt.Errorf("the check run that started this job no longer exists")
+				}
+			default:
+				return zero, err
+			}
+		} else if j.RequiresCheckVars {
+			return zero, fmt.Errorf("check runs are not available")
+		}
+	}
 	if j.Shell == models.ShellCmd {
 		return zero, nil
 	}
@@ -924,6 +1058,20 @@ func (s *Service) attachVars(ctx context.Context, msg *protocol.JobMsg, j *model
 	env, secrets, err := vs.ResolveScriptVariables(ctx, s.cfg, j.AgentID, j.Variables)
 	if err != nil {
 		return zero, err
+	}
+	if checkRun != nil && models.AgentVersionAtLeast(a.Version, models.MinAgentVersionCheckVars) {
+		if env == nil {
+			env = map[string]string{}
+		}
+		for name, value := range scriptvars.CheckBuiltins(scriptvars.CheckRun{
+			CheckID: checkRun.CheckID, CheckName: checkRun.CheckName, CheckType: checkRun.CheckType,
+			CheckStatus: checkRun.CheckStatus, CheckOutput: checkRun.CheckOutput, AlertID: checkRun.AlertID,
+		}) {
+			env[name] = value
+		}
+		if err := scriptvars.ValidEnvironmentSize(env); err != nil {
+			return zero, err
+		}
 	}
 	if len(env) == 0 {
 		return zero, nil
@@ -998,7 +1146,8 @@ func (s *Service) OnResult(ctx context.Context, agentID string, res protocol.Job
 	if !res.Success {
 		status = models.JobFailed
 	}
-	stdout, stderr := s.redactJobOutput(ctx, res.JobID, res.Stdout, res.Stderr)
+	// Before redaction, which would not find a secret with NULs inside it.
+	stdout, stderr := s.redactJobOutput(ctx, res.JobID, protocol.WithoutNUL(res.Stdout), protocol.WithoutNUL(res.Stderr))
 	if err := s.store.SetJobResult(ctx, res.JobID, status, res.ExitCode, stdout, stderr); err != nil {
 		return err
 	}

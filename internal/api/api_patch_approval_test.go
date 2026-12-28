@@ -81,7 +81,7 @@ func TestPatchCatalogApprovalThroughTheAPIIntegration(t *testing.T) {
 	}
 
 	// The install is claimed: the patch is still approved.
-	if _, err := f.store.ClaimApprovedPatches(ctx, agent.ID, []string{approveMe}); err != nil {
+	if _, _, err := f.store.ClaimApprovedPatches(ctx, agent.ID, []string{approveMe}); err != nil {
 		t.Fatal(err)
 	}
 	approved, declined, stillPending := list("approved"), list("declined"), list("pending")

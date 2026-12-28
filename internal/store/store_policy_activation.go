@@ -45,9 +45,9 @@ type PolicyProposal struct {
 	Assignments                   []models.PolicyAssignment
 	Tasks                         []models.Task
 	Checks                        []models.Check
-	// ExcludedAgents are devices the policy leaves out even where an
-	// assignment reaches them.
-	ExcludedAgents []string
+	// Excluded are the clients, sites, departments and devices the policy
+	// leaves out even where an assignment reaches them.
+	Excluded []models.ScopeRef
 }
 
 // CreatePolicyProposal writes the policy, its scopes, tasks and checks in one
@@ -77,8 +77,8 @@ func (s *Store) CreatePolicyProposal(ctx context.Context, p *PolicyProposal) (*m
 			return nil, err
 		}
 	}
-	for _, agentID := range p.ExcludedAgents {
-		if err := addExclusion(ctx, tx, false, pol.ID, agentID, p.ProposedBy); err != nil {
+	for _, scope := range p.Excluded {
+		if err := addExclusion(ctx, tx, false, pol.ID, scope, p.ProposedBy); err != nil {
 			return nil, err
 		}
 	}
@@ -180,6 +180,31 @@ func policyReview(ctx context.Context, q dbQuerier, id string, lock bool) (*mode
 	if review.Checks == nil {
 		review.Checks = []models.Check{}
 	}
+	if len(review.Checks) > 0 {
+		checkIDs := make([]string, len(review.Checks))
+		for i, c := range review.Checks {
+			checkIDs[i] = c.ID
+		}
+		if lock {
+			if _, err := q.Exec(ctx, `SELECT 1 FROM task_check_triggers WHERE check_id::text = ANY($1::text[]) FOR SHARE`, checkIDs); err != nil {
+				return nil, err
+			}
+		}
+		cfLock := ""
+		if lock {
+			cfLock = " FOR UPDATE OF t"
+		}
+		cfRows, err := q.Query(ctx, `SELECT `+taskCols+` FROM tasks t
+			WHERE t.schedule_kind=$2
+			  AND EXISTS (SELECT 1 FROM task_check_triggers tr WHERE tr.task_id=t.id AND tr.check_id::text = ANY($1::text[]))
+			ORDER BY t.created_at, t.id`+cfLock, checkIDs, models.ScheduleCheckFailure)
+		if err != nil {
+			return nil, err
+		}
+		if review.CheckFailureTasks, err = scanTasks(cfRows); err != nil {
+			return nil, err
+		}
+	}
 	if review.Exclusions, err = listExclusions(ctx, q, false, id); err != nil {
 		return nil, err
 	}
@@ -268,7 +293,7 @@ func (s *Store) DeactivatePolicy(ctx context.Context, id string) (*models.Policy
 
 // CreatePatchPolicyProposal writes an AI-proposed patch policy and its scopes
 // in one transaction, switched off, and returns its review.
-func (s *Store) CreatePatchPolicyProposal(ctx context.Context, p *models.PatchPolicy, assignments []models.PatchPolicyAssignment, excluded ...string) (*models.PatchPolicyReview, error) {
+func (s *Store) CreatePatchPolicyProposal(ctx context.Context, p *models.PatchPolicy, assignments []models.PatchPolicyAssignment, excluded ...models.ScopeRef) (*models.PatchPolicyReview, error) {
 	if p.ProposedBy == "" {
 		return nil, errors.New("a patch policy proposal needs its proposer")
 	}
@@ -289,8 +314,8 @@ func (s *Store) CreatePatchPolicyProposal(ctx context.Context, p *models.PatchPo
 			return nil, err
 		}
 	}
-	for _, agentID := range excluded {
-		if err := addExclusion(ctx, tx, true, p.ID, agentID, p.ProposedBy); err != nil {
+	for _, scope := range excluded {
+		if err := addExclusion(ctx, tx, true, p.ID, scope, p.ProposedBy); err != nil {
 			return nil, err
 		}
 	}

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"regexp"
 	"runtime"
@@ -16,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/shirou/gopsutil/v3/disk"
 	"github.com/shirou/gopsutil/v3/host"
 	gnet "github.com/shirou/gopsutil/v3/net"
 	"github.com/shirou/gopsutil/v3/process"
@@ -453,7 +451,7 @@ func eventsDarwin(ctx context.Context, hours int) ([]eventRow, error) {
 // ---- disk ----
 
 func queryDisk(ctx context.Context) (any, error) {
-	parts, err := disk.PartitionsWithContext(ctx, false)
+	vols, err := storageVolumes(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -465,11 +463,8 @@ func queryDisk(ctx context.Context) (any, error) {
 		UsedPercent float64 `json:"used_percent"`
 	}
 	out := []volume{}
-	for _, p := range parts {
-		u, err := disk.UsageWithContext(ctx, p.Mountpoint)
-		if err != nil || u.Total == 0 {
-			continue
-		}
+	for _, v := range vols {
+		p, u := v.Partition, v.Usage
 		out = append(out, volume{p.Mountpoint, p.Fstype, round1(float64(u.Total) / (1 << 30)),
 			round1(float64(u.Free) / (1 << 30)), round1(u.UsedPercent)})
 	}
@@ -633,19 +628,6 @@ func querySystem(ctx context.Context) (any, error) {
 		out["pending_reboot_reason"] = why
 	}
 	return out, nil
-}
-
-// pendingRebootFile is where Debian-family systems flag a needed restart.
-const pendingRebootFile = "/var/run/reboot-required"
-
-func pendingRebootUnix() (any, string) {
-	if runtime.GOOS != "linux" {
-		return "unknown", ""
-	}
-	if _, err := os.Stat(pendingRebootFile); err == nil {
-		return true, pendingRebootFile
-	}
-	return false, ""
 }
 
 // ---- software ----

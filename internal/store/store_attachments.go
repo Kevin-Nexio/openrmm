@@ -175,6 +175,15 @@ func (k attachmentKind) attach(ctx context.Context, pool dbBeginner, itemTable, 
 			return ErrPendingSingleAttachment
 		}
 	}
+	if k == taskAttachmentKind {
+		var kind string
+		if err := tx.QueryRow(ctx, `SELECT schedule_kind FROM tasks WHERE id=$1`, id).Scan(&kind); err != nil {
+			return err
+		}
+		if kind == models.ScheduleCheckFailure {
+			return fmt.Errorf("%w: a task that runs on check failure has no targets of its own; it runs where its checks fail", ErrConflict)
+		}
+	}
 	if k == checkAttachmentKind {
 		check, err := scanCheck(tx.QueryRow(ctx, `SELECT `+checkCols+` FROM checks c WHERE c.id=$1`, id))
 		if err != nil {

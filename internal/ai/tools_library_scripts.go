@@ -78,6 +78,9 @@ func proposeLibraryScript(ctx context.Context, tc ToolContext, args json.RawMess
 		return nil, err
 	}
 	tc.Store.RegisterScriptCategory(ctx, out.Category)
+	tc.auditProposal(ctx, tc.Store, "script.propose", out.ID, map[string]any{
+		"name": out.Name, "shell": out.Shell, "category": out.Category, "variables": len(out.Variables),
+	})
 	return map[string]any{
 		"id":       out.ID,
 		"kind":     "library_script",

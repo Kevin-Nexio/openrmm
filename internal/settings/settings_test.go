@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/p1ngu/rmm/internal/config"
+	"github.com/p1ngu/rmm/internal/models"
 )
 
 func TestEncryptRoundTrip(t *testing.T) {
@@ -110,5 +111,23 @@ func TestRemoteE2EPolicyConfigAndValidation(t *testing.T) {
 	req.Remote.E2EPolicy = "disabled"
 	if _, err := Save(context.Background(), nil, &config.Config{}, req); !errors.Is(err, ErrInvalidRemoteE2EPolicy) {
 		t.Fatalf("Save with invalid E2EPolicy err = %v, want ErrInvalidRemoteE2EPolicy", err)
+	}
+}
+
+// Macs are named by their reported hostname until an administrator chooses
+// otherwise, and only the two known choices are accepted.
+func TestMacOSNameDefaultAndValidation(t *testing.T) {
+	if got := FromConfig(&config.Config{}).MacOSNameSource; got != models.MacOSNameHostname {
+		t.Fatalf("default devices.macos_name = %q, want %q", got, models.MacOSNameHostname)
+	}
+	if !publicKeys[KeyDevicesMacOSName] {
+		t.Fatal("devices.macos_name is not a public setting")
+	}
+	for _, bad := range []string{"computername", "local_hostname", "Hostname"} {
+		var req SaveRequest
+		req.Devices.MacOSName = bad
+		if _, err := Save(context.Background(), nil, &config.Config{}, req); !errors.Is(err, ErrInvalidMacOSName) {
+			t.Errorf("Save with devices.macos_name=%q err = %v, want ErrInvalidMacOSName", bad, err)
+		}
 	}
 }

@@ -110,7 +110,7 @@ function makeBaseSandbox({ subtleEnabled = true, locationHash = '', apiOverrides
     clearInterval: () => {},
     localStorage,
     sessionStorage,
-    location: { origin: 'https://rmm.example.test', pathname: '/join', search: '', hash: locationHash },
+    location: { origin: 'https://rmm.example.test', pathname: '/join', search: '', hash: locationHash, href: 'https://rmm.example.test/join' + locationHash },
     history: { replaceState: (...args) => historyCalls.push(args) },
     document: { documentElement: { classList: { toggle() {} } } },
     t: (key) => key,
@@ -296,6 +296,7 @@ test('GuestJoinScreen parses E2E and legacy fragments, generates guest keys, and
     render();
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(env.historyCalls.length, 1, 'hash must be stripped from URL');
+    assert.equal(env.historyCalls[0][2], 'https://rmm.example.test/join');
     let tree = render();
     const inputs = find((n) => n.type === 'Input', tree);
     assert.equal(inputs.length, 2, 'form must show name and code inputs');
@@ -501,6 +502,21 @@ test('TerminalViewer completes E2E handshake, pins device key, renders lock badg
     await waitFor(() => env.toasts.error.length > 0);
     assert.equal(wsCreated, 0, 'legacy downgrade on pinned device must not open a WebSocket');
     assert.deepEqual(env.toasts.error[0], ['viewer.deviceKeyChanged']);
+  }
+
+  // A terminal whose access ended says why; an ordinary close does not.
+  for (const [code, says] of [[4415, true], [1006, false]]) {
+    let socket = null;
+    const env = makeTermEnv({
+      startRemote: async () => ({ id: 'term-out', viewer_ticket: 'vt', e2e: false, device_public_key: '' }),
+      wsFactory: class { constructor() { this.readyState = 0; socket = this; } send() {} close() {} },
+    });
+    env.runtime.reset();
+    env.sandbox.TerminalViewer({ deviceId: 'dev-out', hostname: 'OUT', onClose() {} });
+    env.runtime.flushEffects();
+    await waitFor(() => !!socket?.onclose);
+    socket.onclose({ code });
+    assert.equal(env.termWrites.some((w) => String(w).includes('viewer.accessEnded')), says, `close code ${code}`);
   }
 
   // 3. Server E2E error codes map to localized toast messages.

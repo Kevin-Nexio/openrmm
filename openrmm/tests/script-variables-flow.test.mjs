@@ -3,16 +3,19 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
 import { transformSync } from 'esbuild';
+import { scopeGlobals } from './scope-tree-helpers.mjs';
 const src = await readFile(new URL('../src/screens-rmm2.jsx', import.meta.url), 'utf8');
 const code = src.slice(src.indexOf('function ScriptVariablesPanel('), src.indexOf('// Creating, renaming and removing categories.'));
 function harness(component, props, fail = false, source = code) {
   const states = [], calls = [], errors = []; let cursor = 0;
   const sandbox = {
+    ...scopeGlobals(),
     React: { createElement(type, props, ...children) { return typeof type === 'function' ? type({ ...props, children }) : { type, props: props || {}, children }; } },
     useState(initial) { const i = cursor++; if (!(i in states)) states[i] = typeof initial === 'function' ? initial() : initial; return [states[i], (v) => { states[i] = typeof v === 'function' ? v(states[i]) : v; }]; },
     useEffect() {}, useToast: () => ({ success() {}, error(...args) { errors.push(args); } }), t: (key) => key, statusLabel: (v) => v,
     api: Object.fromEntries(['createScriptVariable', 'updateScriptVariable', 'setScriptVariableValue', 'runLibraryScript', 'runScript'].map((name) => [name, async (...args) => { calls.push({ name, args: JSON.parse(JSON.stringify(args)) }); if (fail) throw new Error('test failure'); }])),
-    ...Object.fromEntries(['Modal', 'Field', 'Input', 'Button', 'Select', 'Combobox'].map((name) => [name, name])),
+    jobTimeoutValid: () => true,
+    ...Object.fromEntries(['Modal', 'Field', 'Input', 'Button', 'Select', 'Combobox', 'JobTimeoutField'].map((name) => [name, name])),
   };
   vm.createContext(sandbox); vm.runInContext(transformSync(source, { loader: 'jsx' }).code, sandbox);
   let tree;
@@ -22,7 +25,7 @@ function harness(component, props, fail = false, source = code) {
 }
 test('secret input starts empty and clears only after successful write', async () => {
   let closed = 0;
-  const props = { variable: { id: 'v1', name: 'CUSTOM_KEY', secret: true }, value: { scope_type: 'client', scope_id: 'c1', value: 'must-never-prefill' }, onClose: () => closed++ };
+  const props = { variable: { id: 'v1', name: 'CUSTOM_KEY', secret: true }, value: { scope_type: 'client', scope_id: 'c1', value: 'must-never-prefill' }, org: scopeGlobals().useScopeOrg(), onClose: () => closed++ };
   const ui = harness('ScriptVariableValueEditor', props);
   assert.equal(ui.input('vars.value').props.type, 'password'); assert.equal(ui.input('vars.value').props.value, '');
   assert.equal(ui.input('vars.value').props.autoComplete, 'new-password');
@@ -33,15 +36,17 @@ test('secret input starts empty and clears only after successful write', async (
   retry.input('vars.value').props.onChange({ target: { value: 'synthetic-customer-key' } }); retry.render(); await retry.save(); retry.render();
   assert.equal(retry.input('vars.value').props.value, 'synthetic-customer-key'); assert.equal(retry.errors.length, 1);
 });
-test('public values remain editable and scope changes reset the previous target', async () => {
+test('a new value says where it applies in the tree, starting with everywhere', async () => {
   const ui = harness('ScriptVariableValueEditor', { variable: { id: 'v1', secret: false }, onClose() {} });
-  ui.find((n) => n.type === 'Select')[0].props.onChange({ target: { value: 'client' } }); ui.render();
-  ui.find((n) => n.type === 'Combobox')[0].props.onChange('client-a'); ui.render();
-  ui.find((n) => n.type === 'Select')[0].props.onChange({ target: { value: 'site' } }); ui.render();
-  assert.equal(ui.find((n) => n.type === 'Combobox')[0].props.value, '');
-  ui.find((n) => n.type === 'Select')[0].props.onChange({ target: { value: 'global' } }); ui.render();
+  const tree = () => ui.find((n) => n.type === 'ScopeTree')[0].props;
+  assert.deepEqual([tree().single, tree().everyone, [...tree().selected]], [true, 'vars.global', ['global:']]);
+  tree().onChange(['site:site-a']); ui.render();
+  assert.deepEqual([...tree().selected], ['site:site-a']);
   ui.input('vars.value').props.onChange({ target: { value: 'public-id' } }); ui.render(); await ui.save();
-  assert.equal(ui.calls[0].args[1].scope_id, ''); assert.equal(ui.input('vars.value').props.type, 'text');
+  assert.deepEqual(ui.calls[0].args[1], { scope_type: 'site', scope_id: 'site-a', value: 'public-id' });
+  assert.equal(ui.input('vars.value').props.type, 'text');
+  const existing = harness('ScriptVariableValueEditor', { variable: { id: 'v1', secret: false }, value: { scope_type: 'site', scope_id: 'site-a', value: 'x' }, org: scopeGlobals().useScopeOrg(), onClose() {} });
+  assert.equal(existing.find((n) => n.type === 'ScopeTree').length, 0, 'an existing value stays where it is');
 });
 test('editing a secret definition cannot unmask it or submit previous values', async () => {
   const ui = harness('ScriptVariableDefinition', { variable: { id: 'v1', name: 'CUSTOM_KEY', secret: true, values: [{ value: 'must-not-submit' }] }, onClose() {} });
@@ -84,7 +89,7 @@ test('short secrets and long values can be saved without prefill or length caps'
 test('variable-only library scripts run by stored ID, with no secret values in the request', async () => {
   const runner = src.slice(src.indexOf('function RunOnDevice('), src.indexOf('// The values a script accepts,'));
   const ui = harness('RunOnDevice', { script: { id: 's1', name: 'installer', variables: ['CUSTOM_KEY'], params: [] }, devMap: { a1: { hostname: 'PC', status: 'online' } }, onClose() {}, onDone() {} }, false, runner);
-  ui.find((n) => n.type === 'Select')[0].props.onChange({ target: { value: 'a1' } }); ui.render();
+  ui.find((n) => n.type === 'ScopeTree')[0].props.onChange(['agent:a1']); ui.render();
   await ui.find((n) => n.type === 'Button' && n.props.icon === 'plus')[0].props.onClick();
   assert.deepEqual(ui.calls, [{ name: 'runLibraryScript', args: ['a1', 's1', {}] }]);
 });

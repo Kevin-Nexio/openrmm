@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
 import { transformSync } from 'esbuild';
+import { scopeGlobals } from './scope-tree-helpers.mjs';
 
 // Edits the AI proposes are reviewed before anything changes: each screen
 // lists the ones waiting, the review shows the object now against after, and
@@ -16,6 +17,8 @@ const code = rmm.slice(rmm.indexOf('// ---- edits the AI proposed ----'), rmm.in
 function harness({ perms = null, data = {} } = {}) {
   const states = []; let cursor = 0; const calls = []; const toasts = []; const emitted = [];
   const sandbox = {
+    ...scopeGlobals({ clients: [{ id: 'c1', name: 'Acme' }], sites: [{ id: 's1', client_id: 'c1', name: 'Plant' }],
+      devices: [{ id: 'dev-2', hostname: 'PC-1', site_id: 's1' }, { id: 'dev-3', hostname: 'Acme ▸ Plant ▸ PC-1' }] }),
     React: { createElement(type, props, ...children) { return typeof type === 'function' ? type({ ...props, children }) : { type, props: props || {}, children }; } },
     useState(initial) { const i = cursor++; if (!(i in states)) states[i] = typeof initial === 'function' ? initial() : initial; return [states[i], (v) => { states[i] = typeof v === 'function' ? v(states[i]) : v; }]; },
     useQuery: (key) => ({ data: data[key.join(':')] }),
@@ -51,7 +54,31 @@ test('the diff lists only what changes', () => {
   assert.deepEqual(JSON.parse(JSON.stringify(d.attachments)), { added: ['policy:p'], removed: [] });
   assert.equal(d.assignments.added[0].scope_type, 'global');
   assert.equal(d.assignments.removed[0].scope_type, 'site');
-  assert.deepEqual(JSON.parse(JSON.stringify(d.exclusions)), { added: ['d2'], removed: ['d1'] });
+  assert.deepEqual(JSON.parse(JSON.stringify(d.exclusions)), { added: [{ scope_type: 'agent', scope_id: 'd2' }], removed: [{ scope_type: 'agent', scope_id: 'd1' }] });
+  const scopes = sandbox.editDiff({ exclusions: ['d1'], excluded_scopes: [{ scope_type: 'site', scope_id: 's1' }] },
+    { exclusions: ['d1'], excluded_scopes: [{ scope_type: 'client', scope_id: 'c1' }, { scope_type: 'group', scope_id: 'g1' }] });
+  assert.deepEqual(JSON.parse(JSON.stringify(scopes.exclusions)),
+    { added: [{ scope_type: 'client', scope_id: 'c1' }, { scope_type: 'group', scope_id: 'g1' }], removed: [{ scope_type: 'site', scope_id: 's1' }] });
+});
+
+test('the review names every exception it adds or removes, with its kind', () => {
+  const ui = harness({ data: { 'edit-proposal:ep-1': detail({
+    proposal: { id: 'ep-1', kind: 'policy', target_id: 'pol-1', target_name: 'Base', status: 'pending', proposed_by: 'ai:alice', created_at: '2026-11-19T10:00:00Z' },
+    current: { fields: { name: 'Base' }, exclusions: ['dev-1'] },
+    proposed: { fields: { name: 'Base' }, excluded_scopes: [{ scope_type: 'site', scope_id: 's1' }, { scope_type: 'group', scope_id: 'g1' }] },
+    names: { 'agent:dev-1': 'FILES-01', 'site:s1': 'Plant', 'group:g1': 'Finance' },
+  }) } });
+  const text = JSON.stringify(ui.render('EditProposalReview', { id: 'ep-1', onClose() {} }));
+  for (const shown of ['edits.excluded', 'sup.scope.site: Acme ▸ Plant', 'sup.scope.group: Finance', 'edits.included', 'sup.scope.agent: FILES-01']) assert.ok(text.includes(shown), shown + ' is shown');
+});
+
+test('the review tells a device in a site from one in no site named like it', () => {
+  const ui = harness({ data: { 'edit-proposal:ep-1': detail({
+    current: { fields: {}, attachments: [] }, proposed: { fields: {}, attachments: ['agent:dev-2', 'agent:dev-3'], assignments: [{ scope_type: 'agent', scope_id: 'dev-3' }] },
+    names: { 'agent:dev-2': 'PC-1', 'agent:dev-3': 'Acme ▸ Plant ▸ PC-1' },
+  }) } });
+  const added = ui.find(ui.render('EditProposalReview', { id: 'ep-1', onClose() {} }), (n) => n.type === 'span' && /bg-raised/.test(n.props.className)).map((n) => n.children.join(''));
+  assert.deepEqual(added, ['Acme ▸ Plant ▸ PC-1', 'fleetTree.noSite ▸ Acme ▸ Plant ▸ PC-1', 'sup.scope.agent: fleetTree.noSite ▸ Acme ▸ Plant ▸ PC-1']);
 });
 
 test('the review shows each changed field before and after, and applying it reloads the lists', async () => {

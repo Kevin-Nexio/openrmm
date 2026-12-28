@@ -64,9 +64,15 @@ func (f *variableStore) JobRedactions(_ context.Context, id string) (string, err
 	return f.blobs[id], nil
 }
 
-type variableSender struct{ frames [][]byte }
+type variableSender struct {
+	frames  [][]byte
+	offline bool
+}
 
 func (f *variableSender) Send(_ string, frame []byte) bool {
+	if f.offline {
+		return false
+	}
 	f.frames = append(f.frames, frame)
 	return true
 }
@@ -112,6 +118,30 @@ func TestScriptVariablesResolveOnlyAtDispatchAndMaskStoredOutput(t *testing.T) {
 		t.Fatal("secret in job history")
 	}
 }
+
+// A script can print NULs, for example UTF-16 text. They are removed before the
+// secrets are masked, or a secret with NULs inside it would be stored readable.
+func TestJobResultWithNULIsStoredAndStillMasked(t *testing.T) {
+	svc, fs, _ := variableService()
+	fs.secret = "customer-key"
+	ctx := context.Background()
+	j, err := svc.ProposeScriptWithParams(ctx, "a1", &models.Script{Shell: "sh", Body: `printf '%s' "$CUSTOM_KEY"`, Variables: []string{"CUSTOM_KEY"}}, nil, "test", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Approve(ctx, j.ID, "approver"); err != nil {
+		t.Fatal(err)
+	}
+	split := strings.Join(strings.Split(fs.secret, ""), "\x00")
+	if err := svc.OnResult(ctx, "a1", protocol.JobResultMsg{JobID: j.ID, Success: true, Stdout: "o\x00k " + split, Stderr: "\x00warn " + split}); err != nil {
+		t.Fatal(err)
+	}
+	got := fs.jobs[j.ID]
+	if got.Status != models.JobCompleted || got.Stdout != "ok ********" || got.Stderr != "warn ********" {
+		t.Fatalf("stored %s: stdout %q, stderr %q", got.Status, got.Stdout, got.Stderr)
+	}
+}
+
 func TestScriptVariablesShortSecretsKeepTheirNamesAndAreMasked(t *testing.T) {
 	for _, secret := range []string{"x", "q7X"} {
 		svc, fs, sender := variableService()

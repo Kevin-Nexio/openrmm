@@ -13,6 +13,35 @@
    env of a whole job or workflow. Comparing such a secret with '' to learn
    whether it exists is allowed anywhere.
 5. A Docker layer cache is read and written only off release tags.
+6. A job that holds signing key material runs only GitHub's own actions
+   (actions/*). Any other tool, above all a program an action downloads when
+   the job runs (Syft), runs in a job without the keys and without the job's
+   OIDC token.
+7. A job that holds signing key material or may request an OIDC token takes
+   artifacts by ID (`artifact-ids:`), never by name or pattern. Every job of a
+   run can delete an artifact of that run and upload another under its name;
+   the replacement has another ID.
+8. Every image a workflow starts with `docker run` is pinned by digest
+   (name:tag@sha256:...): a tag alone is a name its registry can point at
+   other code tomorrow. The reference is written in the command, or in a shell
+   variable the same step sets, with its digest. A variable may instead take
+   a command's output, when that command reads the reference from a file kept
+   pinned in turn (a Compose file, .github/trivy/Dockerfile).
+9. An image build that reads a Docker layer cache (`cache-from`) rebuilds the
+   stage it ships: `no-cache-filters` names its `target`. That stage runs
+   `apk upgrade`, whose result changes when Alpine publishes a fix while
+   nothing it reads changes, so a cached copy outlives the fix until the base
+   image's digest moves.
+10. An image build that uses the Actions cache (`type=gha`) gives
+    `cache-from` and `cache-to` a `scope` that names its `target`. Without
+    one every image shares the scope `buildkit`, and each export replaces
+    that scope's index: an image finds its build stages in the cache only
+    when it was the last image exported, and otherwise rebuilds them all.
+11. An image build never sets `no-cache` and `no-cache-filters` in the same
+    run: buildx refuses the two together. A build that uses both turns
+    `no-cache` on only on release tags and `no-cache-filters` only off them.
+    Nothing else catches this before a release: the tag is the only run that
+    sets `no-cache`.
 
 The parsing is line-based on purpose. The runner's Python has no YAML parser,
 and these workflows keep one layout: jobs at two spaces, steps at six.
@@ -21,6 +50,7 @@ Usage: check-workflow-policy.py [workflows-dir]
 """
 import pathlib
 import re
+import shlex
 import sys
 
 KEY_MATERIAL = {
@@ -41,7 +71,27 @@ EXISTENCE = r"secrets\.{}\s*(?:!=|==)\s*''"
 NPM = re.compile(r'(?:^|[\s;&|(])(?:npm|npx|pnpm|yarn)(?:\s|$)')
 NPM_OK = re.compile(r'\bnpm\b.*\bci\b.*--ignore-scripts')
 GHA_CACHE = re.compile(r'^\s*(cache-from|cache-to):\s*(.*)$')
+KEY_JOB_ACTION = re.compile(r'^actions/[A-Za-z0-9_.-]+@')
+ID_TOKEN = re.compile(r'(?:^\s+|[{,]\s*)id-token:\s*write\b')
+WRITE_ALL = re.compile(r'^\s*permissions:\s*write-all\b')
+PERMISSIONS_KEY = re.compile(r'^    permissions:')
+WITH_BLOCK = re.compile(r'^(\s*)(?:-\s+)?with:\s*(.*)$')
+WITH_KV = re.compile(r'^([A-Za-z0-9_-]+):\s*(.*)$')
 TAG_GUARD = "startsWith(github.ref, 'refs/tags/')"
+ONLY_ON_TAGS = f'${{{{ {TAG_GUARD} }}}}'
+OFF_TAGS = re.compile(r"^\$\{\{\s*!" + re.escape(TAG_GUARD) + r"\s*&&\s*([^|&]+?)\s*\|\|\s*''\s*\}\}$")
+TEMPLATE = re.compile(r'^\$\{\{\s*(.*?)\s*\}\}$')
+DOCKER_RUN = re.compile(r'(?:^|[\s;&|(])docker\s+(?:container\s+)?run\s+(.*)$')
+DIGEST = re.compile(r'@sha256:[0-9a-f]{64}$')
+SHELL_VAR = re.compile(r'^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))$')
+ASSIGNMENT = re.compile(r'^(?:export\s+|local\s+|readonly\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$')
+COMMAND_OUTPUT = re.compile(r'^"?\$\(')
+# The `docker run` options that take no value. Any other option takes the next
+# word as its value, unless it is written --option=value.
+RUN_FLAGS = {
+    '--rm', '-d', '--detach', '-i', '--interactive', '-t', '--tty', '-it', '-ti',
+    '--init', '--privileged', '--read-only', '--no-healthcheck', '-P', '--publish-all',
+}
 
 
 def parse(path):
@@ -106,6 +156,110 @@ def commands(step):
                 yield n, rest
 
 
+def shell_commands(step):
+    """A step's shell commands, each with its `\\` continuation lines joined,
+    numbered by the line it starts on."""
+    start, parts = None, []
+    for n, line in commands(step):
+        if start is None:
+            start = n
+        if line.endswith('\\'):
+            parts.append(line[:-1].strip())
+            continue
+        parts.append(line)
+        yield start, ' '.join(parts)
+        start, parts = None, []
+    if parts:
+        yield start, ' '.join(parts)
+
+
+def run_image(command):
+    """The image a `docker run` command starts, '' if none can be told apart,
+    None if the command is no `docker run`."""
+    match = DOCKER_RUN.search(command)
+    if not match:
+        return None
+    try:
+        words = shlex.split(match.group(1))
+    except ValueError:
+        return ''
+    takes_value = False
+    for word in words:
+        if takes_value:
+            takes_value = False
+        elif word.startswith('-'):
+            takes_value = '=' not in word and word not in RUN_FLAGS
+        else:
+            return word
+    return ''
+
+
+def unpinned_image(image, values):
+    """Why a `docker run` image is not pinned by digest; '' when it is. values
+    holds the shell variables the step sets, as written."""
+    var = SHELL_VAR.match(image)
+    if var:
+        name = var.group(1) or var.group(2)
+        value = values.get(name)
+        if value is None:
+            return f'an image from ${name}, which the step does not set'
+        if COMMAND_OUTPUT.match(value):
+            return ''
+        image = clean_yaml_scalar(value)
+    elif '$' in image:
+        return f'an image named with variables ({image})'
+    if DIGEST.search(image):
+        return ''
+    return f'image {image}' if image else 'an image the check cannot find'
+
+
+def clean_yaml_scalar(raw):
+    val = raw.strip()
+    if val.startswith('#'):
+        return ''
+    val = re.sub(r'\s+#.*$', '', val).strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        val = val[1:-1].strip()
+    return val
+
+
+def with_inputs(step):
+    """The key/value pairs inside a step's `with:` block (empty if none or flow)."""
+    inputs = {}
+    with_indent = None
+    key_indent = None
+    for _, line in step:
+        if with_indent is not None:
+            stripped = line.strip()
+            if not stripped or stripped.startswith('#'):
+                continue
+            indent = len(line) - len(line.lstrip())
+            if indent <= with_indent:
+                with_indent = None
+                key_indent = None
+            else:
+                if key_indent is None:
+                    key_indent = indent
+                if indent == key_indent:
+                    match = WITH_KV.match(stripped)
+                    if match:
+                        inputs[match.group(1)] = clean_yaml_scalar(match.group(2))
+                continue
+        match = WITH_BLOCK.match(line)
+        if match and not clean_yaml_scalar(match.group(2)):
+            with_indent = len(match.group(1))
+            key_indent = None
+    return inputs
+
+
+def grants_oidc(lines):
+    for _, line in lines:
+        code = line.split('#', 1)[0]
+        if ID_TOKEN.search(code) or WRITE_ALL.match(code):
+            return True
+    return False
+
+
 def check(path):
     problems = []
     name = path.name
@@ -141,6 +295,69 @@ def check(path):
     for job_name, job in jobs.items():
         for n, secret in key_refs(job['head']):
             report(n, f'secrets.{secret} is set for all of job {job_name}; set it in the env of the step that uses it')
+
+    preamble_oidc = grants_oidc(preamble)
+
+    for job_name, job in jobs.items():
+        lines = job['head'] + [line for step in job['steps'] for line in step]
+        holds_keys = any(True for _ in key_refs(lines))
+        has_job_perms = any(PERMISSIONS_KEY.match(line) for _, line in job['head'])
+        oidc = grants_oidc(job['head']) if has_job_perms else preamble_oidc
+        for step in job['steps']:
+            ref = uses_of(step)
+            first = step[0][0]
+            # 6. Only GitHub's own actions beside the keys.
+            if holds_keys and ref and not ref.startswith('./') and not KEY_JOB_ACTION.match(ref):
+                report(first, f'{job_name} holds signing key material and runs {ref.split("@")[0]}; run it in a job without the keys')
+            # 7. Artifacts by ID where keys or an OIDC token are.
+            if (holds_keys or oidc) and ref.startswith('actions/download-artifact@'):
+                inputs = with_inputs(step)
+                if not inputs.get('artifact-ids') or inputs.keys() & {'name', 'pattern'}:
+                    report(first, f'{job_name} takes an artifact by name or pattern; take it by its ID (artifact-ids)')
+            # 8. docker run images pinned by digest.
+            values = {}
+            for n, command in shell_commands(step):
+                match = ASSIGNMENT.match(command)
+                if match:
+                    values[match.group(1)] = match.group(2).strip()
+                image = run_image(command)
+                if image is not None:
+                    problem = unpinned_image(image, values)
+                    if problem:
+                        report(n, f'{job_name} runs {problem}; pin it by digest (name:tag@sha256:...)')
+
+    for job_name, job in jobs.items():
+        for step in job['steps']:
+            if not uses_of(step).startswith('docker/build-push-action@'):
+                continue
+            inputs = with_inputs(step)
+            target = inputs.get('target', '')
+            # 9. A cached image build rebuilds the stage it ships.
+            if inputs.get('cache-from'):
+                filters = inputs.get('no-cache-filters', '')
+                off_tags = OFF_TAGS.match(filters)
+                if off_tags and OFF_TAGS.match(inputs['cache-from']):
+                    # Both only off release tags: compare what they name there.
+                    rebuilt = [off_tags.group(1)]
+                    shipped = TEMPLATE.sub(r'\1', target)
+                else:
+                    rebuilt = [stage.strip() for stage in filters.split(',')]
+                    shipped = target
+                if not target or shipped not in rebuilt:
+                    report(step[0][0], f'{job_name} builds an image from a layer cache without rebuilding the stage it ships; '
+                                       'set `target` and name it in `no-cache-filters` (one line)')
+            # 11. Never both options in one run.
+            if inputs.get('no-cache', 'false') not in ('', 'false') and inputs.get('no-cache-filters'):
+                if inputs['no-cache'] != ONLY_ON_TAGS or not OFF_TAGS.match(inputs['no-cache-filters']):
+                    report(step[0][0], f'{job_name} can set `no-cache` and `no-cache-filters` in the same run, which buildx refuses; '
+                                       f'use {ONLY_ON_TAGS} for the first and guard the second with !{TAG_GUARD}')
+            # 10. One Actions cache scope per image.
+            target_name = TEMPLATE.sub(r'\1', target)
+            for key in ('cache-from', 'cache-to'):
+                value = inputs.get(key, '')
+                if 'type=gha' in value and ('scope=' not in value or target_name not in value):
+                    report(step[0][0], f'{job_name} {key} uses the Actions cache without a scope named after its target; '
+                                       "add one, e.g. format('type=gha,scope={0}', matrix.target)")
 
     for job_name, job in jobs.items():
         saves_go_cache = False

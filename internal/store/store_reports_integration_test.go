@@ -26,6 +26,8 @@ type reportFixture struct {
 	minePrefix    string
 	mineHost      string
 	theirHost     string
+	mineAgentID   string
+	theirAgentID  string
 	mineClientID  string
 	theirClientID string
 	mineSiteID    string
@@ -89,6 +91,7 @@ func newReportFixture(t *testing.T) reportFixture {
 			t.Fatal(err)
 		}
 	}
+	f.mineAgentID, f.theirAgentID = mineAgent.ID, theirAgent.ID
 
 	scoped, err := st.CreateUserWithScopes(ctx, "scoped-"+suffix, "hash", models.RoleTech,
 		[]models.UserScope{{ScopeType: models.ScopeClient, ScopeID: mine.ID}})
@@ -316,5 +319,49 @@ func TestMachinesSummaryIncludesDevicesWithoutInventoryIntegration(t *testing.T)
 	}
 	if total < 3 {
 		t.Errorf("machines summary counted %d; the device that never reported inventory is missing", total)
+	}
+}
+
+// Every report row names its machine as the device list does: the hostname the
+// device reports and the Description an operator gave it, each the device's
+// own and never a neighbour's.
+func TestReportRowsCarryTheDeviceDescriptionIntegration(t *testing.T) {
+	f := newReportFixture(t)
+	const desc = "Front desk PC"
+	if err := f.st.SetAgentMeta(f.ctx, f.mineAgentID, desc, "private note"); err != nil {
+		t.Fatal(err)
+	}
+	filter := ReportFilter{ScopeUserID: f.fullUser}
+	want := map[string]string{f.mineHost: desc, f.theirHost: ""}
+	check := func(report, host, got string) {
+		t.Helper()
+		if exp, ok := want[host]; ok && got != exp {
+			t.Errorf("%s report: %s has description %q, want %q", report, host, got, exp)
+		}
+	}
+
+	software, err := f.st.SoftwareReport(f.ctx, filter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hardware, err := f.st.HardwareReport(f.ctx, filter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	machines, err := f.st.MachinesReport(f.ctx, filter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(software) == 0 || len(hardware) == 0 || len(machines) == 0 {
+		t.Fatalf("empty report: software %d, hardware %d, machines %d rows", len(software), len(hardware), len(machines))
+	}
+	for _, r := range software {
+		check("software", r.Hostname, r.Description)
+	}
+	for _, r := range hardware {
+		check("hardware", r.Hostname, r.Description)
+	}
+	for _, r := range machines {
+		check("machines", r.Hostname, r.Description)
 	}
 }

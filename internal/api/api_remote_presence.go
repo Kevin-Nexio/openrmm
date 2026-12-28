@@ -1,13 +1,132 @@
 package api
 
 import (
+	"context"
+	"errors"
+	"log"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/p1ngu/rmm/internal/models"
 	"github.com/p1ngu/rmm/internal/remote"
+	"github.com/p1ngu/rmm/internal/store"
 )
+
+// remoteAccessInterval is how often live remote sessions are checked against
+// the access they were opened with.
+const remoteAccessInterval = 30 * time.Second
+
+var (
+	errRemotePermission = errors.New("remote permission was revoked")
+	errRemoteScope      = errors.New("device is outside your current access scope")
+)
+
+// remoteAccess checks that an identity may have this kind of session on a
+// device: when its viewer connects, and for as long as the session lasts.
+func (s *Server) remoteAccess(ctx context.Context, identity authenticatedIdentity, provider, agentID string) error {
+	permission := models.PermDevicesRemote
+	switch provider {
+	case "files":
+		permission = models.PermDevicesFiles
+	case "terminal":
+		permission = models.PermDevicesTerminal
+	}
+	permissions, err := s.permissionsForRole(ctx, identity.role)
+	if err != nil {
+		return err
+	}
+	if !permissionSet(permissions)[permission] {
+		return errRemotePermission
+	}
+	if identity.scopeUser == "" {
+		return nil
+	}
+	allowed, err := s.store.AgentAllowedForUser(ctx, identity.scopeUser, agentID)
+	if err == nil && !allowed {
+		return errRemoteScope
+	}
+	return err
+}
+
+// viewerAccessEnded reports whether a viewer could no longer connect with the
+// sign-in or API token it used. A database error is not an answer.
+func (s *Server) viewerAccessEnded(ctx context.Context, v remote.Viewer) (bool, error) {
+	if v.Login == "" {
+		return false, nil
+	}
+	identity, err := s.authenticateHash(ctx, "/ws/remote", v.Login)
+	if err == nil {
+		err = s.remoteAccess(ctx, identity, v.Kind, v.AgentID)
+	}
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, errRemotePermission) || errors.Is(err, errRemoteScope) {
+		return true, nil
+	}
+	return false, err
+}
+
+// endRemoteWithoutAccess ends the live remote sessions whose viewer could no
+// longer connect. Whatever signs someone out calls it; RunRemoteAccess covers
+// the rest. Given logins, it looks only at the sessions opened with those.
+func (s *Server) endRemoteWithoutAccess(logins ...string) {
+	ctx, cancel := context.WithTimeout(context.Background(), remoteAccessInterval/2)
+	defer cancel()
+	var ended []remote.Viewer
+	var failed error
+	for _, v := range s.presence.All() {
+		if len(logins) > 0 && !slices.Contains(logins, v.Login) {
+			continue
+		}
+		gone, err := s.viewerAccessEnded(ctx, v)
+		if gone {
+			ended = append(ended, v)
+		}
+		if err != nil {
+			failed = err
+		}
+	}
+	if failed != nil {
+		log.Printf("remote access: could not check every live session, trying again within %s: %v", remoteAccessInterval, failed)
+	}
+	// All at once: a viewer that stopped reading takes a second to close, and
+	// must not keep the others open meanwhile. Nor may checks that ran out of
+	// time: the closes have their own.
+	closing, done := context.WithTimeout(context.Background(), remoteAccessInterval/2)
+	defer done()
+	var wg sync.WaitGroup
+	for _, v := range ended {
+		s.presence.Remove(v.AgentID, v.SessionID)
+		wg.Go(func() {
+			s.relay.CloseSession(v.SessionID, remote.CloseAccessEnded, "access_ended")
+			_ = s.store.SetRemoteSessionStatus(closing, v.SessionID, "ended")
+			if v.Kind == "native" {
+				s.sponsorLeft(v.AgentID, v.User)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// RunRemoteAccess ends the remote sessions whose access ended in a way nobody
+// announced: a sign-in or token that expired, a permission taken from a role, a
+// scope or a device that changed, an account the database disabled (migration
+// 006), or a check that failed earlier.
+func (s *Server) RunRemoteAccess(ctx context.Context) {
+	ticker := time.NewTicker(remoteAccessInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.endRemoteWithoutAccess()
+		}
+	}
+}
 
 // listRemotePresence reports the live remote attachments, either for the whole
 // fleet or for one device (?agent_id=...). The console polls it so a technician

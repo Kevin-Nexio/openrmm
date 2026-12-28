@@ -2,10 +2,12 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 
 	"github.com/p1ngu/rmm/internal/models"
 )
@@ -62,8 +64,8 @@ func targetAuditDetail(name string, in assignmentTarget) []byte {
 
 // ---- exceptions ----
 
-// listPolicyExclusions lists the devices a policy leaves out. A restricted
-// reader sees only devices it may see.
+// listPolicyExclusions lists the clients, sites, departments and devices a
+// policy leaves out. A restricted reader sees only those it may see.
 func (s *Server) listPolicyExclusions(w http.ResponseWriter, r *http.Request) {
 	s.listExclusions(w, r, false)
 }
@@ -78,85 +80,172 @@ func (s *Server) listExclusions(w http.ResponseWriter, r *http.Request, patch bo
 		return
 	}
 	out, err := s.store.ListExclusions(r.Context(), patch, id)
+	if err == nil {
+		out, err = s.visibleExclusions(r, out)
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if s.scopeUserID(r) != "" {
-		visible := out[:0]
-		for _, e := range out {
-			if s.agentAllowed(r, e.AgentID) {
-				visible = append(visible, e)
-			}
-		}
-		out = visible
-	}
 	writeJSON(w, http.StatusOK, map[string]any{"exclusions": out})
 }
 
-// addPolicyExclusion leaves a device out of a policy, whichever assignment
-// reaches it. Narrowing a policy is a policy change, so it takes the same
-// permission and principal as assigning one.
+// visibleExclusions keeps, for a restricted reader, the exceptions it may see
+// (store.ExceptionVisibleToUser). An unrestricted one sees all of them.
+func (s *Server) visibleExclusions(r *http.Request, all []models.PolicyExclusion) ([]models.PolicyExclusion, error) {
+	uid := s.scopeUserID(r)
+	if uid == "" {
+		return all, nil
+	}
+	visible := []models.PolicyExclusion{}
+	for _, e := range all {
+		ok, err := s.store.ExceptionVisibleToUser(r.Context(), uid, e.Scope())
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			visible = append(visible, e)
+		}
+	}
+	return visible, nil
+}
+
+// addPolicyExclusion leaves a client, site, department or device out of a
+// policy, whichever assignment reaches it. Narrowing a policy is a policy
+// change, so it takes the same permission and principal as assigning one.
 func (s *Server) addPolicyExclusion(w http.ResponseWriter, r *http.Request) {
-	s.changeExclusion(w, r, false, true)
+	s.addExclusion(w, r, false)
 }
 
 func (s *Server) removePolicyExclusion(w http.ResponseWriter, r *http.Request) {
-	s.changeExclusion(w, r, false, false)
+	s.removeExclusion(w, r, false)
 }
 
 func (s *Server) addPatchPolicyExclusion(w http.ResponseWriter, r *http.Request) {
-	s.changeExclusion(w, r, true, true)
+	s.addExclusion(w, r, true)
 }
 
 func (s *Server) removePatchPolicyExclusion(w http.ResponseWriter, r *http.Request) {
-	s.changeExclusion(w, r, true, false)
+	s.removeExclusion(w, r, true)
 }
 
-func (s *Server) changeExclusion(w http.ResponseWriter, r *http.Request, patch, add bool) {
+// exclusionTarget is the body that adds an exception: a scope, or the
+// agent_id form from when only a device could be left out. It embeds the
+// assignment body to refuse a filter rather than ignore it: an exception with
+// role "server" would otherwise leave out the whole site.
+type exclusionTarget struct {
+	AgentID string `json:"agent_id"`
+	assignmentTarget
+}
+
+// scope validates the body's shape and returns what it leaves out.
+func (in exclusionTarget) scope() (models.ScopeRef, error) {
+	agentID := strings.TrimSpace(in.AgentID)
+	ref := models.ScopeRef{ScopeType: strings.TrimSpace(in.ScopeType), ScopeID: strings.TrimSpace(in.ScopeID)}
+	switch {
+	case agentID != "" && (ref.ScopeType != "" || ref.ScopeID != ""):
+		return ref, errors.New("send scope_type and scope_id, or agent_id, not both")
+	case agentID != "":
+		ref = models.DeviceScope(agentID)
+	case ref.ScopeType == "" || ref.ScopeID == "":
+		return ref, errors.New("scope_type and scope_id (or agent_id) required")
+	}
+	if in.OS != "" || in.Role != "" {
+		return ref, errors.New("an exception leaves out everything in its scope: it takes no os or role")
+	}
+	if err := ref.ValidateException(); err != nil {
+		return ref, err
+	}
+	id, err := uuid.Parse(ref.ScopeID)
+	if err != nil {
+		return ref, errors.New("invalid " + ref.ScopeType + " id")
+	}
+	ref.ScopeID = id.String()
+	return ref, nil
+}
+
+func (s *Server) addExclusion(w http.ResponseWriter, r *http.Request, patch bool) {
 	id := chi.URLParam(r, "id")
 	if !s.requirePolicyKind(w, r, patch, id, true) {
 		return
 	}
-	agentID := chi.URLParam(r, "agentID")
-	if add {
-		var in struct {
-			AgentID string `json:"agent_id"`
-		}
-		if err := decode(r, &in); err != nil || strings.TrimSpace(in.AgentID) == "" {
-			writeErr(w, http.StatusBadRequest, "agent_id required")
-			return
-		}
-		agentID = strings.TrimSpace(in.AgentID)
-	}
-	if !s.requireAgent(w, r, agentID) {
+	var in exclusionTarget
+	if err := decode(r, &in); err != nil {
+		writeErr(w, http.StatusBadRequest, "scope_type and scope_id (or agent_id) required")
 		return
 	}
-	var err error
-	if add {
-		err = s.store.AddExclusion(r.Context(), patch, id, agentID, actorOf(r))
-	} else {
-		var removed bool
-		if removed, err = s.store.RemoveExclusion(r.Context(), patch, id, agentID); err == nil && !removed {
-			writeErr(w, http.StatusNotFound, "the device is not excluded from this policy")
-			return
-		}
+	scope, err := in.scope()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
 	}
+	if !s.requireScope(w, r, scope.ScopeType, scope.ScopeID) {
+		return
+	}
+	if err := s.store.AddExclusion(r.Context(), patch, id, scope, actorOf(r)); err != nil {
+		writeErr(w, httpStatusFor(err), err.Error())
+		return
+	}
+	s.auditExclusion(r, patch, "exclude", id, scope)
+	s.listExclusions(w, r, patch)
+}
+
+// removeExclusion takes the scope from the route: {scopeType}/{scopeID}, or
+// {agentID} alone, the form from when only a device could be left out.
+func (s *Server) removeExclusion(w http.ResponseWriter, r *http.Request, patch bool) {
+	id := chi.URLParam(r, "id")
+	if !s.requirePolicyKind(w, r, patch, id, true) {
+		return
+	}
+	scope, err := exclusionTarget{AgentID: chi.URLParam(r, "agentID"), assignmentTarget: assignmentTarget{
+		ScopeType: chi.URLParam(r, "scopeType"), ScopeID: chi.URLParam(r, "scopeID"),
+	}}.scope()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// An unrestricted principal needs no lookup: an exception that is there can
+	// be removed whatever became of its scope.
+	if s.scopeUserID(r) != "" && !s.requireScope(w, r, scope.ScopeType, scope.ScopeID) {
+		return
+	}
+	removed, err := s.store.RemoveExclusion(r.Context(), patch, id, scope)
 	if err != nil {
 		writeErr(w, httpStatusFor(err), err.Error())
 		return
 	}
+	if !removed {
+		writeErr(w, http.StatusNotFound, "the policy has no such exception")
+		return
+	}
+	s.auditExclusion(r, patch, "include", id, scope)
+	s.listExclusions(w, r, patch)
+}
+
+// auditExclusion records an exception added ("exclude") or removed
+// ("include"). The target is the policy; the detail names what was left out,
+// so the entry still reads after it is deleted.
+func (s *Server) auditExclusion(r *http.Request, patch bool, verb, policyID string, scope models.ScopeRef) {
+	ctx := r.Context()
+	detail := map[string]string{"scope_type": scope.ScopeType, "scope_id": scope.ScopeID}
+	if scope.ScopeType == models.ScopeAgent {
+		if a, err := s.store.GetAgent(ctx, scope.ScopeID); err == nil {
+			detail["hostname"] = a.Hostname
+		}
+	} else if name, err := s.store.ScopeName(ctx, scope.ScopeType, scope.ScopeID); err == nil && name != "" {
+		detail["name"] = name
+	}
 	action := "policy."
 	if patch {
 		action = "patch.policy."
+		if p, err := s.store.GetPatchPolicy(ctx, policyID); err == nil {
+			detail["policy"] = p.Name
+		}
+	} else if p, err := s.store.GetPolicy(ctx, policyID); err == nil {
+		detail["policy"] = p.Name
 	}
-	if add {
-		action += "exclude"
-	} else {
-		action += "include"
-	}
-	_ = s.store.AddAudit(r.Context(), actorOf(r), action, id, s.deviceAuditLabel(r, agentID))
-	s.listExclusions(w, r, patch)
+	b, _ := json.Marshal(detail)
+	_ = s.store.AddAudit(ctx, actorOf(r), action+verb, policyID, b)
 }
 
 // requirePolicyKind applies requirePolicy or requirePatchPolicy.

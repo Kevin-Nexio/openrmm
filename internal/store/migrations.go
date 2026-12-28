@@ -159,8 +159,50 @@ var migrationV42SQL string
 //go:embed migrations/043_remote_e2e_key_review.sql
 var migrationV43SQL string
 
-//go:embed migrations/044_docker_inventory.sql
+//go:embed migrations/044_notification_delivery_context.sql
 var migrationV44SQL string
+
+//go:embed migrations/045_task_last_run_index.sql
+var migrationV45SQL string
+
+//go:embed migrations/046_macos_device_name.sql
+var migrationV46SQL string
+
+//go:embed migrations/047_job_task_timeout.sql
+var migrationV47SQL string
+
+//go:embed migrations/048_reboot_status.sql
+var migrationV48SQL string
+
+//go:embed migrations/049_patch_scan_state.sql
+var migrationV49SQL string
+
+//go:embed migrations/050_client_site_notification_routing.sql
+var migrationV50SQL string
+
+//go:embed migrations/051_check_failure_tasks.sql
+var migrationV51SQL string
+
+//go:embed migrations/052_remote_approval_and_branding.sql
+var migrationV52SQL string
+
+//go:embed migrations/053_remote_approval_proposals.sql
+var migrationV53SQL string
+
+//go:embed migrations/054_chat_session_pin.sql
+var migrationV54SQL string
+
+//go:embed migrations/055_device_events.sql
+var migrationV55SQL string
+
+//go:embed migrations/056_patch_install_request.sql
+var migrationV56SQL string
+
+//go:embed migrations/057_policy_scope_exceptions.sql
+var migrationV57SQL string
+
+//go:embed migrations/058_docker_inventory.sql
+var migrationV58SQL string
 
 var migrations = []migration{
 	{version: 1, name: "baseline", sql: migrationV1SQL},
@@ -206,7 +248,21 @@ var migrations = []migration{
 	{version: 41, name: "alert_email_safety", sql: migrationV41SQL},
 	{version: 42, name: "remote_e2e", sql: migrationV42SQL},
 	{version: 43, name: "remote_e2e_key_review", sql: migrationV43SQL},
-	{version: 44, name: "docker_inventory", sql: migrationV44SQL},
+	{version: 44, name: "notification_delivery_context", sql: migrationV44SQL},
+	{version: 45, name: "task_last_run_index", sql: migrationV45SQL},
+	{version: 46, name: "macos_device_name", sql: migrationV46SQL},
+	{version: 47, name: "job_task_timeout", sql: migrationV47SQL},
+	{version: 48, name: "reboot_status", sql: migrationV48SQL},
+	{version: 49, name: "patch_scan_state", sql: migrationV49SQL},
+	{version: 50, name: "client_site_notification_routing", sql: migrationV50SQL},
+	{version: 51, name: "check_failure_tasks", sql: migrationV51SQL},
+	{version: 52, name: "remote_approval_and_branding", sql: migrationV52SQL},
+	{version: 53, name: "remote_approval_proposals", sql: migrationV53SQL},
+	{version: 54, name: "chat_session_pin", sql: migrationV54SQL},
+	{version: 55, name: "device_events", sql: migrationV55SQL},
+	{version: 56, name: "patch_install_request", sql: migrationV56SQL},
+	{version: 57, name: "policy_scope_exceptions", sql: migrationV57SQL},
+	{version: 58, name: "docker_inventory", sql: migrationV58SQL},
 }
 
 // Migrate applies pending migrations atomically. The transaction-scoped lock

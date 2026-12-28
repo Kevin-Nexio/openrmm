@@ -97,17 +97,30 @@ jobs:
             VERSION=${{ steps.meta.outputs.version }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          # Layer cache in the registry: without it every run recompiles the Go
-          # binary and reinstalls npm, which is most of the minutes this
-          # workflow costs.
+          # Layer cache in the Actions cache: without it every run recompiles
+          # the Go binary and reinstalls npm, which is most of the minutes this
+          # workflow costs. Each image keeps its own scope: in a shared one
+          # (the default, `buildkit`) each export replaces the index, and an
+          # image finds its build stages only when it was the last exported.
           #
           # Except on a release tag. A tag run can read the cache that branch
           # runs wrote, so a released image would otherwise ship layers (the
           # npm install, the frontend build) that this run never built. A
           # release image is built from scratch and leaves no cache behind.
           no-cache: ${{ startsWith(github.ref, 'refs/tags/') }}
-          cache-from: ${{ !startsWith(github.ref, 'refs/tags/') && 'type=gha' || '' }}
-          cache-to: ${{ !startsWith(github.ref, 'refs/tags/') && 'type=gha,mode=max' || '' }}
+          cache-from: ${{ !startsWith(github.ref, 'refs/tags/') && format('type=gha,scope={0}', matrix.target) || '' }}
+          cache-to: ${{ !startsWith(github.ref, 'refs/tags/') && format('type=gha,mode=max,scope={0}', matrix.target) || '' }}
+          # The stage the image ships is always rebuilt; only the build stages
+          # it copies from (the Go binary, the console bundle) come from the
+          # cache. Its `apk upgrade` gives a different answer whenever Alpine
+          # publishes a fix, but nothing it reads changes, so a cached copy
+          # would be kept until the base image's digest moved: `main` images
+          # kept a busybox that Alpine had already fixed. Rebuilding the stage
+          # costs seconds.
+          #
+          # Empty on a release tag: `no-cache` already rebuilds every stage
+          # there, and buildx refuses the two options together.
+          no-cache-filters: ${{ !startsWith(github.ref, 'refs/tags/') && matrix.target || '' }}
           provenance: true
           sbom: true
 
@@ -144,9 +157,14 @@ jobs:
       # locally built lookalike. A finding here fails the run loudly, and the
       # tag can be withdrawn.
       #
-      # Runs the trivy image directly rather than the action, matching how
-      # ci.yml already does it — same pinning policy, and Dependabot's docker
-      # ecosystem tracks the tag.
+      # Runs the trivy image directly rather than the action, as ci.yml does:
+      # the image .github/trivy/Dockerfile pins by digest, which Dependabot's
+      # docker ecosystem keeps current. Only that file is checked out.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/trivy/Dockerfile
+          sparse-checkout-cone-mode: false
       # The name as it was pushed: registry paths are lower case, whatever the
       # owner's spelling, and a release tag v1.2.3 is published as 1.2.3 (the semver
       # pattern above). Either mismatch made trivy refuse the reference before
@@ -157,11 +175,15 @@ jobs:
           NAME: ${{ matrix.image }}
           REF: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
+          trivy=$(sed -n 's/^FROM \([^[:space:]]*\).*$/\1/p' .github/trivy/Dockerfile)
+          [[ $trivy =~ ^aquasec/trivy:[0-9][0-9.]*@sha256:[0-9a-f]{64}$ ]] \
+            || { echo "::error::.github/trivy/Dockerfile must name aquasec/trivy by tag and digest"; exit 1; }
           image="ghcr.io/${OWNER,,}/$NAME:${REF#v}"
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           docker run --rm \
             -v "$HOME/.docker/config.json:/root/.docker/config.json:ro" \
             -v "$HOME/.cache/trivy:/root/.cache/trivy" \
-            aquasec/trivy:0.58.1 image \
+            "$trivy" image \
               --exit-code 1 --severity CRITICAL,HIGH --ignore-unfixed --no-progress \
               "$image"

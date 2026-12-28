@@ -14,6 +14,14 @@ Defined in `internal/protocol`.
 1. Agent → `register`:
     - Explicit one-shot enrollment (`-enroll-only`): `{ "enroll_token": "...", "hostname", "os", "arch", "version", "device_public_key?": "..." }`
     - Later: `{ "agent_id": "...", "agent_token": "...", "hostname", ..., "device_public_key?": "...", "device_key_status?": "unavailable" }`
+    - Both may carry `chat_logo_sha256`, the remote chat logo the agent has cached
+      (also in `heartbeat`), so the server sends the image only when it is missing.
+    - Both may carry `computer_name`: a Mac's Computer Name (System Settings →
+      General → Sharing), beside the hostname its OS reports. Other OSes and
+      older agents omit it. The server keeps it only for a device enrolled as a Mac
+      (whatever OS a later registration claims), without control, invisible
+      formatting or line separator characters and at most 255 characters, and `devices.macos_name` chooses
+      which of the two names the console shows.
 2. Server validates (consumes the enroll token, or verifies the token hash) and
    replies:
     - `registered` → `{ "agent_id": "...", "agent_token": "...", "cancel_credential_rotation_id?": "..." }`
@@ -42,13 +50,14 @@ available only through explicit lab mode.
 
 | type | data | effect |
 |------|------|--------|
-| `heartbeat` | `{ logged_in_user? }` | refresh `last_seen`, mark online; agent 0.11+ sends the interactive user (`DOMAIN\user` on Windows, `""` when no one is logged in), which the server cleans (control and invisible characters removed, 256 characters at most) and stores. A non-empty user is also kept as the last logged-in user, which `""` does not clear. An agent that omits the field (older agents send `{}`) leaves the stored user alone |
+| `heartbeat` | `{ logged_in_user?, chat_logo_sha256? }` | refresh `last_seen`, mark online; agent 0.11+ sends the interactive user (`DOMAIN\user` on Windows, `""` when no one is logged in), which the server cleans (control and invisible characters removed, 256 characters at most) and stores. A non-empty user is also kept as the last logged-in user, which `""` does not clear. An agent that omits the field (older agents send `{}`) leaves the stored user alone |
 | `inventory` | `{ "data": {...} }` | upsert the inventory snapshot |
 | `job_result` | `{ job_id, exit_code, stdout, stderr, success }` | finalize the job (server replies `job_result_ack`) |
-| `patch_report` | `{ os, patches:[{identifier,title,classification,kb,reboot_required,...}] }` | upsert the device's missing patches ([16](16-patch-management.md)) |
+| `patch_report` | `{ os, request_id?, scan_mode?, error_code?, error?, patches:[{identifier,title,classification,kb,reboot_required,...}] }` | answer a `patch_scan`: echo its `request_id`; `scan_mode` is `cached`, `refreshed` or `native`; a failed scan sends a fixed `error_code`, and its findings are ignored. Older agents send no ID and are taken as `legacy` ([16](16-patch-management.md)) |
 | `patch_result` | `{ request_id, results:[{identifier,success,reboot_required,error}], reboot_required }` | record an install run |
 | `check_result` | `{ check_id, execution_id, value, output, success, timed_out }` | record one check run; the server replies `check_result_ack`. `value` carries the number for threshold checks (free %, load %, exit code), `success` the verdict for boolean ones (reachable / running / exit == 0). `timed_out` (agent 0.12.0) says the agent stopped the run at the check's timeout, so the check's timeout policy applies |
 | `remote_status` | (reserved) | native remote-session state |
+| `remote_consent` | `{ session_id, decision, endpoint_user? }` | outcome of a session that needs the user's approval: `approved`, `denied`, `timeout`, `no_user` or `unsupported`. Recorded once per session and audited as `remote.consent`; `endpoint_user` is who answered. Agent 0.15.0 and later |
 | `credential_rotated` | `{ rotation_id }` | confirm durable replacement storage; replacement-token reconnect commits it |
 | `credential_rotation_canceled` | `{ rotation_id }` | confirm durable restoration; re-sent until `credential_rotation_canceled_ack` arrives |
 
@@ -107,16 +116,16 @@ normally necessary.
 
 | type | data | effect |
 |------|------|--------|
-| `job` | `{ job_id, type, shell, script, params? }` | run it, reply with `job_result`. `type` `device_query` runs a built-in query instead of a shell; `params` are a released script's parameters (see below) |
+| `job` | `{ job_id, type, shell, script, timeout_sec?, params?, vars?, secret_vars? }` | run it, reply with `job_result`. `type` `device_query` runs a built-in query instead of a shell; `timeout_sec` bounds execution (5–86400s, default 600s; older agents ignore it and keep 10m); `params` are a released script's parameters (see below) |
 | `job_result_ack` | `{ job_id }` | confirm a `job_result` was durably recorded; the agent drops it from its retry outbox |
 | `check_result_ack` | `{ execution_id }` | same for a `check_result`, keyed by the execution rather than the check: a result may be re-sent until it is acknowledged |
-| `remote_start` | `{ session_id, agent_ticket, kind, allow_files, no_chat?, e2e?, viewer_key?, guest_mode? }` | connect a remote module to the relay; the agent derives `/ws/remote` from its own control WebSocket origin. When `e2e` is true, the agent/sidecar signs an ephemeral delegation with its device identity key and binds the handshake to `viewer_key` (and `guest_mode` enforces view/control restrictions locally on the endpoint) |
+| `remote_start` | `{ session_id, agent_ticket, kind, allow_files, no_chat?, e2e?, viewer_key?, guest_mode?, require_approval?, approval_timeout_sec?, requester_name?, chat_tech_name?, chat_company_name?, chat_logo_sha256?, chat_logo_png? }` | connect a remote module to the relay; the agent derives `/ws/remote` from its own control WebSocket origin. When `e2e` is true, the agent/sidecar signs an ephemeral delegation with its device identity key and binds the handshake to `viewer_key` (and `guest_mode` enforces view/control restrictions locally on the endpoint) |
 | `credential_rotate` | `{ rotation_id, agent_token }` | durably store the replacement credential, then reconnect with it |
 | `credential_rotation_cancel` | `{ rotation_id }` | durably restore the prior credential and confirm it |
 | `credential_rotation_canceled_ack` | `{ rotation_id }` | server recorded restoration; drop the persisted confirmation retry |
 | `job_cancel` | `{ job_id }` | stop a job: reject it if it has not started, or kill the running process |
 | `run_check` | `{ check_id, execution_id, type, config, timeout_sec }` | run one monitoring check now, reply with `check_result`. `execution_id` identifies this run, so a retry is recognised as the same observation rather than a new one ([10](10-monitoring-policies.md)) |
-| `patch_scan` | `{}` | scan for missing OS patches, reply with `patch_report` |
+| `patch_scan` | `{ request_id?, refresh_metadata? }` | scan for missing OS patches, reply with `patch_report` carrying the same `request_id`. `refresh_metadata` asks for an isolated APT catalog refresh first ([16](16-patch-management.md)) |
 | `patch_install` | `{ request_id, identifiers }` | install only the explicit approved identifiers; an empty list is rejected, reply with `patch_result` |
 | `reboot` | `{ delay_seconds }` | reboot the host |
 
@@ -125,6 +134,15 @@ media sidecar (screen + input); `"files"` spawns the same sidecar in
 **file-transfer-only mode** (no screen capture); `"terminal"` opens an **elevated
 interactive shell** in the agent process (real PTY on Unix / ConPTY on Windows)
 and bridges it to the relay. See [08-remote-access](08-remote-access.md).
+
+With `require_approval`, the agent asks the person at the device, showing
+`requester_name`, and waits `approval_timeout_sec` (600 s by default) before
+denying. It denies at once when nobody is signed in or its sidecar is older than
+0.20.0, and answers with `remote_consent`. When that person ends the session, the
+sidecar closes the relay with code `4414`. `chat_tech_name`, `chat_company_name`
+and the logo are the branding of the chat and approval windows;
+`chat_logo_png` (base64) is sent only while the agent has not cached the logo
+that `chat_logo_sha256` names.
 
 ### Credential rotation
 
@@ -174,7 +192,9 @@ after the fleet has the ticket-aware sidecar.
 The agent periodically checks `/dl/rmm-agent-<os>-<arch>` (HEAD, ETag) and, when
 the published build changes, downloads it, verifies its detached Ed25519
 signature when configured, validates it, atomically swaps the binary, and reloads
-(re-exec on Unix; a detached service restart on Windows). Disable with
+(re-exec on Unix; a detached service restart on Windows). A running job holds
+the reload back to a later check, for up to 24 hours (the longest a job may
+run); past that the agent updates anyway. Disable with
 `RMM_AUTO_UPDATE=0`; tune the cadence with `RMM_UPDATE_INTERVAL` (default 30m).
 Use `RMM_UPDATE_VERIFY=strict` and `RMM_UPDATE_PUBLIC_KEY` for production. See
 [02-getting-started](02-getting-started.md#updating-agents-self-update) and
@@ -221,8 +241,11 @@ line break, and any parameter on a `cmd` job (cmd expands variables into its own
 command line). Agents before 0.10.0 ignore `params`, which is why the server
 refuses parameterised jobs and device queries for them.
 
-Execution is bounded by a 10-minute timeout; stdout/stderr and the exit code are
-returned.
+Execution is bounded by `timeout_sec` (5–86400s, default 600s / 10 minutes;
+older agents ignore `timeout_sec` and keep the 10-minute default). When a script
+exceeds its timeout, the agent kills its process tree, appends
+`[timed out after <duration>]` to `stderr`, and reports a non-zero exit code.
+Otherwise stdout/stderr and the exit code are returned.
 
 ### Python
 

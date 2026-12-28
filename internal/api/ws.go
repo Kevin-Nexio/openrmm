@@ -19,6 +19,7 @@ import (
 	"github.com/p1ngu/rmm/internal/models"
 	"github.com/p1ngu/rmm/internal/protocol"
 	"github.com/p1ngu/rmm/internal/remote"
+	"github.com/p1ngu/rmm/internal/settings"
 	"github.com/p1ngu/rmm/internal/store"
 )
 
@@ -93,6 +94,9 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 				err = errors.New("agent was revoked during enrollment")
 			} else {
 				ch, err = s.attachAgentConnection(ctx, agentID, ip, reg.Version, conn)
+				if err == nil {
+					s.remote.SetAgentLogoSHA(agentID, reg.ChatLogoSHA256)
+				}
 			}
 			unlock()
 		}
@@ -101,6 +105,9 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		agentID, token, cancelCredentialRotationID, err = s.registerAgent(ctx, &reg, ip)
 		if err == nil {
 			ch, err = s.attachAgentConnection(ctx, agentID, ip, reg.Version, conn)
+			if err == nil {
+				s.remote.SetAgentLogoSHA(agentID, reg.ChatLogoSHA256)
+			}
 		}
 		unlock()
 	}
@@ -148,6 +155,29 @@ func (s *Server) attachAgentConnection(ctx context.Context, agentID, ip, version
 	return ch, nil
 }
 
+// agentNames are the names a registering device reports, and the one the
+// console shows for it as devices.macos_name asks. A Computer Name is kept only
+// from a Mac, cleaned of control characters; other OSes send none.
+func (s *Server) agentNames(ctx context.Context, reg *protocol.RegisterReq) store.AgentNames {
+	computerName := ""
+	if models.IsMacOS(reg.OS) {
+		computerName = models.CleanComputerName(reg.ComputerName)
+	}
+	source := models.MacOSNameHostname
+	if computerName != "" {
+		// Read only when there is a choice to make; a settings error keeps the
+		// default, the hostname every agent reported before the option.
+		if eff, err := settings.Effective(ctx, s.store, s.cfg); err == nil {
+			source = eff.MacOSNameSource
+		}
+	}
+	return store.AgentNames{
+		Shown:        models.ShownHostname(source, reg.OS, reg.Hostname, computerName),
+		Reported:     reg.Hostname,
+		ComputerName: computerName,
+	}
+}
+
 // registerAgent validates the handshake. On enrollment it returns a freshly
 // minted agent token; on re-auth the returned token is empty (the agent keeps
 // the one it already stored).
@@ -162,7 +192,7 @@ func (s *Server) registerAgent(ctx context.Context, reg *protocol.RegisterReq, i
 		// transaction that consumes the token and creates the agent.
 		limit := s.enforcedDeviceLimit(time.Now())
 		token = auth.NewToken()
-		a, err := s.store.EnrollAgent(ctx, reg.EnrollToken, limit, reg.Hostname, reg.OS, reg.Arch, reg.Version, auth.Hash(token), reg.DevicePublicKey)
+		a, err := s.store.EnrollAgent(ctx, reg.EnrollToken, limit, s.agentNames(ctx, reg), reg.OS, reg.Arch, reg.Version, auth.Hash(token), reg.DevicePublicKey)
 		if errors.Is(err, devicelimit.ErrLimitReached) {
 			go s.observeDeviceLimitNow()
 			return "", "", "", errors.New(devicelimit.RefusalMessage(limit))
@@ -207,7 +237,7 @@ func (s *Server) registerAgent(ctx context.Context, reg *protocol.RegisterReq, i
 	s.reportDeviceKeyOutcome(ctx, reg.AgentID, reg.Hostname, ip, reg.Version, outcome)
 	// The OS on record is the enrolled one; a device naming another is not
 	// believed (policies filter on the OS) and is worth an operator's look.
-	if err := s.store.RefreshAgentInfo(ctx, reg.AgentID, reg.Hostname, reg.OS, reg.Arch, reg.Version); errors.Is(err, store.ErrAgentOSChanged) {
+	if err := s.store.RefreshAgentInfo(ctx, reg.AgentID, s.agentNames(ctx, reg), reg.OS, reg.Arch, reg.Version); errors.Is(err, store.ErrAgentOSChanged) {
 		log.Printf("agent: kept the enrolled OS agent=%s reported=%.32q", reg.AgentID, reg.OS)
 	}
 	cancelCredentialRotationID, err = s.store.PendingAgentCredentialRotationCancellation(ctx, reg.AgentID)
@@ -227,7 +257,9 @@ func (s *Server) detachAgentConnection(ctx context.Context, agentID string, ch c
 	unlock := s.lockAgentLifecycle(agentID)
 	defer unlock()
 	if s.hub.Remove(agentID, ch) {
+		s.remote.ClearAgentLogoSHA(agentID)
 		_ = s.store.SetAgentStatus(ctx, agentID, models.AgentOffline)
+		_ = s.store.ReleaseOfflinePatchScan(ctx, agentID)
 	}
 }
 
@@ -248,12 +280,21 @@ func (s *Server) handleAgentFrame(ctx context.Context, agentID string, ch chan [
 	case protocol.MsgHeartbeat:
 		// The logged-in user is device data: cleaned before it is stored.
 		var hb protocol.HeartbeatMsg
-		_ = json.Unmarshal(env.Data, &hb)
+		if len(env.Data) > 0 && json.Unmarshal(env.Data, &hb) != nil {
+			_ = s.store.TouchAgent(ctx, agentID)
+			return
+		}
 		if hb.LoggedInUser != nil {
 			clean := models.CleanLoggedInUser(*hb.LoggedInUser)
 			hb.LoggedInUser = &clean
 		}
+		if hb.ChatLogoSHA256 != nil {
+			s.remote.SetAgentLogoSHA(agentID, *hb.ChatLogoSHA256)
+		}
 		_ = s.store.TouchAgentSession(ctx, agentID, hb.LoggedInUser)
+		if err := s.store.ObserveReboot(ctx, agentID, hb.Reboot); err != nil {
+			logAgentStoreError("reboot", agentID, err)
+		}
 	case protocol.MsgDockerSnapshot:
 		var snapshot protocol.DockerSnapshot
 		if len(env.Data) > protocol.MaxDockerSnapshotBytes || json.Unmarshal(env.Data, &snapshot) != nil || snapshot.Validate() != nil {
@@ -320,7 +361,7 @@ func (s *Server) handleAgentFrame(ctx context.Context, agentID string, ch chan [
 		var res protocol.PatchResultMsg
 		if json.Unmarshal(env.Data, &res) == nil {
 			if err := s.patches.OnResult(ctx, agentID, &res); err != nil {
-				log.Printf("patch result error: %v", err)
+				logAgentStoreError("patch result", agentID, err)
 			}
 		}
 	case protocol.MsgRemoteQueryResult:
@@ -330,6 +371,37 @@ func (s *Server) handleAgentFrame(ctx context.Context, agentID string, ch chan [
 		}
 	case protocol.MsgRemoteStatus:
 		// Reserved for native remote-session state updates from the agent.
+	case protocol.MsgRemoteConsent:
+		var msg protocol.RemoteConsentMsg
+		if json.Unmarshal(env.Data, &msg) == nil && msg.SessionID != "" && models.ValidRemoteConsentDecision(msg.Decision) {
+			createdBy, recorded, err := s.store.RecordRemoteConsent(ctx, msg.SessionID, agentID, msg.Decision)
+			if err != nil {
+				logAgentStoreError("remote consent", agentID, err)
+				return
+			}
+			if !recorded {
+				return
+			}
+			if msg.Decision == models.RemoteConsentApproved {
+				s.presence.MarkApproved(agentID, msg.SessionID)
+			}
+			host := ""
+			if ag, err := s.store.GetAgent(ctx, agentID); err == nil && ag != nil {
+				host = ag.Hostname
+			}
+			detail, _ := json.Marshal(map[string]any{
+				"session":       msg.SessionID,
+				"decision":      msg.Decision,
+				"endpoint_user": models.CleanLoggedInUser(msg.EndpointUser),
+				"host":          host,
+				"requester":     createdBy,
+			})
+			actor := createdBy
+			if actor == "" {
+				actor = "agent"
+			}
+			_ = s.store.AddAudit(ctx, actor, "remote.consent", agentID, detail)
+		}
 	case protocol.MsgCredentialRotated:
 		// The replacement reconnect is the commit point. This acknowledgement only
 		// confirms local durability and must not race a requested cancellation.
@@ -349,6 +421,17 @@ func (s *Server) handleAgentFrame(ctx context.Context, agentID string, ch chan [
 			s.hub.Send(agentID, frame)
 		}
 	}
+}
+
+// logAgentStoreError records database failures from untrusted endpoint frames
+// without echoing raw endpoint text that PostgreSQL error details may contain.
+func logAgentStoreError(op, agentID string, err error) {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		log.Printf("%s: persistence failed agent=%s sqlstate=%s", op, agentID, pgErr.Code)
+		return
+	}
+	log.Printf("%s: failed agent=%s error_type=%T", op, agentID, err)
 }
 
 // writePump drains the hub channel to the socket and keeps the link alive.
@@ -420,7 +503,7 @@ func (s *Server) handleRelayWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing relay ticket", http.StatusUnauthorized)
 		return
 	}
-	viewerSubject := ""
+	viewerSubject, viewerLogin := "", ""
 	// guestShare is set when the viewer is a guest a technician let in: it
 	// authenticates with its guest credential instead of an operator token,
 	// and every frame of its session is filtered (remote.GuestPolicy).
@@ -444,26 +527,22 @@ func (s *Server) handleRelayWS(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid or expired session", http.StatusForbidden)
 			return
 		}
-		permission := models.PermDevicesRemote
-		switch metadata.Provider {
-		case "files":
-			permission = models.PermDevicesFiles
-		case "terminal":
-			permission = models.PermDevicesTerminal
-		}
-		permissions, permissionErr := s.permissionsForRole(r.Context(), identity.role)
-		if permissionErr != nil || !permissionSet(permissions)[permission] {
-			http.Error(w, "remote permission was revoked", http.StatusForbidden)
+		if accessErr := s.remoteAccess(r.Context(), identity, metadata.Provider, metadata.AgentID); accessErr != nil {
+			if !errors.Is(accessErr, errRemotePermission) && !errors.Is(accessErr, errRemoteScope) {
+				log.Printf("remote access: could not check session %s: %v", sessionID, accessErr)
+				accessErr = errors.New("your access to this device could not be checked")
+			}
+			http.Error(w, accessErr.Error(), http.StatusForbidden)
 			return
 		}
-		if identity.scopeUser != "" {
-			allowed, scopeErr := s.store.AgentAllowedForUser(r.Context(), identity.scopeUser, metadata.AgentID)
-			if scopeErr != nil || !allowed {
-				http.Error(w, "device is outside your current access scope", http.StatusForbidden)
+		if metadata.Provider == "native" && !metadata.RequireApproval {
+			effective, _, apprErr := s.store.ResolveRemoteApproval(r.Context(), metadata.AgentID)
+			if apprErr != nil || effective {
+				http.Error(w, "remote access approval is now required for this device", http.StatusForbidden)
 				return
 			}
 		}
-		viewerSubject = identity.relayPrincipal
+		viewerSubject, viewerLogin = identity.relayPrincipal, identity.login
 	}
 	var sess *models.RemoteSession
 	var err error
@@ -489,12 +568,14 @@ func (s *Server) handleRelayWS(w http.ResponseWriter, r *http.Request) {
 	// still connected.
 	if role == "viewer" {
 		viewer := remote.Viewer{
-			SessionID: sess.ID,
-			AgentID:   sess.AgentID,
-			User:      viewerSubject,
-			Kind:      sess.Provider,
-			E2E:       sess.E2E,
-			Since:     time.Now().UTC(),
+			SessionID:       sess.ID,
+			AgentID:         sess.AgentID,
+			User:            viewerSubject,
+			Kind:            sess.Provider,
+			E2E:             sess.E2E,
+			Login:           viewerLogin,
+			PendingApproval: sess.RequireApproval && guestShare == nil && sess.ConsentDecision != models.RemoteConsentApproved,
+			Since:           time.Now().UTC(),
 		}
 		leave := func() {}
 		if guestShare != nil && !s.guests.owns(guestShare.ID, sess.ID) {
@@ -523,6 +604,11 @@ func (s *Server) handleRelayWS(w http.ResponseWriter, r *http.Request) {
 				s.guests.forgetChat(sess.ID)
 			}
 		}()
+		if ended, _ := s.viewerAccessEnded(r.Context(), viewer); ended {
+			// Access ended between the checks above and joining presence, so
+			// whoever ended it did not find this viewer. The relay refuses it below.
+			s.relay.CloseSession(sess.ID, remote.CloseAccessEnded, "access_ended")
+		}
 		if guestShare != nil {
 			policy := remote.GuestPolicy{Control: guestShare.Mode == models.RemoteShareControl, E2E: sess.E2E}
 			if err := s.relay.JoinGuest(sess.ID, sess.AgentID, conn, policy); err != nil {
@@ -545,10 +631,25 @@ func (s *Server) handleRelayWS(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if err := s.relay.Join(sess.ID, sess.AgentID, role, conn); err != nil {
+	err = s.relay.Join(sess.ID, sess.AgentID, role, conn)
+	if err != nil {
 		log.Printf("remote relay session=%s role=%s rejected: %v", sess.ID, role, err)
 	}
 	_ = s.store.SetRemoteSessionStatus(context.Background(), sess.ID, "ended")
+	if sess.RequireApproval && websocket.IsCloseError(err, remote.CloseEndedByUser) {
+		s.auditEndedByUser(context.Background(), sess)
+	}
+}
+
+// auditEndedByUser records that the person at the device ended a session they
+// had approved.
+func (s *Server) auditEndedByUser(ctx context.Context, sess *models.RemoteSession) {
+	host := ""
+	if ag, err := s.store.GetAgent(ctx, sess.AgentID); err == nil && ag != nil {
+		host = ag.Hostname
+	}
+	detail, _ := json.Marshal(map[string]any{"session": sess.ID, "host": host, "requester": sess.CreatedBy})
+	_ = s.store.AddAudit(ctx, sess.CreatedBy, "remote.ended_by_user", sess.AgentID, detail)
 }
 
 func relayTicket(r *http.Request, role string) string {

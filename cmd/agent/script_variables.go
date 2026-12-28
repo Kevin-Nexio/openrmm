@@ -33,10 +33,9 @@ func varEnvOver(shell string, vars map[string]string, base []string) ([]string, 
 	if err := scriptvars.ValidEnvironmentSize(vars); err != nil {
 		return nil, err
 	}
-	if len(vars) > 38 {
+	if len(vars) > scriptvars.MaxTotalVariables {
 		return nil, fmt.Errorf("too many script variables")
 	}
-	builtins := scriptvars.Builtins(scriptvars.Device{})
 	var env []string
 	seen := map[string]bool{}
 	for name, value := range vars {
@@ -45,7 +44,7 @@ func varEnvOver(shell string, vars map[string]string, base []string) ([]string, 
 			return nil, fmt.Errorf("duplicate environment variable name ignoring case")
 		}
 		seen[canonical] = true
-		if _, builtin := builtins[name]; !builtin {
+		if !scriptvars.IsBuiltin(name) {
 			if err := scriptvars.ValidUserName(name); err != nil {
 				return nil, err
 			}

@@ -1,4 +1,20 @@
-# OpenRMM
+<p align="center"><img alt="OpenRMM logo" src="openrmm/assets/logo_open_rmm_edit3.png" width="110"></p>
+
+<h1 align="center">OpenRMM</h1>
+
+<p align="center">
+  <a href="https://discord.com/invite/T7tE3xNcXz"><img alt="Join the community on Discord" src="https://img.shields.io/badge/Discord-5865F2?style=for-the-badge&amp;logo=discord&amp;logoColor=white"></a>
+  <a href="https://openrmm.io/pricing"><img alt="OpenRMM Cloud, hosted for you" src="https://img.shields.io/badge/Cloud-0F766E?style=for-the-badge"></a>
+  <a href="https://docs.openrmm.io/quickstart/"><img alt="Self-hosting quick start" src="https://img.shields.io/badge/Self--hosted-0F766E?style=for-the-badge"></a>
+  <a href="https://demo.openrmm.io"><img alt="Try the live demo" src="https://img.shields.io/badge/Live_demo-0F766E?style=for-the-badge"></a>
+  <a href="https://docs.openrmm.io"><img alt="Read the documentation" src="https://img.shields.io/badge/Docs-64748B?style=for-the-badge"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/openrmm-project/openrmm/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/openrmm-project/openrmm/ci.yml?branch=main&amp;label=CI&amp;style=flat-square&amp;labelColor=334155"></a>
+  <a href="https://github.com/openrmm-project/openrmm/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/openrmm-project/openrmm?label=release&amp;color=2563EB&amp;style=flat-square&amp;labelColor=334155"></a>
+  <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-0E7490?style=flat-square&amp;labelColor=334155"></a>
+</p>
 
 An **open-source, self-hosted RMM** (Remote Monitoring & Management) with a
 **native AI assistant**: a modern console, a chat that connects to any AI model
@@ -37,7 +53,8 @@ OpenRMM is an open-source, self-hosted RMM built around three choices:
 - **Pluggable remote access** — `native` (built-in relay + media sidecar,
   tile-delta codec; Windows and Linux/Xorg including the login screen, and
   macOS; file transfer, chat with the user, clipboard both ways, display
-  selection, Ctrl+Alt+Del on Windows, and a notice of who else is connected),
+  selection, Ctrl+Alt+Del on Windows, a notice of who else is connected, and an
+  optional approval by the user before a session starts),
   `terminal` (an **elevated** PTY/ConPTY shell in the browser, gated by
   `devices.terminal`), `meshcentral`, and `rustdesk` (opens your own RustDesk
   client on the device's id, read on demand; off by default) — all behind one
@@ -46,8 +63,12 @@ OpenRMM is an open-source, self-hosted RMM built around three choices:
 - **Classic RMM, too** — Client→Site→Agent hierarchy, RBAC users, script library
   with scoped variables and encrypted secrets, monitoring checks + alerts,
   scheduled tasks, and inherited policies you can switch on and off and target by
-  OS and device role, with per-device exceptions. The agent installs as a system
-  service and reports rich inventory, including who is logged in.
+  OS and device role, leaving out any client, site, department or device. The
+  agent installs as a system service and reports rich inventory, including who
+  is logged in.
+- **Patch management** — inventory of missing OS updates on Windows, Linux and
+  macOS, approval by hand or by policy, maintenance windows, restart control and a
+  compliance report ([docs/16-patch-management.md](docs/16-patch-management.md)).
 - **Access control** — built-in `admin`/`tech`/`readonly` roles plus custom roles,
   optional **TOTP 2FA**, **single sign-on** through any OpenID Connect provider
   (with MFA requirements checked on the provider's signed claims), and
@@ -83,9 +104,10 @@ OpenRMM is an open-source, self-hosted RMM built around three choices:
             agent hub     job queue      remote relay
               (WS)        (Postgres)    (native provider)
                  │
-        ┌────────┴─────────┐
-        │   Go agent (endpoint)   │  +  remote client (native / MeshCentral)
-        └──────────────────┘
+        ┌────────┴────────┐
+        │    Go agent     │  +  remote client (native / MeshCentral / RustDesk)
+        │   (endpoint)    │
+        └─────────────────┘
 ```
 
 Full detail: [`docs/01-architecture.md`](docs/01-architecture.md).
@@ -112,10 +134,19 @@ point-in-time recovery, standby) is
 **Run from source (development):**
 
 ```bash
-cp .env.example .env          # replace RMM_ADMIN_TOKEN with a generated value
-docker compose up -d          # postgres + server
-# or run locally:
+cp .env.example .env          # then replace RMM_ADMIN_TOKEN in it: openssl rand -hex 32
+docker compose up -d          # PostgreSQL, server and console, on port 3005
+export RMM_ADMIN_TOKEN="$(sed -n 's/^RMM_ADMIN_TOKEN=//p' .env)"   # the commands below use it
+```
+
+Or run the server without Docker, on port `8080`. This needs Go 1.26 and a
+PostgreSQL that is already running;
+[docs/02-getting-started.md](docs/02-getting-started.md#run-locally) shows how to
+start one:
+
+```bash
 export RMM_ADMIN_TOKEN="$(openssl rand -hex 32)"
+export RMM_DATABASE_URL='postgres://rmm:rmm@localhost:5432/rmm?sslmode=disable'
 make build && ./bin/rmm-server
 ```
 
@@ -135,13 +166,18 @@ Then enroll an agent:
 curl -X POST localhost:3005/api/enroll-tokens \
   -H "Authorization: Bearer $RMM_ADMIN_TOKEN" -d '{"uses":1}'
 
-# 2. enroll once, then start the long-lived agent without the bootstrap token
-./bin/rmm-agent -server ws://localhost:3005/ws/agent -enroll-token <TOKEN> -enroll-only
-./bin/rmm-agent -server ws://localhost:3005/ws/agent
+# 2. build the agent (needs Go 1.26)
+make agent
+
+# 3. enroll once, then start the long-lived agent without the bootstrap token
+./bin/rmm-agent -lab-mode -server ws://localhost:3005/ws/agent -enroll-token <TOKEN> -enroll-only
+./bin/rmm-agent -lab-mode -server ws://localhost:3005/ws/agent
 ```
 
-The development Compose example uses its frontend/proxy on port `3005`; a directly-run server
-uses port `8080` instead.
+`-lab-mode` is needed because this address is `ws://`: without it the agent accepts
+only `wss://` and requires an update signing key. Use it only on an isolated
+development machine. These examples use the Compose proxy on port `3005`; a
+directly-run server uses port `8080` instead.
 
 Production is intentionally different: provision file-backed secrets with
 `deploy/ops/provision-secrets.sh`, terminate TLS at a trusted edge, and keep the
@@ -168,11 +204,13 @@ topic. The site is built from the files below on every change to them.
 | [05-agent-protocol](docs/05-agent-protocol.md) | The agent WebSocket protocol |
 | [06-ai-chat](docs/06-ai-chat.md) | Tool-calling loop, tools, prompts |
 | [07-guardrails-security](docs/07-guardrails-security.md) | Approval, audit, threat model |
-| [08-remote-access](docs/08-remote-access.md) | The native (desktop + file transfer), terminal, and MeshCentral providers |
+| [08-remote-access](docs/08-remote-access.md) | The native (desktop + file transfer), terminal, MeshCentral and RustDesk providers |
 | [09-roadmap](docs/09-roadmap.md) | Phased plan toward a complete RMM |
 | [10-monitoring-policies](docs/10-monitoring-policies.md) | Org hierarchy, RBAC, scripts, checks, tasks, policies, alerts |
 | [26-docker-monitoring](docs/26-docker-monitoring.md) | Local Docker inventory, current resource samples and optional container checks |
 | [24-alert-rules](docs/24-alert-rules.md) | Server alert rules, policy precedence, fleet defaults, per-rule email |
+| [25-script-variables](docs/25-script-variables.md) | Script variables and encrypted secrets, set for every device or per client, site, department or device |
+| [29-device-history](docs/29-device-history.md) | A device's History tab: what it shows, who may see each part, what is recorded and for how long |
 | [11-mcp](docs/11-mcp.md) | MCP server — connect external AI (Claude, ChatGPT) securely |
 | [12-native-remote-fork](docs/12-native-remote-fork.md) | Historical: the abandoned RustDesk-fork plan (superseded by the homegrown engine in 08) |
 | [13-security-rollout](docs/13-security-rollout.md) | Release/signing gates, strict installers, TLS/secrets, enforcing CSP, remaining limits |
@@ -184,6 +222,8 @@ topic. The site is built from the files below on every change to them.
 | [19-production-readiness-plan](docs/19-production-readiness-plan.md) | Prioritized remediation plan to reach production: go-live blockers, observability, HA, container scanning, defense-in-depth |
 | [20-email-notifications](docs/20-email-notifications.md) | Alert email: scope-enforced recipients, transition-only sending, the durable outbox and retry policy, SMTP setup |
 | [21-single-sign-on](docs/21-single-sign-on.md) | Single sign-on with an OpenID Connect provider: setup, MFA requirements, account linking, break-glass |
+| [22-selfhost-support](docs/22-selfhost-support.md) | The optional paid support plan for self-hosted consoles |
+| [23-ai-autonomy](docs/23-ai-autonomy.md) | What the AI may do without an approval at the time, per role, and its limits |
 
 For production deployment, see [`deploy/README-production.md`](deploy/README-production.md):
 a **split-ingress topology** with loopback backend binds and source ACLs at the
@@ -204,8 +244,9 @@ limitations.
 - Discord: <https://discord.com/invite/T7tE3xNcXz>
 - X: [@openrmm](https://x.com/openrmm)
 
-Report security issues privately, as described in [SECURITY.md](SECURITY.md),
-not in public channels.
+Report security issues privately, through
+[GitHub's private reporting](https://github.com/openrmm-project/openrmm/security/advisories/new),
+not in public channels. See [SECURITY.md](SECURITY.md).
 
 ## License
 

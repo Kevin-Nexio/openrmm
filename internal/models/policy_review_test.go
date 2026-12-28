@@ -62,12 +62,51 @@ func TestPolicyReviewFingerprintSealsTheContent(t *testing.T) {
 		},
 		"human task switched on": func(r *PolicyReview) { r.Tasks[1].Enabled = false },
 		"renamed":                func(r *PolicyReview) { r.Policy.Name = "Servers" },
+		"check-failure task added": func(r *PolicyReview) {
+			r.CheckFailureTasks = []Task{{ID: "cft1", Name: "Restart Spooler", Shell: "bash", Script: "systemctl restart cups",
+				ScheduleKind: ScheduleCheckFailure, TriggerCheckIDs: []string{"c1"}, TriggerCooldownSec: 900, TriggerMaxRuns: 3, TimeoutSec: 60, Enabled: true}}
+		},
 	}
 	for name, change := range changes {
 		r := sampleReview()
 		change(r)
 		r.Seal()
 		if r.Fingerprint == base.Fingerprint {
+			t.Errorf("%s: fingerprint unchanged", name)
+		}
+	}
+
+	// Check-failure tasks seal order-independently and detect any field change.
+	withRemediation := func() *PolicyReview {
+		r := sampleReview()
+		r.CheckFailureTasks = []Task{
+			{ID: "cft1", Name: "Restart Spooler", Shell: "bash", Script: "systemctl restart cups",
+				ScheduleKind: ScheduleCheckFailure, TriggerCheckIDs: []string{"c1", "c2"}, TriggerCooldownSec: 900, TriggerMaxRuns: 3, TimeoutSec: 60, Enabled: true},
+			{ID: "cft2", Name: "Clear cache", Shell: "sh", Script: "rm -rf /tmp/cache",
+				ScheduleKind: ScheduleCheckFailure, TriggerCheckIDs: []string{"c1"}, TriggerCooldownSec: 300, TriggerMaxRuns: 1, TimeoutSec: 30, Enabled: true},
+		}
+		return r
+	}
+	remBase := withRemediation()
+	remBase.Seal()
+	remReordered := withRemediation()
+	remReordered.CheckFailureTasks[0], remReordered.CheckFailureTasks[1] = remReordered.CheckFailureTasks[1], remReordered.CheckFailureTasks[0]
+	remReordered.CheckFailureTasks[1].TriggerCheckIDs = []string{"c2", "c1"}
+	remReordered.Seal()
+	if remReordered.Fingerprint != remBase.Fingerprint {
+		t.Fatal("check-failure task order or trigger order changed the fingerprint")
+	}
+	for name, change := range map[string]func(r *PolicyReview){
+		"remediation script edited":   func(r *PolicyReview) { r.CheckFailureTasks[0].Script += " --force" },
+		"remediation trigger changed": func(r *PolicyReview) { r.CheckFailureTasks[0].TriggerCheckIDs = []string{"c1"} },
+		"remediation warning flipped": func(r *PolicyReview) { r.CheckFailureTasks[0].TriggerOnWarning = true },
+		"remediation cooldown edited": func(r *PolicyReview) { r.CheckFailureTasks[0].TriggerCooldownSec = 600 },
+		"remediation cap edited":      func(r *PolicyReview) { r.CheckFailureTasks[0].TriggerMaxRuns = 5 },
+	} {
+		r := withRemediation()
+		change(r)
+		r.Seal()
+		if r.Fingerprint == remBase.Fingerprint {
 			t.Errorf("%s: fingerprint unchanged", name)
 		}
 	}
@@ -126,6 +165,7 @@ func TestValidatePatchPolicy(t *testing.T) {
 		"no name":              func(p *PatchPolicy) { p.Name = "  " },
 		"long name":            func(p *PatchPolicy) { p.Name = strings.Repeat("x", 201) },
 		"unknown class":        func(p *PatchPolicy) { p.AutoApprove = []string{"everything"} },
+		"feature updates":      func(p *PatchPolicy) { p.AutoApprove = []string{PatchClassOther, PatchClassUpgrade} },
 		"negative age":         func(p *PatchPolicy) { p.AutoApproveAgeDays = -1 },
 		"age beyond ten years": func(p *PatchPolicy) { p.AutoApproveAgeDays = 3651 },
 		"weekday 7":            func(p *PatchPolicy) { p.WindowDays = []int{7} },

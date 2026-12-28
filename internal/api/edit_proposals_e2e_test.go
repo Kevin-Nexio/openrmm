@@ -207,6 +207,26 @@ func TestEditProposalsE2EIntegration(t *testing.T) {
 		t.Fatalf("policy after the edit = %+v", after.View)
 	}
 
+	// The review shows what applying will do, also for an id in uppercase.
+	back := propose("propose_policy_edit", map[string]any{"id": policy.ID, "reason": "cover it again",
+		"include_devices": []string{strings.ToUpper(pc.ID)}})["proposal_id"].(string)
+	var review struct {
+		Current, Proposed models.EditView
+	}
+	rec = f.do("GET", "/api/edit-proposals/"+back, "")
+	if err := json.Unmarshal(rec.Body.Bytes(), &review); err != nil || rec.Code != 200 {
+		t.Fatalf("policy review = %d %s", rec.Code, rec.Body)
+	}
+	if len(review.Current.Exclusions) != 1 || len(review.Proposed.Exclusions) != 0 {
+		t.Fatalf("the review hides the removed exception: %s", rec.Body)
+	}
+	if rec := f.do("POST", "/api/edit-proposals/"+back+"/apply", ""); rec.Code != 200 {
+		t.Fatalf("policy apply = %d %s", rec.Code, rec.Body)
+	}
+	if got, err := f.store.EditTarget(ctx, models.EditPolicy, policy.ID); err != nil || len(got.View.Exclusions) != 0 {
+		t.Fatalf("the exception was not removed: %+v %v", got, err)
+	}
+
 	// A failed later step rolls back the update and its audit event. The
 	// transaction still records a single persisted failed decision.
 	badPolicy := propose("propose_policy_edit", map[string]any{"id": policy.ID, "reason": "change assignment",
@@ -467,7 +487,7 @@ func TestEditProposalsSafetyE2EIntegration(t *testing.T) {
 		patch    bool
 	}{{models.EditPolicy, policy.ID, false}, {models.EditPatchPolicy, patch.ID, true}} {
 		for _, id := range []string{inScope, outside} {
-			if err := f.store.AddExclusion(ctx, p.patch, p.id, id, "fixture"); err != nil {
+			if err := f.store.AddExclusion(ctx, p.patch, p.id, models.DeviceScope(id), "fixture"); err != nil {
 				t.Fatal(err)
 			}
 		}

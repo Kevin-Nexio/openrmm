@@ -11,9 +11,13 @@ function ScriptsScreen() {
   const [q, setQ] = useState('');
   const [cat, setCat] = useState('');
   const categories = categoriesQ.data?.categories || [];
-  const scripts = (scriptsQ.data?.scripts || [])
+  const allScripts = scriptsQ.data?.scripts || [];
+  const needle = q.trim().toLowerCase();
+  const scripts = allScripts
     .filter((s) => !cat || s.category === cat)
-    .filter((s) => !q || s.name.toLowerCase().includes(q.toLowerCase()) || s.category.toLowerCase().includes(q.toLowerCase()));
+    .filter((s) => !needle || [s.name, s.category, s.description, s.shell].some((v) => String(v || '').toLowerCase().includes(needle)));
+  const paging = useListPaging('rmm-scripts-page-size', cat + '\n' + needle);
+  const paged = pageList(scripts, paging.page, paging.pageSize);
 
   return (
     <Page wide>
@@ -27,19 +31,26 @@ function ScriptsScreen() {
         {['library', ...(can('scripts.variables') ? ['variables'] : [])].map((key) => <Button key={key} role="tab" id={'scripts-tab-' + key} aria-controls={'scripts-panel-' + key} aria-selected={tab === key} onClick={() => setTab(key)} variant={tab === key ? 'secondary' : 'ghost'}>{t('vars.' + key)}</Button>)}
       </div>
       {tab === 'variables' && can('scripts.variables') ? <div role="tabpanel" id="scripts-panel-variables" aria-labelledby="scripts-tab-variables"><ScriptVariablesPanel /></div> : <div role="tabpanel" id="scripts-panel-library" aria-labelledby="scripts-tab-library">
-      <Card className="mb-4"><div className="flex items-center gap-2 p-2.5">
-        <div className="relative flex-1"><Icon name="search" size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-faint" /><input value={q} onChange={(e) => setQ(e.target.value)} placeholder={t('scripts.search')} className={cx(inputCls, 'pl-9')} /></div>
+      <Card className="mb-4"><div className="flex flex-wrap items-center gap-2 p-2.5">
+        <div className="relative flex-1 min-w-[200px]"><Icon name="search" size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-faint" /><Input value={q} onChange={(e) => setQ(e.target.value)} placeholder={t('scripts.search')} className="pl-9" /></div>
         <Select value={cat} onChange={(e) => setCat(e.target.value)} className="w-auto min-w-[170px]">
           <option value="">{t('scripts.everyCategory')}</option>
           {categories.map((c) => <option key={c.name} value={c.name}>{c.name} ({c.count})</option>)}
         </Select>
+        {(q || cat) && <Button variant="ghost" onClick={() => { setQ(''); setCat(''); }}>{t('action.clear')}</Button>}
       </div></Card>
+      {scriptsQ.error && allScripts.length > 0 && (
+        <div role="alert" className="mb-4 rounded-xl border border-bad/30 bg-badsoft px-4 py-3 text-[12.5px] text-bad flex items-center justify-between gap-3">
+          <div><div className="font-medium">{t('dmon.loadFailed')}</div>{scriptsQ.error.message && <div className="text-[12px] opacity-90">{scriptsQ.error.message}</div>}</div>
+          <Button size="sm" variant="ghost" onClick={scriptsQ.refetch}>{t('action.retry')}</Button>
+        </div>
+      )}
       <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
-        {scripts.map((s) => (
-          <button key={s.id} onClick={() => setEditing(s)} className="text-left rounded-2xl border border-line bg-card hover:border-line2 hover:bg-elevated/40 transition p-4 group">
+        {paged.items.map((s) => (
+          <button key={s.id} onClick={() => setEditing(s)} className="text-left rounded-2xl border border-line bg-card hover:border-line2 hover:bg-elevated [.light_&]:hover:bg-elevated/40 transition p-4 group">
             <div className="flex items-start justify-between gap-2 mb-2">
-              <div className="h-9 w-9 rounded-xl bg-elevated border border-line flex items-center justify-center text-muted"><Icon name="script" size={17} /></div>
-              <span className="rounded-md bg-elevated border border-line text-[10.5px] text-muted px-1.5 py-0.5 mono">{s.shell}</span>
+              <div className="h-9 w-9 rounded-xl bg-raised border border-line flex items-center justify-center text-muted"><Icon name="script" size={17} /></div>
+              <span className="rounded-md bg-raised border border-line text-[10.5px] text-muted px-1.5 py-0.5 mono">{s.shell}</span>
             </div>
             <div className="text-[13.5px] font-semibold text-ink group-hover:text-brandhi transition-colors">{s.name}</div>
             <div className="text-[12px] text-muted mt-1 line-clamp-2 leading-snug">{s.description}</div>
@@ -51,7 +62,10 @@ function ScriptsScreen() {
           </button>
         ))}
       </div>
-      {!scriptsQ.loading && scripts.length === 0 && <Card><EmptyState icon="script" title={t('scripts.none')} msg={t('scripts.noneMsg')} /></Card>}
+      {!scriptsQ.loading && scriptsQ.error && allScripts.length === 0 && <Card><EmptyState icon="alert" title={t('dmon.loadFailed')} msg={scriptsQ.error.message} action={<Button variant="secondary" icon="refresh" onClick={scriptsQ.refetch}>{t('action.retry')}</Button>} /></Card>}
+      {!scriptsQ.loading && !scriptsQ.error && allScripts.length === 0 && <Card><EmptyState icon="script" title={t('scripts.none')} msg={t('scripts.noneMsg')} /></Card>}
+      {!scriptsQ.loading && allScripts.length > 0 && scripts.length === 0 && <Card><EmptyState icon="search" title={t('ui.noMatches')} msg={t('scripts.noMatch')} /></Card>}
+      {!scriptsQ.loading && scripts.length > 0 && <ListPager name="scripts" standalone pageSize={paging.pageSize} onPageSize={paging.onPageSize} info={paged} onPage={paging.setPage} />}
       </div>}
       {editing && <ScriptEditor script={editing === 'new' ? null : editing} onClose={() => setEditing(null)} categories={categories} />}
       {managing && <CategoryManager categories={categories} onClose={() => setManaging(false)} />}
@@ -63,14 +77,7 @@ function ScriptsScreen() {
 function ScriptVariablesPanel() {
   const toast = useToast();
   const query = useQuery(['script-variables'], () => api.listScriptVariables(), { invalidateOn: ['scripts'] });
-  const targetsQ = useQuery(['script-variable-targets'], async () => {
-    const responses = await Promise.allSettled([api.listClients(), api.listSites(), api.listGroups(), api.listDevices()]);
-    const names = {};
-    ['clients', 'sites', 'groups', 'devices'].forEach((key, i) => {
-      if (responses[i].status === 'fulfilled') (responses[i].value[key] || []).forEach((item) => { names[item.id] = item.name || item.hostname; });
-    });
-    return names;
-  });
+  const org = useScopeOrg();
   const [editing, setEditing] = useState(null);
   const [setting, setSetting] = useState(null);
   const [removing, setRemoving] = useState(null);
@@ -110,14 +117,14 @@ function ScriptVariablesPanel() {
       <div className="flex items-center gap-2 min-h-10"><button type="button" aria-expanded={open === v.id} aria-label={t(open === v.id ? 'vars.hideValues' : 'vars.showValues') + ': ' + v.name} onClick={() => setOpen(open === v.id ? null : v.id)} className="flex-1 min-w-0 text-left"><code className="block truncate text-[12.5px] text-ink" title={v.name}>{v.name}</code>{v.description && <span className="block truncate text-[11.5px] text-muted" title={v.description}>{v.description}</span>}</button>{v.secret && <span className="text-faint text-[12px]">{t('vars.secret')}</span>}{v.pending && <span className="rounded-md bg-warn/10 border border-warn/30 text-warn px-1.5 py-0.5 text-[10.5px] font-semibold whitespace-nowrap" title={t('proposal.by', { who: v.proposed_by })}>{t('proposal.awaiting')}</span>}{v.pending && <Button size="sm" variant="primary" onClick={() => setReviewing(v)}>{t('proposal.approve')}</Button>}<span className="text-faint text-[11.5px] whitespace-nowrap">{t('vars.valuesCount', { count: (v.values || []).length })}</span><Button size="sm" onClick={() => setEditing(v)}>{t('action.edit')}</Button><Button size="sm" onClick={() => setRemoving(v)}>{t('action.delete')}</Button></div>
       {open === v.id && <div className="space-y-2 pb-1">
       {!(v.values || []).length && <p className="text-[12px] text-muted">{t('vars.noValues')}</p>}
-      {(v.values || []).map((value) => <div key={value.scope_type + ':' + value.scope_id} className="flex flex-wrap items-center gap-2 text-[12px]"><span>{value.scope_type === 'global' ? t('vars.global') : t('sup.scope.' + value.scope_type)} {targetsQ.data?.[value.scope_id] || value.scope_id}</span><code className="flex-1 break-all">{v.secret ? t('vars.masked') : value.value}</code><Button size="sm" onClick={() => setSetting({ variable: v, value })}>{t('action.edit')}</Button><Button size="sm" onClick={() => setRemoving({ ...v, value })}>{t('action.remove')}</Button></div>)}
+      {(v.values || []).map((value) => <div key={value.scope_type + ':' + value.scope_id} className="flex flex-wrap items-center gap-2 text-[12px]"><span className="min-w-0">{value.scope_type === 'global' ? t('vars.global') : <>{t('sup.scope.' + value.scope_type)} <ScopePlace org={org} type={value.scope_type} id={value.scope_id} /></>}</span><code className="flex-1 break-all">{v.secret ? t('vars.masked') : value.value}</code><Button size="sm" onClick={() => setSetting({ variable: v, value })}>{t('action.edit')}</Button><Button size="sm" onClick={() => setRemoving({ ...v, value })}>{t('action.remove')}</Button></div>)}
       {v.pending ? <p className="text-[12px] text-warn">{t('vars.pendingHint', { who: v.proposed_by })}</p> : <Button size="sm" onClick={() => setSetting({ variable: v })}>{t('vars.setValue')}</Button>}
       </div>}
     </div>)}
     </div>}
     {!query.loading && items.length === 0 && <p className="text-muted text-[12px]">{all.length ? t('vars.noMatches') : t('vars.none')}</p>}
     {editing && <ScriptVariableDefinition variable={editing} onClose={() => setEditing(null)} />}
-    {setting && <ScriptVariableValueEditor {...setting} onClose={() => setSetting(null)} />}
+    {setting && <ScriptVariableValueEditor {...setting} org={org} onClose={() => setSetting(null)} />}
     <ConfirmDialog open={!!removing} onClose={() => setRemoving(null)} onConfirm={remove} danger title={t('vars.deleteTitle')} body={t('vars.deleteHint')} confirmLabel={t('action.delete')} />
     <ReviewModal open={!!reviewing} onClose={() => setReviewing(null)} busy={approving} onConfirm={() => approve(reviewing)}
       title={reviewing && t('review.variableTitle', { name: reviewing.name })} intro={t('review.variableIntro')} confirmLabel={t('proposal.approve')}>
@@ -156,35 +163,23 @@ function ScriptVariableDefinition({ variable, onClose }) {
   </div></Modal>;
 }
 
-function ScriptVariableValueEditor({ variable, value: existing, onClose }) {
+function ScriptVariableValueEditor({ variable, value: existing, org, onClose }) {
   const toast = useToast();
-  const [scope, setScope] = useState(existing?.scope_type || 'global');
-  const [scopeTarget, setScopeTarget] = useState(existing?.scope_id || '');
+  const [scope, setScope] = useState(scopeKey(existing?.scope_type || 'global', existing?.scope_id));
   const [value, setValue] = useState(variable.secret ? '' : existing?.value || '');
   const [busy, setBusy] = useState(false);
-  const [options, setOptions] = useState([]);
-  const [error, setError] = useState('');
-  useEffect(() => {
-    let cancelled = false;
-    setOptions([]); setError('');
-    if (scope !== 'global') {
-      const load = { client: () => api.listClients(), site: () => api.listSites(), group: () => api.listGroups(), agent: () => api.listDevices() };
-      load[scope]().then((result) => { if (!cancelled) setOptions((result[{ client: 'clients', site: 'sites', group: 'groups', agent: 'devices' }[scope]] || []).map((item) => ({ value: item.id, label: item.name || item.hostname }))); }).catch((e) => { if (!cancelled) setError(e.message); });
-    }
-    return () => { cancelled = true; };
-  }, [scope]);
   const save = async () => {
     setBusy(true);
-    try { await api.setScriptVariableValue(variable.id, { scope_type: scope, scope_id: scope === 'global' ? '' : scopeTarget, value }); setValue(''); onClose(); }
+    try { await api.setScriptVariableValue(variable.id, { ...scopeOf(scope), value }); setValue(''); onClose(); }
     catch (e) { toast.error(t('common.failed'), e.message); } finally { setBusy(false); }
   };
   return <Modal open onClose={onClose} width="max-w-lg"><div role="dialog" aria-label={t('vars.value')} className="p-5 space-y-4">
     <code>{variable.name}</code>
-    <Field label={t('vars.scope')}><Select aria-label={t('vars.scope')} value={scope} onChange={(e) => { setScope(e.target.value); setScopeTarget(''); }} disabled={!!existing}><option value="global">{t('vars.global')}</option>{['client', 'site', 'group', 'agent'].map((key) => <option key={key} value={key}>{t('sup.scope.' + key)}</option>)}</Select></Field>
-    {scope !== 'global' && <Field label={t('vars.target')}><Combobox value={scopeTarget} onChange={setScopeTarget} options={options} disabled={!!existing} placeholder={t('vars.target')} /></Field>}
-    {error && <div role="alert" className="text-bad text-[12px]">{error}</div>}
+    <Field group label={t('vars.scope')}>
+      {existing ? <div className="text-[13px]">{existing.scope_type === 'global' ? t('vars.global') : <ScopePlace org={org} type={existing.scope_type} id={existing.scope_id} />}</div>
+        : <ScopeTree org={org} label={t('vars.scope')} single everyone={t('vars.global')} selected={[scope]} onChange={([key]) => setScope(key)} />}</Field>
     <Field label={t('vars.value')} hint={variable.secret ? t('vars.secretHint') : undefined}><Input aria-label={t('vars.value')} type={variable.secret ? 'password' : 'text'} value={value} onChange={(e) => setValue(e.target.value)} autoComplete="new-password" /></Field>
-    <div className="flex justify-end gap-2"><Button onClick={onClose}>{t('action.cancel')}</Button><Button variant="primary" loading={busy} disabled={!value || (scope !== 'global' && !scopeTarget)} onClick={save}>{t('action.save')}</Button></div>
+    <div className="flex justify-end gap-2"><Button onClick={onClose}>{t('action.cancel')}</Button><Button variant="primary" loading={busy} disabled={!value} onClick={save}>{t('action.save')}</Button></div>
   </div></Modal>;
 }
 
@@ -318,7 +313,11 @@ function ScriptEditor({ script, onClose, categories = [] }) {
     try { const b = { name, description: desc, category, shell, body, params, variables }; if (script) await api.updateScript(script.id, b); else await api.createScript(b); toast.success(script ? t('script.saved') : t('script.created')); onClose(); }
     catch (e) { toast.error(t('common.failed'), e.message); } finally { setBusy(false); }
   };
-  const del = async () => { await api.deleteScript(script.id); toast.info(t('script.deleted')); onClose(); };
+  const [confirmDel, setConfirmDel] = useState(false);
+  const del = async () => {
+    try { await api.deleteScript(script.id); toast.info(t('script.deleted')); onClose(); }
+    catch (e) { toast.error(t('common.failed'), e.message); }
+  };
   const pending = !!script?.pending;
   // Approving is reviewed: the stored script, as it will run, is on screen
   // until the person confirms.
@@ -332,9 +331,11 @@ function ScriptEditor({ script, onClose, categories = [] }) {
   };
 
   return (
-    <Drawer open onClose={onClose} width="max-w-[760px]">
+    // Escape reaches the drawer and the dialog over it. While the delete is
+    // being confirmed it only closes the dialog, so an unsaved edit is kept.
+    <Drawer open onClose={() => { if (!confirmDel) onClose(); }} width="max-w-[760px]">
       <div className="px-5 py-4 border-b border-line flex items-center gap-3">
-        <div className="h-9 w-9 rounded-xl bg-elevated border border-line flex items-center justify-center text-muted"><Icon name="script" size={17} /></div>
+        <div className="h-9 w-9 rounded-xl bg-raised border border-line flex items-center justify-center text-muted"><Icon name="script" size={17} /></div>
         <div className="flex-1"><div className="text-[15px] font-semibold text-ink">{script ? script.name : t('scripts.new')}</div><div className="text-[12px] text-faint">{readOnly ? t('script.readOnly') : runBlocked && can('jobs.create') && !pending ? t('script.saveBeforeRun') : t('script.editing')}</div></div>
         {pending && !readOnly && <Button variant="primary" icon="check" onClick={() => setReviewing(true)}>{t('proposal.approve')}</Button>}
         {can('jobs.create') && script && !pending && <Button variant="secondary" icon="play" onClick={() => setRunOpen(true)} disabled={runBlocked} title={runBlocked ? t('script.saveBeforeRun') : undefined}>{t('script.runOnDevice')}</Button>}
@@ -362,7 +363,7 @@ function ScriptEditor({ script, onClose, categories = [] }) {
           <div className="text-[12px] text-muted">{t('vars.bindHint')}</div>
           {shell === 'cmd' && <div className="text-[12px] text-warn">{t('vars.cmdUnsupported')}</div>}
           {/* Chosen names stay visible above the picker, whatever the search hides. */}
-          <div aria-label={t('vars.selected')} className="flex flex-wrap gap-1.5">{variables.length === 0 ? <span className="text-[12px] text-faint">{t('vars.noneSelected')}</span> : variables.map((name) => <span key={name} className="inline-flex items-center gap-1 rounded-md border border-line bg-elevated px-1.5 py-0.5 text-[11.5px]"><code>{name}</code>{!varsLocked && <button type="button" aria-label={t('action.remove') + ': ' + name} onClick={() => setVariables(variables.filter((value) => value !== name))} className="text-faint hover:text-ink">×</button>}</span>)}</div>
+          <div aria-label={t('vars.selected')} className="flex flex-wrap gap-1.5">{variables.length === 0 ? <span className="text-[12px] text-faint">{t('vars.noneSelected')}</span> : variables.map((name) => <span key={name} className="inline-flex items-center gap-1 rounded-md border border-line bg-raised px-1.5 py-0.5 text-[11.5px]"><code>{name}</code>{!varsLocked && <button type="button" aria-label={t('action.remove') + ': ' + name} onClick={() => setVariables(variables.filter((value) => value !== name))} className="text-faint hover:text-ink">×</button>}</span>)}</div>
           {availableVars.length > 0 && <>
             <Input value={varSearch} onChange={(e) => setVarSearch(e.target.value)} placeholder={t('vars.pickerSearch')} aria-label={t('vars.pickerSearch')} aria-controls="script-variable-picker" />
             <div className="text-[11.5px] text-faint" aria-live="polite">{t('vars.count', { shown: matchingVars.length, total: availableVars.length })}</div>
@@ -378,10 +379,12 @@ function ScriptEditor({ script, onClose, categories = [] }) {
       </div>
       {!readOnly && (
         <div className="px-5 py-3.5 border-t border-line flex justify-between gap-2">
-          {script ? <Button variant="danger" icon="trash" onClick={del}>{t('action.delete')}</Button> : <span />}
+          {script ? <Button variant="danger" icon="trash" onClick={() => setConfirmDel(true)}>{t('action.delete')}</Button> : <span />}
           <div className="flex gap-2"><Button variant="ghost" onClick={onClose}>{t('action.cancel')}</Button><Button variant="primary" loading={busy} onClick={save} disabled={!name || !body || (shell === 'cmd' && variables.length > 0)}>{script ? t('script.save') : t('script.create')}</Button></div>
         </div>
       )}
+      {script && <ConfirmDialog open={confirmDel} onClose={() => setConfirmDel(false)} onConfirm={del} danger
+        title={t('script.deleteTitle')} body={t('script.deleteBody', { name: script.name })} confirmLabel={t('action.delete')} />}
       {runOpen && <RunOnDevice script={{ id: script.id, name: script.name, shell: script.shell, body: script.body, params: script.params || [], variables: script.variables || [] }} devMap={devMap} onClose={() => setRunOpen(false)} onDone={onClose} />}
       <ReviewModal open={reviewing} onClose={() => setReviewing(false)} busy={approving} onConfirm={approve}
         title={script && t('review.scriptTitle', { name: script.name })} intro={t('review.scriptIntro')} confirmLabel={t('proposal.approve')}>
@@ -401,28 +404,32 @@ function ScriptEditor({ script, onClose, categories = [] }) {
 function RunOnDevice({ script, devMap, onClose, onDone }) {
   const toast = useToast();
   const [dev, setDev] = useState('');
+  const [timeoutSec, setTimeoutSec] = useState(600);
   const [busy, setBusy] = useState(false);
   const declared = script.params || [];
   const [values, setValues] = useState(() => Object.fromEntries(declared.map((p) => [p.name, p.kind === 'enum' ? (p.values || [])[0] || '' : ''])));
-  const devices = Object.values(devMap);
+  const org = useScopeOrg(devMap);
   const missing = declared.some((p) => !values[p.name]);
   const run = async () => {
     setBusy(true);
     try {
+      // The default limit is left out, as before limits could be set.
+      const timeout = Number(timeoutSec) !== 600 ? { timeout_sec: Number(timeoutSec) } : {};
       // With declared parameters the stored script runs, by id, with the values
       // as data; the server checks them against the declaration.
-      if (declared.length > 0 || (script.variables || []).length > 0) await api.runLibraryScript(dev, script.id, values);
-      else await api.runScript(dev, { shell: script.shell, script: script.body, description: t('script.runDesc', { name: script.name }), name: script.name });
+      if (declared.length > 0 || (script.variables || []).length > 0) await (timeout.timeout_sec ? api.runLibraryScript(dev, script.id, values, timeout) : api.runLibraryScript(dev, script.id, values));
+      else await api.runScript(dev, { shell: script.shell, script: script.body, description: t('script.runDesc', { name: script.name }), name: script.name, ...timeout });
       toast.success(t('run.created'), t('script.queuedOn', { host: devMap[dev].hostname })); onClose(); onDone();
     }
     catch (e) { toast.error(t('common.failed'), e.message); } finally { setBusy(false); }
   };
   return (
-    <Modal open onClose={onClose} width="max-w-md">
+    <Modal open onClose={onClose} width="max-w-lg">
       <div className="p-5">
         <div className="text-[15px] font-semibold text-ink mb-1">{t('script.runTitle', { name: script.name })}</div>
         <div className="text-[12.5px] text-muted mb-4">{t('script.runHint')}</div>
-        <Field label={t('script.targetDevice')}><Select value={dev} onChange={(e) => setDev(e.target.value)}><option value="">{t('script.chooseDevice')}</option>{devices.map((d) => <option key={d.id} value={d.id}>{t('script.deviceOption', { host: d.hostname, status: statusLabel(d.status) })}</option>)}</Select></Field>
+        <Field group label={t('script.targetDevice')}>
+          <ScopeTree org={org} label={t('script.targetDevice')} single pickable={(node) => node.type === 'agent'} selected={dev ? [scopeKey('agent', dev)] : []} onChange={([key]) => setDev(scopeOf(key).scope_id)} /></Field>
         {declared.map((p) => (
           <Field key={p.name} label={p.name} hint={p.description || undefined} className="mt-3">
             {p.kind === 'enum'
@@ -430,9 +437,31 @@ function RunOnDevice({ script, devMap, onClose, onDone }) {
               : <Input className="mono" value={values[p.name]} onChange={(e) => setValues((v) => ({ ...v, [p.name]: e.target.value }))} placeholder={p.pattern} />}
           </Field>
         ))}
-        <div className="flex justify-end gap-2 mt-5"><Button variant="ghost" onClick={onClose}>{t('action.cancel')}</Button><Button variant="primary" icon="plus" loading={busy} disabled={!dev || missing} onClick={run}>{t('script.createJob')}</Button></div>
+        <JobTimeoutField value={timeoutSec} onChange={setTimeoutSec} className="mt-3" />
+        <div className="flex justify-end gap-2 mt-5"><Button variant="ghost" onClick={onClose}>{t('action.cancel')}</Button><Button variant="primary" icon="plus" loading={busy} disabled={!dev || missing || !jobTimeoutValid(timeoutSec)} onClick={run}>{t('script.createJob')}</Button></div>
       </div>
     </Modal>
+  );
+}
+
+// A parameter's list of accepted values, typed as "a, b, c". The text is kept
+// as typed while it still reads as the list the script holds: rebuilding it
+// from the parsed list on every keystroke would drop a comma or a trailing
+// space the moment it was typed, so a second value, or a value with a space in
+// it, could only be pasted. Leaving the field shows the list tidied.
+function parseParamValues(text) {
+  return text.split(',').map((v) => v.trim()).filter(Boolean);
+}
+
+function ParamValuesInput({ values, disabled, onChange }) {
+  const [draft, setDraft] = useState(null);
+  const list = values || [];
+  const tidy = list.join(', ');
+  const same = draft !== null && parseParamValues(draft).join('\n') === list.join('\n');
+  return (
+    <Input className="mono h-8" value={same ? draft : tidy} disabled={disabled} placeholder={t('script.paramValues')}
+      onChange={(e) => { setDraft(e.target.value); onChange(parseParamValues(e.target.value)); }}
+      onBlur={() => setDraft(null)} />
   );
 }
 
@@ -463,7 +492,7 @@ function ScriptParamsEditor({ params, onChange, shell, readOnly }) {
               <option value="enum">{t('script.paramEnum')}</option><option value="pattern">{t('script.paramPattern')}</option>
             </Select>
             {p.kind === 'enum'
-              ? <Input className="mono h-8" value={(p.values || []).join(', ')} disabled={readOnly} placeholder={t('script.paramValues')} onChange={(e) => update(i, { values: e.target.value.split(',').map((v) => v.trim()).filter(Boolean) })} />
+              ? <ParamValuesInput values={p.values} disabled={readOnly} onChange={(values) => update(i, { values })} />
               : <Input className="mono h-8" value={p.pattern || ''} disabled={readOnly} placeholder="[A-Za-z0-9._-]{1,32}" onChange={(e) => update(i, { pattern: e.target.value })} />}{/* i18n-ignore: a regular expression */}
             <Input className="h-8 sm:col-span-3" value={p.description || ''} disabled={readOnly} placeholder={t('script.paramDescription')} onChange={(e) => update(i, { description: e.target.value })} />
           </div>
@@ -519,6 +548,7 @@ function PoliciesScreen() {
   const { can } = useAuth();
   const toast = useToast();
   const policiesQ = useQuery(['policies'], () => api.listPolicies(), { invalidateOn: ['policies'] });
+  const [search, setSearch] = useState('');
   const [detail, setDetail] = useState(null);
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState('');
@@ -526,6 +556,10 @@ function PoliciesScreen() {
   // policy read "No description" for good — there was no way to set it later.
   const [newDesc, setNewDesc] = useState('');
   const policies = policiesQ.data?.policies || [];
+  const needle = search.trim().toLowerCase();
+  const filtered = !needle ? policies : policies.filter((p) => [p.name, p.description, p.proposed_by, !p.enabled ? t('pol.inactive') : ''].some((v) => String(v || '').toLowerCase().includes(needle)));
+  const paging = useListPaging('rmm-policies-page-size', needle);
+  const paged = pageList(filtered, paging.page, paging.pageSize);
 
   const resetCreate = () => { setCreating(false); setNewName(''); setNewDesc(''); };
   const create = async () => {
@@ -544,9 +578,30 @@ function PoliciesScreen() {
       <PageHeader title={t('title.policies')} subtitle={t('pol.subtitle')}
         actions={can('policies.manage') && <Button variant="primary" icon="plus" onClick={() => setCreating(true)}>{t('pol.new')}</Button>} />
       <window.EditProposalsPanel kind="policy" />
-      <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
-        {policies.map((p) => <PolicyCard key={p.id} policy={p} onClick={() => setDetail(p)} />)}
-      </div>
+      <Card className="mb-4">
+        <div className="flex flex-wrap items-center gap-2 p-2.5">
+          <div className="relative flex-1 min-w-[200px]">
+            <Icon name="search" size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-faint" />
+            <Input value={search} onChange={(e) => setSearch(e.target.value)} placeholder={t('pol.search')} className="pl-9" />
+          </div>
+          {search && <Button variant="ghost" onClick={() => setSearch('')}>{t('action.clear')}</Button>}
+        </div>
+      </Card>
+      {policiesQ.error && policies.length > 0 && (
+        <div role="alert" className="mb-4 rounded-xl border border-bad/30 bg-badsoft px-4 py-3 text-[12.5px] text-bad flex items-center justify-between gap-3">
+          <div><div className="font-medium">{t('dmon.loadFailed')}</div>{policiesQ.error.message && <div className="text-[12px] opacity-90">{policiesQ.error.message}</div>}</div>
+          <Button size="sm" variant="ghost" onClick={policiesQ.refetch}>{t('action.retry')}</Button>
+        </div>
+      )}
+      {!policiesQ.loading && policiesQ.error && policies.length === 0 && <Card><EmptyState icon="alert" title={t('dmon.loadFailed')} msg={policiesQ.error.message} action={<Button variant="secondary" icon="refresh" onClick={policiesQ.refetch}>{t('action.retry')}</Button>} /></Card>}
+      {!policiesQ.loading && !policiesQ.error && policies.length === 0 && <Card><EmptyState icon="policy" title={t('pol.none')} msg={t('pol.noneMsg')} /></Card>}
+      {!policiesQ.loading && policies.length > 0 && filtered.length === 0 && <Card><EmptyState icon="search" title={t('ui.noMatches')} msg={t('pol.noMatch')} /></Card>}
+      {filtered.length > 0 && (
+        <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
+          {paged.items.map((p) => <PolicyCard key={p.id} policy={p} onClick={() => setDetail(p)} />)}
+        </div>
+      )}
+      {!policiesQ.loading && filtered.length > 0 && <ListPager name="policies" standalone pageSize={paging.pageSize} onPageSize={paging.onPageSize} info={paged} onPage={paging.setPage} />}
       {detail && <PolicyDetail policy={detail} onClose={() => setDetail(null)} onSaved={onPolicySaved} />}
       <Modal open={creating} onClose={resetCreate} width="max-w-md">
         <div className="p-5">
@@ -574,7 +629,7 @@ function PolicyOffBadge() {
 // approves. The review is sealed with a fingerprint; if the policy changed
 // after it was read (an assistant proposed one more task, a colleague edited a
 // script), the server refuses and the review reloads for a second reading.
-function PolicyActivation({ policy, scopeName, onClose, onActivated }) {
+function PolicyActivation({ policy, org, onClose, onActivated }) {
   const toast = useToast();
   const [review, setReview] = useState(null);
   const [error, setError] = useState('');
@@ -598,21 +653,22 @@ function PolicyActivation({ policy, scopeName, onClose, onActivated }) {
     } finally { setBusy(false); }
   };
   const state = (row) => (awaitingReview(row) ? t('pol.reviewWillApprove') : row.enabled ? t('pol.reviewOn') : t('pol.reviewStaysOff'));
-  const tasks = review?.tasks || [], checks = review?.checks || [], scopes = review?.assignments || [];
+  const tasks = review?.tasks || [], checks = review?.checks || [], cfTasks = review?.check_failure_tasks || [], scopes = review?.assignments || [];
+  const reviewCheckNames = {}; checks.forEach((c) => reviewCheckNames[c.id] = c.name);
   return (
-    <ReviewModal open onClose={onClose} busy={busy} error={error}
+    <ReviewModal open onClose={onClose} busy={busy} error={error} confirmDisabled={!review || !review.fingerprint}
       title={t('pol.activateTitle', { name: policy.name })} intro={t('pol.activateIntro')} confirmLabel={t('pol.activate')}
       onConfirm={activate}>
       {!review ? <Skeleton className="h-24 w-full" /> : (
         <>
           <ReviewSection title={t('pol.reviewScopes')}>
             {scopes.length
-              ? <ul className="space-y-1">{scopes.map((a) => <li key={a.id} className="text-[12.5px] text-ink flex flex-wrap items-center gap-1.5"><span className="text-faint">{tEnum('pol.scope', a.scope_type)}</span> · {scopeName(a) || a.scope_id}<TargetChips os={a.os} role={a.role} /></li>)}</ul>
+              ? <ul className="space-y-1">{scopes.map((a) => <li key={a.id} className="text-[12.5px] text-ink flex flex-wrap items-center gap-1.5"><span className="text-faint">{tEnum('pol.scope', a.scope_type)}</span> · <ScopePlace org={org} type={a.scope_type} id={a.scope_id} /><TargetChips os={a.os} role={a.role} /></li>)}</ul>
               : <p className="text-[12.5px] text-warn">{t('pol.reviewNoScopes')}</p>}
           </ReviewSection>
           {(review.exclusions || []).length > 0 && (
             <ReviewSection title={t('pol.reviewExclusions')}>
-              <p className="text-[12.5px] text-ink">{review.exclusions.map((e) => e.hostname || e.agent_id).join(', ')}</p>
+              <ul className="space-y-1">{review.exclusions.map((e) => <li key={e.scope_type + e.scope_id} className="text-[12.5px] flex"><ExceptionLabel exception={e} org={org} /></li>)}</ul>
             </ReviewSection>
           )}
           <ReviewSection title={t('pol.reviewTasks')}>
@@ -629,6 +685,15 @@ function PolicyActivation({ policy, scopeName, onClose, onActivated }) {
                 <CheckReview check={c} target={policy.name} />
               </div>))}</div> : <p className="text-[12.5px] text-faint">{t('pol.reviewNone')}</p>}
           </ReviewSection>
+          {cfTasks.length > 0 && (
+            <ReviewSection title={t('pol.reviewCheckFailureTasks')}>
+              <div className="space-y-3">{cfTasks.map((task) => (
+                <div key={task.id} className="rounded-xl border border-line p-3">
+                  <div className="flex items-center gap-2 mb-1"><span className="text-[13px] font-medium text-ink">{task.name}</span><span className="text-[11px] text-faint">{state(task)}</span></div>
+                  <TaskReview task={task} checkNames={reviewCheckNames} />
+                </div>))}</div>
+            </ReviewSection>
+          )}
         </>
       )}
     </ReviewModal>
@@ -641,7 +706,7 @@ function PolicyCard({ policy, onClick }) {
   const tasksQ = useQuery([policy.id, 'pt'], () => can('tasks.view') ? api.listTasks({ policy_id: policy.id }) : Promise.resolve({ tasks: [] }), { invalidateOn: ['tasks'] });
   const asgQ = useQuery([policy.id, 'pa'], () => api.listAssignments(policy.id), { invalidateOn: ['policies'] });
   return (
-    <button onClick={onClick} className="text-left rounded-2xl border border-line bg-card hover:border-line2 hover:bg-elevated/40 transition p-4 group">
+    <button onClick={onClick} className="text-left rounded-2xl border border-line bg-card hover:border-line2 hover:bg-elevated [.light_&]:hover:bg-elevated/40 transition p-4 group">
       <div className="flex items-center gap-2.5 mb-2"><div className="h-9 w-9 rounded-xl bg-brandsoft border border-brand/25 flex items-center justify-center text-brandhi"><Icon name="policy" size={17} /></div><div><div className="text-[14px] font-semibold text-ink group-hover:text-brandhi transition-colors">{policy.name}</div><div className="mt-1 flex flex-wrap gap-1.5">{!policy.enabled && <PolicyOffBadge />}{awaitingReview(policy) && <ProposalBadge />}</div></div></div>
       <div className="text-[12px] text-muted line-clamp-2 leading-snug min-h-[32px]">{policy.description || t('pol.noDescription')}</div>
       <div className="flex items-center gap-3 mt-3 text-[11.5px] text-faint">
@@ -662,15 +727,11 @@ function PolicyDetail({ policy, onClose, onSaved }) {
   const checksQ = useQuery([policy.id, 'pcd'], () => can('checks.view') ? api.listChecks({ policy_id: policy.id }) : Promise.resolve({ checks: [] }), { invalidateOn: ['checks'] });
   const tasksQ = useQuery([policy.id, 'ptd'], () => can('tasks.view') ? api.listTasks({ policy_id: policy.id }) : Promise.resolve({ tasks: [] }), { invalidateOn: ['tasks'] });
   const asgQ = useQuery([policy.id, 'pad'], () => api.listAssignments(policy.id), { invalidateOn: ['policies'] });
-  const clientsQ = useQuery(['cl-pol'], () => can('clients.view') ? api.listClients() : Promise.resolve({ clients: [] }), { invalidateOn: ['org'] });
-  const sitesQ = useQuery(['st-pol'], () => can('clients.view') ? api.listSites() : Promise.resolve({ sites: [] }), { invalidateOn: ['org'] });
-  const groupsQ = useQuery(['gr-pol'], () => can('clients.view') ? api.listGroups() : Promise.resolve({ groups: [] }), { invalidateOn: ['groups', 'org'] });
   const devMap = useDeviceMap();
-  const [addScope, setAddScope] = useState('');
+  const org = useScopeOrg(devMap);
   // Narrow the next assignment to one OS and/or role (empty = any).
   const [addOs, setAddOs] = useState('');
   const [addRole, setAddRole] = useState('');
-  const [addExcluded, setAddExcluded] = useState('');
   const exclQ = useQuery([policy.id, 'pex'], () => api.listPolicyExclusions(policy.id), { invalidateOn: ['policies'] });
   const exclusions = exclQ.data?.exclusions || [];
   // Editing a policy's checks and tasks in place. The editors come from
@@ -691,7 +752,8 @@ function PolicyDetail({ policy, onClose, onSaved }) {
   // An AI proposal awaiting review stays where it was proposed.
   const allChecksQ = useQuery(['checks-attachable'], () => canChecks ? api.listChecks() : Promise.resolve({ checks: [] }), { invalidateOn: ['checks'] });
   const allTasksQ = useQuery(['tasks-attachable'], () => canTasks ? api.listTasks() : Promise.resolve({ tasks: [] }), { invalidateOn: ['tasks'] });
-  const attachable = (items) => (items || []).filter((x) => !awaitingReview(x) && !(x.attachments || []).some((a) => a.policy_id === policy.id));
+  // A task that runs on check failure has no targets, so a policy cannot include it.
+  const attachable = (items) => (items || []).filter((x) => !awaitingReview(x) && x.schedule_kind !== 'on_check_failure' && !(x.attachments || []).some((a) => a.policy_id === policy.id));
   const includeExisting = async (kind, id) => {
     if (!id) return;
     try {
@@ -701,7 +763,7 @@ function PolicyDetail({ policy, onClose, onSaved }) {
     } catch (e) { toast.error(t('common.failed'), e.message); }
   };
   const sharedBadge = (item) => ((item.attachments || []).length > 1
-    ? <span className="rounded-md border border-line bg-elevated px-1.5 py-0.5 text-[10.5px] text-muted" title={(item.attachments || []).map((a) => a.name).filter(Boolean).join(', ')}>{t('attach.shared', { n: item.attachments.length })}</span>
+    ? <span className="rounded-md border border-line bg-raised px-1.5 py-0.5 text-[10.5px] text-muted" title={(item.attachments || []).map((a) => a.name).filter(Boolean).join(', ')}>{t('attach.shared', { n: item.attachments.length })}</span>
     : null);
 
   // Task updates go through PUT, so the server revalidates the whole schedule;
@@ -717,34 +779,10 @@ function PolicyDetail({ policy, onClose, onSaved }) {
   };
 
   const checks = checksQ.data?.checks || [], tasks = tasksQ.data?.tasks || [], asg = asgQ.data?.assignments || [];
-  const clients = clientsQ.data?.clients || [], sites = sitesQ.data?.sites || [], groups = groupsQ.data?.groups || [];
-  // Two sites may each have a department of the same name, so a department is
-  // shown with its site.
-  const groupLabel = (g) => { const site = sites.find((s) => s.id === g.site_id); return site ? t('pol.groupInSite', { name: g.name, site: site.name }) : g.name; };
-  const scopeName = (a) => {
-    if (a.scope_type === 'global') return t('pol.globalName');
-    if (a.scope_type === 'agent') return devMap[a.scope_id]?.hostname;
-    if (a.scope_type === 'group') { const g = groups.find((x) => x.id === a.scope_id); return g && groupLabel(g); }
-    if (a.scope_type === 'site') return sites.find((s) => s.id === a.scope_id)?.name;
-    return clients.find((c) => c.id === a.scope_id)?.name;
-  };
-
-  const addAssignment = async () => {
-    if (!addScope) return;
-    const [type, id] = addScope.split(':');
-    try {
-      await api.createAssignment(policy.id, { scope_type: type, scope_id: id || '', os: addOs, role: addRole });
-      setAddScope(''); setAddOs(''); setAddRole('');
-      toast.success(t('pol.assignedToast'), t('pol.assignedToastMsg'));
-    } catch (e) { toast.error(t('common.failed'), e.message); }
-  };
-  const exclude = async () => {
-    if (!addExcluded) return;
-    try { await api.addPolicyExclusion(policy.id, addExcluded); setAddExcluded(''); toast.info(t('pol.excluded')); }
-    catch (e) { toast.error(t('common.failed'), e.message); }
-  };
-  const include = async (agentId) => {
-    try { await api.removePolicyExclusion(policy.id, agentId); toast.info(t('pol.included')); }
+  // The places that already have this policy with the OS and role chosen.
+  const assigned = asg.filter((a) => (a.os || '') === addOs && (a.role || '') === addRole).map((a) => scopeKey(a.scope_type, a.scope_id));
+  const include = async (scope) => {
+    try { await api.removePolicyExclusion(policy.id, scope); toast.info(t('pol.included')); }
     catch (e) { toast.error(t('common.failed'), e.message); }
   };
   const removeAssignment = async (aid) => { await api.deleteAssignment(aid); toast.info(t('pol.assignmentRemoved')); };
@@ -812,7 +850,7 @@ function PolicyDetail({ policy, onClose, onSaved }) {
             {tasks.length ? <div className="space-y-2">{tasks.map((task) => (
               <div key={task.id} className="flex items-center gap-3 rounded-xl border border-line bg-card px-3.5 py-3">
                 <Icon name="tasks" size={15} className="text-muted" />
-                <div className="flex-1 min-w-0"><div className="flex items-center gap-2"><span className="text-[13px] text-ink font-medium truncate">{task.name}</span>{sharedBadge(task)}</div><div className="text-[11px] text-faint">{window.taskSchedule(task)}</div></div>
+                <div className="flex-1 min-w-0"><div className="flex items-center gap-2"><span className="text-[13px] text-ink font-medium truncate">{task.name}</span>{sharedBadge(task)}</div><div className="text-[11px] text-faint">{window.taskSchedule(task)}{task.timeout_sec && task.timeout_sec !== 600 ? ' · ' + t('jobs.timeoutValue', { duration: fmtDuration(task.timeout_sec) }) : ''}</div></div>
                 <Toggle checked={task.enabled} onChange={() => (!task.enabled && awaitingReview(task) ? setReviewTask(task) : setConfirmToggleTask(task))} disabled={!canTasks} />
                 {canTasks && <Button size="sm" variant="ghost" icon="edit" onClick={() => setEditTask(task)}>{t('action.edit')}</Button>}
               </div>))}</div>
@@ -823,24 +861,16 @@ function PolicyDetail({ policy, onClose, onSaved }) {
           <div className="space-y-4">
             <div className="flex items-start gap-2.5 rounded-xl border border-brand/25 bg-brandsoft px-3.5 py-3"><Icon name="info" size={16} className="text-brandhi mt-0.5 shrink-0" /><div className="text-[12.5px] text-ink leading-relaxed">{t('pol.assignInfo')}</div></div>
             {can('policies.manage') && (
-              <div className="flex flex-wrap items-center gap-2">
-                <Combobox value={addScope} onChange={setAddScope} className="flex-1 min-w-[220px]" placeholder={t('pol.addAssignment')}
-                  options={[
-                    { value: 'global:', label: t('pol.globalOption'), group: t('pol.group.global') },
-                    ...clients.map((c) => ({ value: 'client:' + c.id, label: t('pol.clientAllSites', { name: c.name }), group: t('pol.group.clients') })),
-                    ...sites.map((s) => ({ value: 'site:' + s.id, label: s.name, group: t('pol.group.sites') })),
-                    ...groups.map((g) => ({ value: 'group:' + g.id, label: groupLabel(g), group: t('pol.group.groups') })),
-                    ...Object.values(devMap).map((d) => ({ value: 'agent:' + d.id, label: d.hostname, group: t('pol.group.agents') })),
-                  ]} />
+              <ScopeAdder org={org} label={t('pol.addAssignment')} action={t('pol.assign')} everyone={t('pol.globalOption')} taken={assigned}
+                onAdd={(scope) => api.createAssignment(policy.id, { ...scope, os: addOs, role: addRole })} onDone={() => toast.success(t('pol.assignedToast'), t('pol.assignedToastMsg'))}>
                 <TargetSelects os={addOs} role={addRole} onOs={setAddOs} onRole={setAddRole} />
-                <Button variant="primary" icon="plus" onClick={addAssignment} disabled={!addScope}>{t('pol.assign')}</Button>
-              </div>
+              </ScopeAdder>
             )}
             <div className="space-y-2">
               {asg.map((a) => (
                 <div key={a.id} className="flex items-center gap-3 rounded-xl border border-line bg-card px-3.5 py-2.5">
-                  <span className={cx('inline-flex items-center gap-1.5 rounded-md border px-1.5 py-0.5 text-[10.5px] font-semibold uppercase', a.scope_type === 'agent' ? 'text-run bg-runsoft border-run/25' : a.scope_type === 'group' ? 'text-ok bg-oksoft border-ok/25' : a.scope_type === 'site' ? 'text-warn bg-warnsoft border-warn/25' : 'text-brandhi bg-brandsoft border-brand/25')}>{tEnum('pol.scope', a.scope_type)}</span>
-                  <span className="flex-1 text-[13px] text-ink flex flex-wrap items-center gap-2">{scopeName(a) || a.scope_id}<TargetChips os={a.os} role={a.role} /></span>
+                  <ScopeBadge type={a.scope_type} />
+                  <span className="flex-1 text-[13px] text-ink flex flex-wrap items-center gap-2"><ScopePlace org={org} type={a.scope_type} id={a.scope_id} /><TargetChips os={a.os} role={a.role} /></span>
                   {can('policies.manage') && <button onClick={() => removeAssignment(a.id)} aria-label={t('action.delete')} className="text-faint hover:text-bad p-1"><Icon name="trash" size={15} /></button>}
                 </div>
               ))}
@@ -852,17 +882,14 @@ function PolicyDetail({ policy, onClose, onSaved }) {
           <div className="space-y-4">
             <div className="flex items-start gap-2.5 rounded-xl border border-brand/25 bg-brandsoft px-3.5 py-3"><Icon name="info" size={16} className="text-brandhi mt-0.5 shrink-0" /><div className="text-[12.5px] text-ink leading-relaxed">{t('pol.exclusionsInfo')}</div></div>
             {can('policies.manage') && (
-              <div className="flex items-center gap-2">
-                <Combobox value={addExcluded} onChange={setAddExcluded} className="flex-1" placeholder={t('pol.addExclusion')}
-                  options={Object.values(devMap).filter((d) => !exclusions.some((e) => e.agent_id === d.id)).map((d) => ({ value: d.id, label: d.hostname, group: t('pol.group.agents') }))} />
-                <Button variant="secondary" icon="close" onClick={exclude} disabled={!addExcluded}>{t('pol.exclude')}</Button>
-              </div>
+              <ScopeAdder org={org} label={t('pol.addExclusion')} action={t('pol.exclude')} icon="close" taken={exclusions.map((e) => scopeKey(e.scope_type, e.scope_id))} takenCovers
+                onAdd={(scope) => api.addPolicyExclusion(policy.id, scope)} onDone={() => toast.info(t('pol.excluded'))} />
             )}
             <div className="space-y-2">
               {exclusions.map((e) => (
-                <div key={e.agent_id} className="flex items-center gap-3 rounded-xl border border-line bg-card px-3.5 py-2.5">
-                  <span className="flex-1 text-[13px] text-ink">{e.hostname || devMap[e.agent_id]?.hostname || e.agent_id}</span>
-                  {can('policies.manage') && <button onClick={() => include(e.agent_id)} aria-label={t('pol.includeBack')} className="text-faint hover:text-ink p-1"><Icon name="close" size={15} /></button>}
+                <div key={e.scope_type + e.scope_id} className="flex items-center gap-3 rounded-xl border border-line bg-card px-3.5 py-2.5 text-[13px]">
+                  <ExceptionLabel exception={e} org={org} />
+                  {can('policies.manage') && <button onClick={() => include(e)} aria-label={t('pol.includeBack')} className="text-faint hover:text-ink p-1"><Icon name="close" size={15} /></button>}
                 </div>
               ))}
               {exclusions.length === 0 && <div className="text-center text-[12.5px] text-faint py-4">{t('pol.noExclusions')}</div>}
@@ -878,7 +905,7 @@ function PolicyDetail({ policy, onClose, onSaved }) {
       <ConfirmDialog open={confirmDel} onClose={() => setConfirmDel(false)} onConfirm={del} danger title={t('pol.deleteTitle')} body={t('pol.deleteBody', { name: policy.name })} confirmLabel={t('pol.delete')} />
       <ConfirmDialog open={confirmOff} onClose={() => setConfirmOff(false)} onConfirm={deactivate} danger
         title={t('pol.deactivateTitle', { name: policy.name })} body={t('pol.deactivateBody')} confirmLabel={t('pol.deactivate')} />
-      {activating && <PolicyActivation policy={policy} scopeName={scopeName} onClose={() => setActivating(false)} onActivated={(p) => onSaved?.(p)} />}
+      {activating && <PolicyActivation policy={policy} org={org} onClose={() => setActivating(false)} onActivated={(p) => onSaved?.(p)} />}
       <ReviewModal open={!!reviewTask} onClose={() => setReviewTask(null)} busy={reviewBusy}
         title={reviewTask && t('review.taskTitle', { name: reviewTask.name })} intro={t('review.taskIntro')} confirmLabel={t('review.approve')}
         onConfirm={async () => { setReviewBusy(true); try { await toggleTask(reviewTask); setReviewTask(null); } finally { setReviewBusy(false); } }}>
@@ -969,6 +996,7 @@ function ClientsScreen() {
       <Page wide>
         <PageHeader title={t('title.clients')} subtitle={t('clients.subtitle')}
         actions={can('clients.manage') && <Button variant="primary" icon="plus" onClick={() => setCreatingClient(true)}>{t('clients.new')}</Button>} />
+      <RemoteApprovalProposalsPanel />
       <div className="grid lg:grid-cols-[360px_1fr] gap-5">
         <div className="space-y-3">
           <div className="relative">
@@ -985,10 +1013,236 @@ function ClientsScreen() {
   );
 }
 
+function approvalPolicyLabel(scopeType, required) {
+  if (required === true) return t('approval.required');
+  if (required === false) return t('approval.notRequired');
+  return scopeType === 'client' ? t('approval.offDefault') : t('approval.inherit');
+}
+
+function ApprovalRequiredIcon({ size = 14, source }) {
+  const tip = t('approval.badgeRequired') + (source ? ' (' + tEnum('approval.source', source) + ')' : '');
+  return (
+    <span
+      role="img"
+      title={tip}
+      aria-label={tip}
+      data-approval-required-icon=""
+      className="inline-flex items-center justify-center rounded-sm bg-warnsoft text-warn p-0.5 shrink-0 cursor-help"
+    >
+      <Icon name="consentAsk" size={size} />
+    </span>
+  );
+}
+
+function RemoteApprovalProposalsPanel() {
+  const { can } = useAuth();
+  const q = useQuery(
+    ['remote-approval-proposals'],
+    () => (api.listRemoteApprovalProposals ? api.listRemoteApprovalProposals('awaiting_approval').catch(() => ({ proposals: [] })) : Promise.resolve({ proposals: [] })),
+    { invalidateOn: ['remote-approval-proposals', 'org', 'groups', 'devices'], poll: 15000 },
+  );
+  const [reviewId, setReviewId] = useState(null);
+  const pending = (q.data?.proposals || []).filter((p) => p.status === 'awaiting_approval');
+  const review = reviewId ? pending.find((p) => p.id === reviewId) || null : null;
+  if (!pending.length) return null;
+  const targetLabel = (p) => {
+    if (p.scope_type === 'agent') {
+      return window.DeviceBulk ? window.DeviceBulk.countLabel((p.agent_ids || []).length) : String((p.agent_ids || []).length);
+    }
+    return <>{t('approval.scope.' + p.scope_type)}: <ScopeName type={p.scope_type} id={p.target_id} name={p.target_name} /></>;
+  };
+  return (
+    <Card className="mb-4 border-warn/40" data-remote-approval-proposals="">
+      <div className="px-4 py-2.5 border-b border-line flex items-center gap-2 flex-wrap">
+        <Icon name="consentAsk" size={15} className="text-warn" />
+        <span className="text-[13px] font-semibold text-ink">{t('approval.proposals.title')}</span>
+        <span className="text-[12px] text-muted">{t('approval.proposals.hint')}</span>
+      </div>
+      <div className="divide-y divide-line">
+        {pending.map((p) => (
+          <div key={p.id} className="flex items-center gap-3 px-4 py-2.5">
+            <Icon name="consentAsk" size={15} className={p.required === true ? 'text-brandhi shrink-0' : 'text-warn shrink-0'} />
+            <div className="flex-1 min-w-0">
+              <div className="text-[13px] text-ink truncate">
+                {targetLabel(p)} → <span className="font-medium">{approvalPolicyLabel(p.scope_type, p.required)}</span>
+              </div>
+              <div className="text-[11.5px] text-faint truncate">
+                {(window.DeviceBulk ? window.DeviceBulk.proposer(p.proposed_by) : p.proposed_by)} · {timeAgo(p.created_at)}{p.reason ? ' · ' + p.reason : ''}
+              </div>
+            </div>
+            <Button size="sm" onClick={() => setReviewId(p.id)}>{t('action.review')}</Button>
+          </div>
+        ))}
+      </div>
+      <RemoteApprovalProposalReview proposal={review} onClose={() => setReviewId(null)} canDecide={can('devices.remote.approval')} />
+    </Card>
+  );
+}
+
+function RemoteApprovalProposalReview({ proposal, onClose, canDecide }) {
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  if (!proposal) return null;
+  const effectiveProposed = proposal.required === true || (proposal.required == null && !!proposal.ancestor_required);
+  const weakens = !effectiveProposed;
+  const targetTitle = proposal.scope_type === 'agent'
+    ? (window.DeviceBulk ? window.DeviceBulk.countLabel((proposal.agent_ids || []).length) : String((proposal.agent_ids || []).length))
+    : <>{t('approval.scope.' + proposal.scope_type)}: <ScopeName type={proposal.scope_type} id={proposal.target_id} name={proposal.target_name} /></>;
+  const agentRows = proposal.agents && proposal.agents.length
+    ? proposal.agents
+    : (proposal.agent_ids || []).map((id, i) => ({
+      id,
+      hostname: (proposal.agent_names && proposal.agent_names[i]) || id,
+      site_name: '',
+      effective_remote_approval: false,
+      missing: false,
+    }));
+  const decide = async (approve) => {
+    setBusy(true);
+    try {
+      if (approve) {
+        await api.approveRemoteApprovalProposal(proposal.id);
+        toast.success(t('approval.proposals.approved'));
+      } else {
+        await api.rejectRemoteApprovalProposal(proposal.id);
+        toast.info(t('approval.proposals.rejected'));
+      }
+      window.dataBus.emit('remote-approval-proposals');
+      window.dataBus.emit('org');
+      window.dataBus.emit('groups');
+      window.dataBus.emit('devices');
+      onClose();
+    } catch (e) {
+      toast.error(t('common.failed'), e.message);
+      window.dataBus.emit('remote-approval-proposals');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal open={!!proposal} onClose={onClose} width="max-w-lg">
+      <div className="p-5 space-y-4">
+        <div className="flex items-start gap-3">
+          <div className={cx('h-9 w-9 rounded-xl flex items-center justify-center shrink-0', weakens ? 'bg-warnsoft text-warn' : 'bg-brandsoft text-brandhi')}><Icon name="consentAsk" size={18} /></div>
+          <div className="min-w-0">
+            <div className="text-[15px] font-semibold text-ink">{t('approval.label')} · {targetTitle}</div>
+            <div className="text-[12.5px] text-muted">{(window.DeviceBulk ? window.DeviceBulk.proposer(proposal.proposed_by) : proposal.proposed_by)} · {timeAgo(proposal.created_at)}</div>
+          </div>
+        </div>
+        {proposal.reason && (
+          <div className="rounded-lg border border-line bg-raised px-3 py-2 space-y-0.5">
+            <div className="text-[11px] font-medium text-faint">{t('approval.proposals.reasonLabel')}</div>
+            <div className="text-[12.5px] text-ink">{proposal.reason}</div>
+          </div>
+        )}
+        <div className="rounded-lg border border-line bg-raised px-3 py-2.5 text-[12.5px] space-y-1">
+          {proposal.scope_type !== 'agent' && (
+            <div className="text-muted">{t('approval.proposals.current')}: <span className="text-ink font-medium">{approvalPolicyLabel(proposal.scope_type, proposal.current_required)}</span></div>
+          )}
+          <div className="text-muted">{t('approval.proposals.proposed')}: <span className="text-ink font-semibold">{approvalPolicyLabel(proposal.scope_type, proposal.required)}</span></div>
+          {proposal.scope_type !== 'agent' && typeof proposal.affected_devices === 'number' && (
+            <div className="text-muted">{t('approval.proposals.affected', { n: proposal.affected_devices })}</div>
+          )}
+        </div>
+        {proposal.scope_type === 'agent' && agentRows.length > 0 && (
+          <div className="rounded-xl border border-line max-h-48 overflow-y-auto scroll-area divide-y divide-line">
+            {agentRows.map((a) => (
+              <div key={a.id} className="flex items-center gap-2 px-3 py-1.5 text-[12.5px]">
+                <div className="min-w-0 flex-1">
+                  <div className="text-ink truncate">{a.hostname || a.id}</div>
+                  {a.site_name && <div className="text-[11px] text-faint truncate">{a.site_name}</div>}
+                </div>
+                {a.missing
+                  ? <span className="text-[10.5px] px-1.5 py-0.5 rounded-sm bg-badsoft text-bad font-medium shrink-0">{t('approval.proposals.deviceMissing')}</span>
+                  : (a.effective_remote_approval
+                    ? <ApprovalRequiredIcon size={14} />
+                    : <span className="text-[10.5px] px-1.5 py-0.5 rounded-sm bg-raised text-muted shrink-0">{t('approval.offDefault')}</span>)}
+              </div>
+            ))}
+          </div>
+        )}
+        {weakens ? (
+          <div className="flex items-start gap-2 rounded-xl border border-warn/25 bg-warnsoft px-3 py-2.5 text-[12px] text-ink">
+            <Icon name="info" size={14} className="mt-0.5 shrink-0 text-warn" />
+            <span>{t('approval.proposals.weakenWarn')}</span>
+          </div>
+        ) : (
+          <div className="flex items-start gap-2 rounded-xl border border-brand/25 bg-brandsoft px-3 py-2.5 text-[12px] text-ink">
+            <Icon name="info" size={14} className="mt-0.5 shrink-0 text-brandhi" />
+            <span>{t('approval.proposals.enableWarn')}</span>
+          </div>
+        )}
+        {!weakens && proposal.lower_level_off > 0 && (
+          <div className="flex items-start gap-2 rounded-xl border border-warn/25 bg-warnsoft px-3 py-2.5 text-[12px] text-ink">
+            <Icon name="info" size={14} className="mt-0.5 shrink-0 text-warn" />
+            <span>{t('approval.proposals.lowerOffNote', { n: proposal.lower_level_off })}</span>
+          </div>
+        )}
+        {!canDecide && <div className="text-[12.5px] text-warn">{t('devices.review.needsPerm', { perm: 'devices.remote.approval' })}</div>}
+        <div className="flex items-center justify-end gap-2">
+          <Button variant="ghost" onClick={onClose} disabled={busy}>{t('action.close')}</Button>
+          {canDecide && <Button variant="ghost" onClick={() => decide(false)} disabled={busy}>{t('action.reject')}</Button>}
+          {canDecide && <Button variant="primary" loading={busy} onClick={() => decide(true)}>{t('approval.proposals.approveBtn')}</Button>}
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+window.RemoteApprovalProposalsPanel = RemoteApprovalProposalsPanel;
+
+function RemoteApprovalSelect({ scopeType, scopeId, value, inheritedEffective, canEdit, compact, onUpdated }) {
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  const encoded = value === true ? 'true' : value === false ? 'false' : '';
+  const effective = value === null || value === undefined ? !!inheritedEffective : !!value;
+  const save = async (next) => {
+    const required = next === 'true' ? true : next === 'false' ? false : null;
+    setBusy(true);
+    try {
+      const r = await api.setRemoteApproval(scopeType, scopeId, required);
+      window.dataBus.emit('org');
+      window.dataBus.emit('groups');
+      window.dataBus.emit('devices');
+      if (onUpdated) onUpdated();
+      toast.success(t('approval.saved'), r?.lower_level_off > 0 ? t('approval.proposals.lowerOffNote', { n: r.lower_level_off }) : undefined);
+    } catch (e) {
+      toast.error(t('common.failed'), e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (!canEdit) {
+    if (compact) {
+      return effective ? <ApprovalRequiredIcon size={14} /> : null;
+    }
+    return <span className="text-ink">{effective ? t('approval.required') : t('approval.offDefault')}</span>;
+  }
+  const inheritedLabel = inheritedEffective ? t('approval.inheritRequired') : t('approval.inheritOff');
+  return (
+    <Select aria-label={t('approval.label')} value={encoded} disabled={busy} onChange={(e) => save(e.target.value)} className={cx('w-auto', compact ? 'h-7 text-[11px] py-0' : '')}>
+      {scopeType === 'client' ? (
+        <>
+          <option value="">{t('approval.offDefault')}</option>
+          <option value="true">{t('approval.required')}</option>
+        </>
+      ) : (
+        <>
+          <option value="">{inheritedLabel}</option>
+          <option value="true">{t('approval.required')}</option>
+          <option value="false">{t('approval.notRequired')}</option>
+        </>
+      )}
+    </Select>
+  );
+}
+
 function ClientNode({ client, sites, groups, devices, sel, setSel, selDept, setSelDept, siteCount, clientCount }) {
   const { can } = useAuth();
   const toast = useToast();
   const [open, setOpen] = useState(true);
+  const [routing, setRouting] = useState(false);
+  const [approvalOpen, setApprovalOpen] = useState(false);
   const [adding, setAdding] = useState(false);
   const [name, setName] = useState('');
   const [renaming, setRenaming] = useState(false);
@@ -999,20 +1253,24 @@ function ClientNode({ client, sites, groups, devices, sel, setSel, selDept, setS
   const delClient = async () => { try { await api.deleteClient(client.id); window.dataBus.emit('org'); window.dataBus.emit('devices'); window.dataBus.emit('groups'); toast.info(t('clients.deleted')); } catch (e) { toast.error(t('common.failed'), e.message); } };
   return (
     <Card className="overflow-hidden">
+      <Modal open={routing} onClose={() => setRouting(false)} width="max-w-xl"><div className="p-5 space-y-4"><div className="flex items-center justify-between"><h2 className="font-semibold">{t('routing.title')} · {client.name}</h2><Button variant="ghost" onClick={() => setRouting(false)}>{t('action.close')}</Button></div>{routing && <window.NotificationRoutingPanel key={'client:' + client.id} scopeType="client" scopeId={client.id} />}</div></Modal>
+      <Modal open={approvalOpen} onClose={() => setApprovalOpen(false)} width="max-w-md"><div className="p-5 space-y-4"><div className="flex items-center justify-between"><h2 className="font-semibold">{t('approval.label')} · {client.name}</h2><Button variant="ghost" onClick={() => setApprovalOpen(false)}>{t('action.close')}</Button></div><p className="text-[12.5px] text-muted">{t('approval.clientHint')}</p><Field label={t('approval.label')}><RemoteApprovalSelect scopeType="client" scopeId={client.id} value={client.remote_approval_required} inheritedEffective={false} canEdit={can('devices.remote.approval')} onUpdated={() => setApprovalOpen(false)} /></Field></div></Modal>
       <div className="flex items-center gap-2 px-3.5 py-3">
         <button onClick={() => setOpen((o) => !o)} className="text-faint hover:text-ink"><Icon name={open ? 'chevdown' : 'chevright'} size={15} /></button>
         <Icon name="building" size={16} className="text-muted" />
         <div className="flex-1 min-w-0">
           {renaming
             ? <div className="flex items-center gap-1.5"><Input value={rename} onChange={(e) => setRename(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') saveRename(); if (e.key === 'Escape') setRenaming(false); }} className="h-7" autoFocus /><Button size="sm" variant="primary" onClick={saveRename}>{t('action.save')}</Button><Button size="sm" variant="ghost" onClick={() => setRenaming(false)}>{t('action.cancel')}</Button></div>
-            : <div className="text-[13.5px] font-semibold text-ink truncate">{client.name}</div>}
+            : <div className="flex items-center gap-2 min-w-0"><span className="text-[13.5px] font-semibold text-ink truncate">{client.name}</span>{client.remote_approval_required === true && <ApprovalRequiredIcon size={14} />}</div>}
         </div>
         {!renaming && <span className="text-[11px] text-faint">{t('clients.devices', { n: clientCount(client.id) })}</span>}
-        {can('clients.manage') && !renaming && (
-          <Dropdown align="right" width="w-48" trigger={<button className="text-faint hover:text-ink p-1 rounded-lg hover:bg-elevated"><Icon name="dots" size={16} fill /></button>}>
-            <MenuItem icon="edit" onClick={() => { setRename(client.name); setRenaming(true); }}>{t('clients.rename')}</MenuItem>
-            <div className="my-1 border-t border-line" />
-            <MenuItem icon="trash" onClick={() => setConfirmDel(true)}>{t('clients.delete')}</MenuItem>
+        {(can('clients.manage') || can('devices.remote.approval')) && !renaming && (
+          <Dropdown align="right" width="w-60" trigger={<button data-routing-actions={'client:' + client.id} className="text-faint hover:text-ink p-1 rounded-lg hover:bg-elevated"><Icon name="dots" size={16} fill /></button>}>
+            {can('devices.remote.approval') && <MenuItem icon="consentAsk" onClick={() => setApprovalOpen(true)}>{t('approval.label')}</MenuItem>}
+            {can('clients.manage') && can('alerts.manage') && <MenuItem icon="mail" onClick={() => setRouting(true)}>{t('routing.title')}</MenuItem>}
+            {can('clients.manage') && <MenuItem icon="edit" onClick={() => { setRename(client.name); setRenaming(true); }}>{t('clients.rename')}</MenuItem>}
+            {can('clients.manage') && <div className="my-1 border-t border-line" />}
+            {can('clients.manage') && <MenuItem icon="trash" onClick={() => setConfirmDel(true)}>{t('clients.delete')}</MenuItem>}
           </Dropdown>
         )}
       </div>
@@ -1021,7 +1279,7 @@ function ClientNode({ client, sites, groups, devices, sel, setSel, selDept, setS
           {sites.map((s) => {
             const siteDepts = (groups || []).filter((g) => g.site_id === s.id);
             return (
-              <div key={s.id} className="border-b border-line/60 last:border-0">
+              <div key={s.id} className="border-b border-line last:border-0">
                 <button onClick={() => { setSel(s.id); setSelDept && setSelDept(null); }} className={cx('w-full flex items-center gap-2.5 pl-10 pr-3.5 py-2.5 transition text-left', sel === s.id && !selDept ? 'bg-brandsoft' : 'hover:bg-elevated/40')}>
                   <Icon name="pin" size={13} className={sel === s.id && !selDept ? 'text-brandhi' : 'text-faint'} />
                   <span className={cx('flex-1 text-[12.5px]', sel === s.id && !selDept ? 'text-ink font-medium' : 'text-muted')}>{s.name}</span>
@@ -1096,7 +1354,7 @@ function EnrollCommands({ token, site }) {
   return (
     <div>
       <div className="flex items-center justify-between mb-2 gap-2">
-        <div className="inline-flex rounded-lg border border-line bg-elevated p-0.5">
+        <div className="inline-flex rounded-lg border border-line bg-raised p-0.5">
           {OSES.map((o) => (
             <button key={o.v} onClick={() => setOs(o.v)}
               className={cx('px-3 h-7 rounded-md text-[12px] font-medium transition-colors', os === o.v ? 'bg-card text-ink shadow-xs' : 'text-faint hover:text-muted')}>{o.l}</button>
@@ -1116,7 +1374,7 @@ function EnrollCommands({ token, site }) {
       {os === 'macos' && adhocOffered && (
         <div className="mt-3">
           <div className="text-[11.5px] text-muted mb-1.5">{t('enroll.bundle')}</div>
-          <div className="inline-flex rounded-lg border border-line bg-elevated p-0.5">
+          <div className="inline-flex rounded-lg border border-line bg-raised p-0.5">
             {[{ v: 'signed', l: t('enroll.signed') }, { v: 'adhoc', l: t('enroll.adhoc') }].map((o) => (
               <button key={o.v} onClick={() => setMacBundle(o.v)}
                 className={cx('px-3 h-7 rounded-md text-[12px] font-medium transition-colors', macBundle === o.v ? 'bg-card text-ink shadow-xs' : 'text-faint hover:text-muted')}>{o.l}</button>
@@ -1181,6 +1439,9 @@ function SiteDetail({ site, client, devices, siteDeviceTotal, clients, sites, qu
   const { can } = useAuth();
   const toast = useToast();
   const [enrollToken, setEnrollToken] = useState(null);
+  const [routing, setRouting] = useState(false);
+  const [siteApprovalOpen, setSiteApprovalOpen] = useState(false);
+  const [deptApprovalId, setDeptApprovalId] = useState(null);
   const [busy, setBusy] = useState(false);
   const groupsQ = useQuery(['groups'], () => api.listGroups(), { invalidateOn: ['groups'] });
   const depts = (groupsQ.data?.groups || []).filter((g) => g.site_id === site.id);
@@ -1200,7 +1461,7 @@ function SiteDetail({ site, client, devices, siteDeviceTotal, clients, sites, qu
   const [enrollDays, setEnrollDays] = useState('30');
   const [enrollMinted, setEnrollMinted] = useState(null); // the minted token's record: its bounds
   const [selected, setSelected] = useState(null); // device id -> open the full detail drawer (same as the Devices tab)
-  useEffect(() => { setRenaming(false); setRename(site.name); setCreatingDept(false); setNewDept(''); setRenamingDept(null); setEnrollDept(''); }, [site.id]);
+  useEffect(() => { setRenaming(false); setRename(site.name); setCreatingDept(false); setNewDept(''); setRenamingDept(null); setEnrollDept(''); setSiteApprovalOpen(false); setDeptApprovalId(null); setBulkApprovalOpen(false); }, [site.id]);
   // Clear a generated enrollment command when the selected site/department changes.
   useEffect(() => { setEnrollToken(null); setEnrollMinted(null); }, [site.id, focusDept]);
   // Move / delete of this site's devices, one or many: tick them, and the two
@@ -1208,18 +1469,42 @@ function SiteDetail({ site, client, devices, siteDeviceTotal, clients, sites, qu
   // same for a single device.
   const canMoveDevices = can('clients.manage');
   const canDeleteDevices = can('devices.delete');
-  const canBulk = canMoveDevices || canDeleteDevices;
+  const canRemoteApproval = can('devices.remote.approval');
+  const canBulk = canMoveDevices || canDeleteDevices || canRemoteApproval;
   const [picked, setPicked] = useState([]);
   const [bulkMoveOpen, setBulkMoveOpen] = useState(false);
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [bulkApprovalOpen, setBulkApprovalOpen] = useState(false);
+  const [bulkApprovalChoice, setBulkApprovalChoice] = useState('true');
+  const [bulkApprovalBusy, setBulkApprovalBusy] = useState(false);
   useEffect(() => { setPicked([]); }, [site.id]);
-  useEffect(() => { setPicked((cur) => window.DeviceBulk.prune(cur, devices.map((d) => d.id))); }, [devices]);
-  const visibleIds = (focusDept ? devices.filter((d) => d.group_id === focusDept) : devices).map((d) => d.id);
-  const pickedDevices = devices.filter((d) => picked.includes(d.id));
-  const tooMany = picked.length > window.DeviceBulk.LIMIT;
+  const deptIds = new Set(depts.map((g) => g.id));
+  const filtering = !!query;
+  const unassigned = devices.filter((d) => !d.group_id || !deptIds.has(d.group_id));
+  // Focus a single department when one is clicked in the tree; otherwise
+  // show all. When filtering by device, hide departments with no match.
+  const groupsToShow = focusDept ? depts.filter((g) => g.id === focusDept) : depts;
+  const visibleDepts = groupsToShow.filter((g) => focusDept || !filtering || devices.some((d) => d.group_id === g.id));
+  const showUnassigned = !focusDept && (!filtering || unassigned.length > 0);
+  const deptItemsMap = new Map(visibleDepts.map((g) => [g.id, devices.filter((d) => d.group_id === g.id)]));
+  const orderedDevices = [
+    ...(showUnassigned ? unassigned : []),
+    ...visibleDepts.flatMap((g) => deptItemsMap.get(g.id) || []),
+  ];
+  const orderedIds = orderedDevices.map((d) => d.id);
+  // Keep bulk selection scoped to the active site/department/search filter so
+  // filtered-out devices cannot linger silently into a bulk move or delete.
+  useEffect(() => { setPicked((cur) => window.DeviceBulk.prune(cur, orderedIds)); }, [devices, focusDept, groupsQ.data]);
+  const activePicked = window.DeviceBulk.prune(picked, orderedIds);
+  const paging = useListPaging('rmm-site-devices-page-size', site.id + '\n' + (focusDept || '') + '\n' + (query || ''));
+  const paged = pageList(orderedDevices, paging.page, paging.pageSize);
+  const pageSet = new Set(paged.items.map((d) => d.id));
+  const visibleIds = paged.items.map((d) => d.id);
+  const pickedDevices = orderedDevices.filter((d) => activePicked.includes(d.id));
+  const tooMany = activePicked.length > window.DeviceBulk.LIMIT;
   const moveSelected = async (target) => {
     try {
-      const r = await api.bulkMoveDevices(picked, target.siteId, target.groupId || null);
+      const r = await api.bulkMoveDevices(activePicked, target.siteId, target.groupId || null);
       const dest = sites.find((x) => x.id === target.siteId)?.name || t('site.theSite');
       toast.success(t('site.moved'), t('site.nowIn', { devices: window.DeviceBulk.countLabel(r.moved), dest }));
       setBulkMoveOpen(false); setPicked([]);
@@ -1228,11 +1513,23 @@ function SiteDetail({ site, client, devices, siteDeviceTotal, clients, sites, qu
   };
   const deleteSelected = async () => {
     try {
-      const r = await api.bulkDeleteDevices(picked, picked.length);
+      const r = await api.bulkDeleteDevices(activePicked, activePicked.length);
       if (r.failed && r.failed.length) toast.error(t('site.notDeleted'), formatList(r.failed.map((f) => f.hostname || f.agent_id)));
       else toast.success(t('site.devicesDeleted'), window.DeviceBulk.countLabel(r.deleted));
       setPicked([]); window.dataBus.emit('devices'); window.dataBus.emit('org');
     } catch (e) { toast.error(t('site.nothingDeleted'), e.message); }
+  };
+  const applyBulkApproval = async () => {
+    setBulkApprovalBusy(true);
+    try {
+      const required = bulkApprovalChoice === 'true' ? true : bulkApprovalChoice === 'false' ? false : null;
+      const r = await api.bulkSetRemoteApproval(activePicked, required);
+      toast.success(t('approval.saved'), window.DeviceBulk.countLabel(r.updated));
+      setBulkApprovalOpen(false);
+      setPicked([]);
+      window.dataBus.emit('devices');
+    } catch (e) { toast.error(t('common.failed'), e.message); }
+    finally { setBulkApprovalBusy(false); }
   };
 
   const saveRename = async () => { const n = rename.trim(); if (!n || n === site.name) { setRenaming(false); return; } try { await api.updateSite(site.id, n); window.dataBus.emit('org'); toast.success(t('site.renamed')); setRenaming(false); } catch (e) { toast.error(t('common.failed'), e.message); } };
@@ -1265,52 +1562,57 @@ function SiteDetail({ site, client, devices, siteDeviceTotal, clients, sites, qu
     finally { setBusy(false); }
   };
 
-  // Group the site's devices by department; ungrouped devices fall under "No department".
-  const deptIds = new Set(depts.map((g) => g.id));
-  const unassigned = devices.filter((d) => !d.group_id || !deptIds.has(d.group_id));
   const renderDevice = (d) => (
     <div key={d.id} onClick={() => setSelected(d.id)} title={t('site.openDevice')}
       className={cx(canBulk ? 'grid-cols-[auto_auto_minmax(0,1fr)_minmax(0,1fr)_auto]' : 'grid-cols-[auto_minmax(0,1fr)_minmax(0,1fr)_auto]',
         'grid items-center gap-2.5 rounded-lg border px-3 py-2 cursor-pointer hover:border-line2 hover:bg-elevated/40 transition',
-        picked.includes(d.id) ? 'border-brand/40 bg-brandsoft/30' : 'border-line bg-card')}>
+        activePicked.includes(d.id) ? 'border-brand/40 bg-brandsoft/30' : 'border-line bg-card')}>
       {canBulk && <input type="checkbox" aria-label={t('site.selectDevice', { host: d.hostname })} className="h-4 w-4 accent-brand cursor-pointer"
-        checked={picked.includes(d.id)} onClick={(e) => e.stopPropagation()} onChange={() => setPicked((cur) => window.DeviceBulk.toggle(cur, d.id))} />}
+        checked={activePicked.includes(d.id)} onClick={(e) => e.stopPropagation()} onChange={() => setPicked((cur) => window.DeviceBulk.toggle(window.DeviceBulk.prune(cur, orderedIds), d.id))} />}
       <span className={cx('h-2 w-2 rounded-full', d.status === 'online' ? 'bg-ok' : 'bg-bad')} />
-      <div className="min-w-0 flex items-center gap-2"><OsIcon os={d.os} size={14} className="text-muted shrink-0" /><span className="text-[12.5px] text-ink truncate">{d.hostname}</span></div>
+      <div className="min-w-0 flex items-center gap-2"><OsIcon os={d.os} size={14} className="text-muted shrink-0" /><span className="text-[12.5px] text-ink truncate">{d.hostname}</span>{d.effective_remote_approval && <ApprovalRequiredIcon size={14} source={d.remote_approval_source && d.remote_approval_source !== 'agent' && d.remote_approval_source !== 'default' ? d.remote_approval_source : null} />}</div>
       <div className="text-[12px] text-muted truncate">{d.description || <span className="text-faint">{t('site.noDescription')}</span>}</div>
       <span className="text-[11px] text-faint whitespace-nowrap">{timeAgo(d.last_seen)}</span>
     </div>
   );
+  const approvalDept = deptApprovalId ? depts.find((g) => g.id === deptApprovalId) || null : null;
+  const siteEffectiveApproval = site.remote_approval_required != null ? !!site.remote_approval_required : !!client?.remote_approval_required;
   return (
     <>
+    <Modal open={routing} onClose={() => setRouting(false)} width="max-w-xl"><div className="p-5 space-y-4"><div className="flex items-center justify-between"><h2 className="font-semibold">{t('routing.title')} · {site.name}</h2><Button variant="ghost" onClick={() => setRouting(false)}>{t('action.close')}</Button></div>{routing && <window.NotificationRoutingPanel key={'site:' + site.id} scopeType="site" scopeId={site.id} />}</div></Modal>
+    <Modal open={siteApprovalOpen} onClose={() => setSiteApprovalOpen(false)} width="max-w-md"><div className="p-5 space-y-4"><div className="flex items-center justify-between"><h2 className="font-semibold">{t('approval.label')} · {site.name}</h2><Button variant="ghost" onClick={() => setSiteApprovalOpen(false)}>{t('action.close')}</Button></div><p className="text-[12.5px] text-muted">{t('approval.siteHint')}</p><Field label={t('approval.label')}><RemoteApprovalSelect scopeType="site" scopeId={site.id} value={site.remote_approval_required} inheritedEffective={!!client?.remote_approval_required} canEdit={can('devices.remote.approval')} onUpdated={() => setSiteApprovalOpen(false)} /></Field></div></Modal>
+    <Modal open={!!approvalDept} onClose={() => setDeptApprovalId(null)} width="max-w-md">{approvalDept && <div className="p-5 space-y-4"><div className="flex items-center justify-between"><h2 className="font-semibold">{t('approval.label')} · {approvalDept.name}</h2><Button variant="ghost" onClick={() => setDeptApprovalId(null)}>{t('action.close')}</Button></div><p className="text-[12.5px] text-muted">{t('approval.deptHint')}</p><Field label={t('approval.label')}><RemoteApprovalSelect scopeType="group" scopeId={approvalDept.id} value={approvalDept.remote_approval_required} inheritedEffective={siteEffectiveApproval} canEdit={can('devices.remote.approval')} onUpdated={() => setDeptApprovalId(null)} /></Field></div>}</Modal>
     <Card className="p-5">
       <div className="flex items-start gap-3 mb-4">
-        <div className="h-10 w-10 rounded-xl bg-elevated border border-line flex items-center justify-center text-muted"><Icon name="pin" size={19} /></div>
+        <div className="h-10 w-10 rounded-xl bg-raised border border-line flex items-center justify-center text-muted"><Icon name="pin" size={19} /></div>
         <div className="flex-1 min-w-0">
           {renaming
             ? <div className="flex items-center gap-2"><Input value={rename} onChange={(e) => setRename(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') saveRename(); if (e.key === 'Escape') setRenaming(false); }} className="h-8" autoFocus /><Button size="sm" variant="primary" onClick={saveRename}>{t('action.save')}</Button><Button size="sm" variant="ghost" onClick={() => setRenaming(false)}>{t('action.cancel')}</Button></div>
-            : <h2 className="text-[16px] font-semibold text-ink truncate">{site.name}</h2>}
+            : <div className="flex items-center gap-2 min-w-0 flex-wrap"><h2 className="text-[16px] font-semibold text-ink truncate">{site.name}</h2>{siteEffectiveApproval && <ApprovalRequiredIcon size={14} source={site.remote_approval_required == null ? 'client' : null} />}</div>}
           <div className="text-[12px] text-muted">{t('site.summary', { client: client?.name || '—', n: devices.length })}</div>
         </div>
-        {can('clients.manage') && !renaming && (
-          <Dropdown align="right" width="w-52" trigger={<button className="text-faint hover:text-ink p-1.5 -mr-1 rounded-lg hover:bg-elevated"><Icon name="dots" size={18} fill /></button>}>
-            <MenuItem icon="edit" onClick={() => { setRename(site.name); setRenaming(true); }}>{t('site.rename')}</MenuItem>
-            <MenuItem icon="building" onClick={() => setCreatingDept(true)}>{t('site.createDept')}</MenuItem>
-            <div className="my-1 border-t border-line" />
-            <MenuItem icon="trash" onClick={() => setConfirmDelSite(true)}>{t('site.delete')}</MenuItem>
+        {(can('clients.manage') || can('devices.remote.approval')) && !renaming && (
+          <Dropdown align="right" width="w-60" trigger={<button data-routing-actions={'site:' + site.id} className="text-faint hover:text-ink p-1.5 -mr-1 rounded-lg hover:bg-elevated"><Icon name="dots" size={18} fill /></button>}>
+            {can('devices.remote.approval') && <MenuItem icon="consentAsk" onClick={() => setSiteApprovalOpen(true)}>{t('approval.label')}</MenuItem>}
+            {can('clients.manage') && can('alerts.manage') && <MenuItem icon="mail" onClick={() => setRouting(true)}>{t('routing.title')}</MenuItem>}
+            {can('clients.manage') && <MenuItem icon="edit" onClick={() => { setRename(site.name); setRenaming(true); }}>{t('site.rename')}</MenuItem>}
+            {can('clients.manage') && <MenuItem icon="building" onClick={() => setCreatingDept(true)}>{t('site.createDept')}</MenuItem>}
+            {can('clients.manage') && <div className="my-1 border-t border-line" />}
+            {can('clients.manage') && <MenuItem icon="trash" onClick={() => setConfirmDelSite(true)}>{t('site.delete')}</MenuItem>}
           </Dropdown>
         )}
       </div>
       <div className="mb-5">
         <div className="flex flex-wrap items-center gap-2 mb-2">
           {canBulk && visibleIds.length > 0 && <input type="checkbox" aria-label={t('site.selectAllShown')} title={t('site.selectAllShown')} className="h-4 w-4 accent-brand cursor-pointer"
-            checked={window.DeviceBulk.allVisibleSelected(picked, visibleIds)} onChange={() => setPicked((cur) => window.DeviceBulk.toggleAllVisible(cur, visibleIds))} />}
-          <div className="text-[12px] font-semibold text-muted">{t('site.devices')} <span className="text-faint font-normal">· {devices.length}</span>
-            {canBulk && picked.length > 0 && <span className="text-ink font-normal"> · {t('site.selected', { n: picked.length })} <button onClick={() => setPicked([])} className="text-faint hover:text-ink underline-offset-2 hover:underline">{t('site.clear')}</button></span>}
+            checked={window.DeviceBulk.allVisibleSelected(activePicked, visibleIds)} onChange={() => setPicked((cur) => window.DeviceBulk.toggleAllVisible(window.DeviceBulk.prune(cur, orderedIds), visibleIds))} />}
+          <div className="text-[12px] font-semibold text-muted">{t('site.devices')} <span className="text-faint font-normal">· {focusDept ? orderedDevices.length : devices.length}</span>
+            {canBulk && activePicked.length > 0 && <span className="text-ink font-normal"> · {t('site.selected', { n: activePicked.length })} <button onClick={() => setPicked([])} className="text-faint hover:text-ink underline-offset-2 hover:underline">{t('site.clear')}</button></span>}
           </div>
           <div className="flex-1" />
-          {canMoveDevices && picked.length > 0 && <Button size="sm" icon="pin" disabled={tooMany} onClick={() => setBulkMoveOpen(true)}>{t('site.moveN', { n: picked.length })}</Button>}
-          {canDeleteDevices && picked.length > 0 && <Button size="sm" variant="danger" icon="trash" disabled={tooMany} onClick={() => setBulkDeleteOpen(true)}>{t('site.deleteN', { n: picked.length })}</Button>}
+          {canRemoteApproval && activePicked.length > 0 && <Button size="sm" icon="consentAsk" disabled={tooMany} onClick={() => { setBulkApprovalChoice('true'); setBulkApprovalOpen(true); }}>{t('site.approvalN', { n: activePicked.length })}</Button>}
+          {canMoveDevices && activePicked.length > 0 && <Button size="sm" icon="pin" disabled={tooMany} onClick={() => setBulkMoveOpen(true)}>{t('site.moveN', { n: activePicked.length })}</Button>}
+          {canDeleteDevices && activePicked.length > 0 && <Button size="sm" variant="danger" icon="trash" disabled={tooMany} onClick={() => setBulkDeleteOpen(true)}>{t('site.deleteN', { n: activePicked.length })}</Button>}
           {can('clients.manage') && !creatingDept && <button onClick={() => setCreatingDept(true)} className="text-[11.5px] text-faint hover:text-ink flex items-center gap-1"><Icon name="plus" size={12} />{t('site.department')}</button>}
         </div>
         {tooMany && <div className="text-[12px] text-bad mb-2">{t('site.tooMany', { limit: window.DeviceBulk.LIMIT })}</div>}
@@ -1322,25 +1624,25 @@ function SiteDetail({ site, client, devices, siteDeviceTotal, clients, sites, qu
           </div>
         )}
         {(() => {
-          const filtering = !!query;
-          // Focus a single department when one is clicked in the tree; otherwise
-          // show all. When filtering by device, hide departments with no match.
-          const groupsToShow = focusDept ? depts.filter((g) => g.id === focusDept) : depts;
-          const visibleDepts = groupsToShow.filter((g) => focusDept || !filtering || devices.some((d) => d.group_id === g.id));
-          const showUnassigned = !focusDept && (!filtering || unassigned.length > 0);
           if (!showUnassigned && visibleDepts.length === 0) {
             return <div className="text-[12.5px] text-faint py-3 text-center">{filtering || focusDept ? t('site.noDevicesHere') : t('site.noDevicesYet')}</div>;
           }
+          const onLastPage = paged.current === paged.pageCount - 1;
+          const unassignedPage = unassigned.filter((d) => pageSet.has(d.id));
+          const renderUnassigned = showUnassigned && (unassignedPage.length > 0 || (unassigned.length === 0 && onLastPage));
           return (
             <div className="space-y-3.5">
-              {showUnassigned && (
+              {renderUnassigned && (
                 <div className="space-y-1.5">
                   <div className="text-[11px] uppercase tracking-wide text-faint font-semibold px-0.5">{t('site.noDepartment')} <span className="font-normal text-faint/70">· {unassigned.length}</span></div>
-                  {unassigned.length ? unassigned.map(renderDevice) : <div className="text-[12px] text-faint px-0.5 py-1">—</div>}
+                  {unassignedPage.length ? unassignedPage.map(renderDevice) : <div className="text-[12px] text-faint px-0.5 py-1">—</div>}
                 </div>
               )}
               {visibleDepts.map((g) => {
-                const items = devices.filter((d) => d.group_id === g.id);
+                const items = deptItemsMap.get(g.id) || [];
+                const pageItems = items.filter((d) => pageSet.has(d.id));
+                if (pageItems.length === 0 && !(items.length === 0 && onLastPage)) return null;
+                const deptEffectiveApproval = g.remote_approval_required != null ? !!g.remote_approval_required : siteEffectiveApproval;
                 return (
                   <div key={g.id} className="space-y-1.5">
                     <div className="flex items-center gap-1.5 px-0.5">
@@ -1351,17 +1653,27 @@ function SiteDetail({ site, client, devices, siteDeviceTotal, clients, sites, qu
                           onKeyDown={(e) => { if (e.key === 'Enter') renameDept(); if (e.key === 'Escape') setRenamingDept(null); }}
                           onBlur={renameDept} />
                       ) : (
-                        <span className="text-[11px] uppercase tracking-wide text-faint font-semibold flex-1">{g.name} <span className="font-normal text-faint/70">· {items.length}</span></span>
+                        <div className="flex items-center gap-2 flex-1 min-w-0">
+                          <span className="text-[11px] uppercase tracking-wide text-faint font-semibold truncate">{g.name} <span className="font-normal text-faint/70">· {items.length}</span></span>
+                          {deptEffectiveApproval && <ApprovalRequiredIcon size={14} source={g.remote_approval_required == null ? (site.remote_approval_required != null ? 'site' : 'client') : null} />}
+                        </div>
                       )}
                       {/* Renaming used to mean deleting and rebuilding, which unfiles
                           every device under it. Only the label moves now. */}
-                      {can('clients.manage') && renamingDept?.id !== g.id && <button onClick={() => setRenamingDept({ id: g.id, name: g.name, value: g.name })} title={t('site.renameNamed', { name: g.name })} className="text-faint hover:text-ink p-0.5"><Icon name="edit" size={12} /></button>}
-                      {can('clients.manage') && <button onClick={() => setConfirmDelDept(g)} title={t('site.deleteDept')} className="text-faint hover:text-bad p-0.5"><Icon name="trash" size={12} /></button>}
+                      {(can('clients.manage') || can('devices.remote.approval')) && renamingDept?.id !== g.id && (
+                        <Dropdown align="right" width="w-60" trigger={<button data-dept-actions={g.id} title={g.name} className="text-faint hover:text-ink p-1 rounded-lg hover:bg-elevated"><Icon name="dots" size={16} fill /></button>}>
+                          {can('devices.remote.approval') && <MenuItem icon="consentAsk" onClick={() => setDeptApprovalId(g.id)}>{t('approval.label')}</MenuItem>}
+                          {can('clients.manage') && <MenuItem icon="edit" onClick={() => setRenamingDept({ id: g.id, name: g.name, value: g.name })}>{t('action.edit')}</MenuItem>}
+                          {can('clients.manage') && <div className="my-1 border-t border-line" />}
+                          {can('clients.manage') && <MenuItem icon="trash" onClick={() => setConfirmDelDept(g)}>{t('action.delete')}</MenuItem>}
+                        </Dropdown>
+                      )}
                     </div>
-                    {items.length ? items.map(renderDevice) : <div className="text-[12px] text-faint px-0.5 py-1">{t('site.noDevicesDept')}</div>}
+                    {pageItems.length ? pageItems.map(renderDevice) : <div className="text-[12px] text-faint px-0.5 py-1">{t('site.noDevicesDept')}</div>}
                   </div>
                 );
               })}
+              <ListPager name="site-devices" standalone pageSize={paging.pageSize} onPageSize={paging.onPageSize} info={paged} onPage={paging.setPage} />
             </div>
           );
         })()}
@@ -1423,16 +1735,39 @@ function SiteDetail({ site, client, devices, siteDeviceTotal, clients, sites, qu
           : t('site.deleteBody', { site: site.name })}
         confirmLabel={t('site.delete')} />
       <ConfirmDialog open={!!confirmDelDept} onClose={() => setConfirmDelDept(null)} onConfirm={delDept} danger title={t('site.deleteDeptTitle')} body={t('site.deleteDeptBody', { name: confirmDelDept?.name || '' })} confirmLabel={t('site.deleteDept')} />
-      <DeviceMoveModal open={bulkMoveOpen} onClose={() => setBulkMoveOpen(false)} bulkCount={picked.length}
-        device={{ id: 'bulk', hostname: window.DeviceBulk.countLabel(picked.length), site_id: '', group_id: '' }}
+      <Modal open={bulkApprovalOpen} onClose={() => setBulkApprovalOpen(false)} width="max-w-md">
+        <div className="p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="font-semibold">{t('approval.label')} · {window.DeviceBulk.countLabel(pickedDevices.length)}</h2>
+            <Button variant="ghost" onClick={() => setBulkApprovalOpen(false)}>{t('action.close')}</Button>
+          </div>
+          <p className="text-[12.5px] text-muted">{t('approval.bulkHint')}</p>
+          <div data-bulk-approval-devices className="rounded-lg border border-line bg-raised px-3 py-2 text-[12px] text-muted max-h-32 overflow-y-auto scroll-area">
+            {pickedDevices.slice(0, 12).map((d) => d.hostname).join(', ')}{pickedDevices.length > 12 ? ' +' + (pickedDevices.length - 12) : ''}
+          </div>
+          <Field label={t('approval.label')}>
+            <Select aria-label={t('approval.label')} value={bulkApprovalChoice} disabled={bulkApprovalBusy} onChange={(e) => setBulkApprovalChoice(e.target.value)}>
+              <option value="true">{t('approval.required')}</option>
+              <option value="false">{t('approval.notRequired')}</option>
+              <option value="">{t('approval.inherit')}</option>
+            </Select>
+          </Field>
+          <div className="flex justify-end gap-2">
+            <Button variant="ghost" onClick={() => setBulkApprovalOpen(false)} disabled={bulkApprovalBusy}>{t('action.cancel')}</Button>
+            <Button variant="primary" loading={bulkApprovalBusy} disabled={activePicked.length === 0 || tooMany} onClick={applyBulkApproval}>{t('action.save')}</Button>
+          </div>
+        </div>
+      </Modal>
+      <DeviceMoveModal open={bulkMoveOpen} onClose={() => setBulkMoveOpen(false)} bulkCount={activePicked.length} bulkDevices={pickedDevices}
+        device={{ id: 'bulk', hostname: window.DeviceBulk.countLabel(activePicked.length), site_id: '', group_id: '' }}
         clients={clients} sites={sites} groups={groupsQ.data?.groups || []} onSave={moveSelected} />
       <ConfirmDialog open={bulkDeleteOpen} onClose={() => setBulkDeleteOpen(false)} onConfirm={deleteSelected} danger
-        title={t('site.bulkDeleteTitle', { devices: window.DeviceBulk.countLabel(picked.length) })}
+        title={t('site.bulkDeleteTitle', { devices: window.DeviceBulk.countLabel(activePicked.length) })}
         body={<>
           <span>{pickedDevices.length > 8 ? t('site.andMore', { list: pickedDevices.slice(0, 8).map((d) => d.hostname).join(', '), n: pickedDevices.length - 8 }) : formatList(pickedDevices.map((d) => d.hostname))}.</span>
           <span className="block mt-2">{t('site.bulkDeleteWarning')}</span>
         </>}
-        requireType={String(picked.length)} confirmLabel={t('site.deleteDevicesConfirm', { devices: window.DeviceBulk.countLabel(picked.length) })} />
+        requireType={String(activePicked.length)} confirmLabel={t('site.deleteDevicesConfirm', { devices: window.DeviceBulk.countLabel(activePicked.length) })} />
     </Card>
     <DeviceDetail id={selected} onClose={() => setSelected(null)} sites={sites} clients={clients} />
     </>
@@ -1441,7 +1776,7 @@ function SiteDetail({ site, client, devices, siteDeviceTotal, clients, sites, qu
 
 // bulkCount > 0 moves several devices at once: there is no current placement to
 // compare with, and "Unassigned" is not offered — a bulk move names a site.
-function DeviceMoveModal({ open, onClose, device, clients, sites, groups, onSave, bulkCount = 0 }) {
+function DeviceMoveModal({ open, onClose, device, clients, sites, groups, onSave, bulkCount = 0, bulkDevices = [] }) {
   const [q, setQ] = useState('');
   const [siteId, setSiteId] = useState('');
   const [groupId, setGroupId] = useState('');
@@ -1464,6 +1799,13 @@ function DeviceMoveModal({ open, onClose, device, clients, sites, groups, onSave
           <div className="h-9 w-9 rounded-xl bg-brandsoft border border-brand/25 flex items-center justify-center text-brandhi"><Icon name="pin" size={18} /></div>
           <div><div className="text-[15px] font-semibold text-ink">{bulkCount > 0 ? t('move.moveBulk', { devices: device.hostname }) : t('move.moveDevice')}</div><div className="text-[12.5px] text-muted">{bulkCount > 0 ? t('move.bulkHint', { devices: device.hostname }) : t('move.hint', { host: device.hostname })}</div></div>
         </div>
+        {bulkCount > 0 && bulkDevices.length > 0 && (
+          <div data-bulk-move-devices className="rounded-lg border border-line bg-elevated/50 px-3 py-2 text-[12px] text-muted">
+            {bulkDevices.length > 8
+              ? t('site.andMore', { list: bulkDevices.slice(0, 8).map((d) => d.hostname).join(', '), n: bulkDevices.length - 8 })
+              : formatList(bulkDevices.map((d) => d.hostname))}
+          </div>
+        )}
         <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder={t('org.search')} autoFocus />
         <div className="rounded-xl border border-line max-h-80 overflow-y-auto scroll-area p-1">
           {bulkCount === 0 && <button onClick={() => chooseSite('')} className={cx('w-full flex items-center gap-2 rounded-lg px-3 py-2 text-left text-[12.5px] transition', !siteId ? 'bg-brandsoft text-ink' : 'text-muted hover:bg-elevated/50')}><Icon name="close" size={13} />{t('devices.unassignedTitle')}</button>}
@@ -1550,7 +1892,7 @@ function APITokensPanel() {
             <tbody className="divide-y divide-line">
               {tokens.map((tok) => (
                 <tr key={tok.id} className="hover:bg-elevated/40 transition">
-                  <td className="px-4 py-3"><div className="flex items-center gap-2.5"><div className="h-7 w-7 rounded-lg bg-elevated border border-line flex items-center justify-center text-faint"><Icon name="key" size={14} /></div><span className="text-[13px] text-ink font-medium">{tok.name || <span className="text-faint">{t('tok.unnamed')}</span>}</span></div></td>
+                  <td className="px-4 py-3"><div className="flex items-center gap-2.5"><div className="h-7 w-7 rounded-lg bg-raised border border-line flex items-center justify-center text-faint"><Icon name="key" size={14} /></div><span className="text-[13px] text-ink font-medium">{tok.name || <span className="text-faint">{t('tok.unnamed')}</span>}</span></div></td>
                   <td className="px-3 py-3"><RoleBadge role={tok.role} /></td>
                   <td className="px-3 py-3 text-[12px] text-muted tabular">{fmtTime(tok.created_at)}</td>
                   <td className="px-3 py-3 text-[12px]">{expLabel(tok)}</td>
@@ -1792,17 +2134,57 @@ function LanguagePicker() {
   );
 }
 
+// PasswordFieldLabel is the label of a new-password field, with "Meets the
+// requirements." beside it once the password passes every rule.
+function PasswordFieldLabel({ children, met }) {
+  return (
+    <span className="flex items-center gap-1">
+      {children}
+      {met && <span className="ml-auto inline-flex items-center gap-1 text-[11px] font-medium text-ok"><Icon name="approve" size={11} strokeWidth={2.3} />{t('pw.ok')}</span>}
+    </span>
+  );
+}
+
+// PasswordRules lists the server's password rules under a new-password field:
+// grey while the field is empty, then a tick or a cross on each. The rules few
+// passwords break (the username, a common password) appear only when broken.
+// Creating a user, changing your own password and the signed-out reset screen
+// all use it, so the three forms ask for the same thing in the same words.
+function PasswordRules({ id, password, username = '', active }) {
+  const sameAsUser = !!password && !!username && password.toLowerCase() === username.toLowerCase();
+  const common = !!password && isCommonPassword(password);
+  return (
+    <ul id={id} aria-live="polite" className="mt-1.5 space-y-1 text-[11.5px]">
+      {passwordChecks(password).map((rule) => (
+        <li key={rule.key} className={cx('flex items-center gap-1.5', !active ? 'text-muted' : (rule.ok ? 'text-ok' : 'text-bad'))}>
+          <Icon name={!active ? 'dot' : (rule.ok ? 'approve' : 'close')} size={12} strokeWidth={active ? 2.2 : 1.7} className="shrink-0" />
+          <span>{rule.label}</span>
+          {rule.key === 'min' && password.length > 0 && !rule.ok && <span className="tabular">({[...password].length}/12)</span>}
+        </li>
+      ))}
+      {sameAsUser && <li className="flex items-center gap-1.5 text-bad"><Icon name="alert" size={12} className="shrink-0" /><span>{t('pw.notUsername')}</span></li>}
+      {common && <li className="flex items-center gap-1.5 text-bad"><Icon name="alert" size={12} className="shrink-0" /><span>{t('pw.common')}</span></li>}
+    </ul>
+  );
+}
+
 // ChangePasswordCard lets the CURRENT user change their own password (self-service,
-// any role). Verifies the current password server-side and enforces a minimum length.
+// any role). The server verifies the current password and holds the new one to
+// the same rules as a new account's, without the username rule
+// (changePassword in internal/api/api_auth.go), so the form lists them as you
+// type instead of failing on submit.
 function ChangePasswordCard() {
   const toast = useToast();
   const [cur, setCur] = useState('');
   const [next, setNext] = useState('');
   const [confirm, setConfirm] = useState('');
   const [busy, setBusy] = useState(false);
-  const tooShort = next.length > 0 && next.length < 12;
+  const nextErr = passwordProblem(next);
+  // An empty field is not an error: the rules turn red or green only once
+  // something is typed, and the button stays off until they all pass.
+  const nextActive = next.length > 0;
   const mismatch = confirm.length > 0 && next !== confirm;
-  const canSubmit = cur && next.length >= 12 && next === confirm && !busy;
+  const canSubmit = cur && !nextErr && next === confirm && !busy;
 
   const submit = async () => {
     if (!canSubmit) return;
@@ -1824,12 +2206,16 @@ function ChangePasswordCard() {
       <div className="text-[12.5px] text-muted mb-3">{t('pwd.hint')}</div>
       <div className="space-y-2.5 max-w-md">
         <Field label={t('pwd.current')}><Input type="password" value={cur} onChange={(e) => setCur(e.target.value)} autoComplete="current-password" placeholder="••••••••" /></Field>
-        <Field label={t('auth.new.password')} hint={tooShort ? t('auth.new.tooShort') : undefined}>
-          <Input type="password" value={next} onChange={(e) => setNext(e.target.value)} autoComplete="new-password" placeholder="••••••••" className={tooShort ? 'border-bad' : ''} />
+        <Field label={<PasswordFieldLabel met={next.length > 0 && !nextErr}><span>{t('auth.new.password')}</span></PasswordFieldLabel>}>
+          <Input type="password" value={next} onChange={(e) => setNext(e.target.value)} autoComplete="new-password" placeholder="••••••••"
+            aria-invalid={!!nextErr && nextActive} aria-describedby="change-password-rules" />
+          <PasswordRules id="change-password-rules" password={next} active={nextActive} />
         </Field>
-        <Field label={t('auth.new.confirm')} hint={mismatch ? t('pwd.mismatch') : undefined}>
+        <Field label={t('auth.new.confirm')}>
           <Input type="password" value={confirm} onChange={(e) => setConfirm(e.target.value)} autoComplete="new-password" placeholder="••••••••"
-            onKeyDown={(e) => { if (e.key === 'Enter') submit(); }} className={mismatch ? 'border-bad' : ''} />
+            aria-invalid={mismatch} aria-describedby={mismatch ? 'change-password-mismatch' : undefined}
+            onKeyDown={(e) => { if (e.key === 'Enter') submit(); }} />
+          {mismatch && <div id="change-password-mismatch" aria-live="polite" className="mt-1.5 flex items-center gap-1.5 text-[11.5px] text-bad"><Icon name="alert" size={12} className="shrink-0" /><span>{t('pwd.mismatch')}</span></div>}
         </Field>
         <Button variant="primary" icon="key" loading={busy} disabled={!canSubmit} onClick={submit}>{t('pwd.title')}</Button>
       </div>
@@ -1920,7 +2306,7 @@ function TwoFactorCard() {
             <div className="rounded-xl border border-line bg-white p-2 shrink-0" ref={qrRef} />
             <div className="min-w-0 flex-1">
               <div className="text-[12px] text-muted mb-1">{t('tfa.step1')}</div>
-              <div className="flex items-center gap-2 rounded-lg border border-line bg-elevated px-2.5 py-1.5"><span className="text-[12.5px] mono text-ink break-all flex-1">{String(setup.secret || '').replace(/(.{4})(?=.)/g, '$1 ')}</span><CopyButton value={setup.secret} size="sm" variant="ghost" /></div>
+              <div className="flex items-center gap-2 rounded-lg border border-line bg-raised px-2.5 py-1.5"><span className="text-[12.5px] mono text-ink break-all flex-1">{String(setup.secret || '').replace(/(.{4})(?=.)/g, '$1 ')}</span><CopyButton value={setup.secret} size="sm" variant="ghost" /></div>
               <div className="text-[11px] text-faint mt-1.5">{t('tfa.issuer')}</div>
             </div>
           </div>
@@ -2065,19 +2451,47 @@ function NotificationsCard() {
 // Mirrors passwordProblem in internal/api/api_auth.go. The server is the
 // authority; this exists so the form can say what is missing instead of leaving
 // a grey button with no explanation, which is what operators hit.
-function passwordProblem(pw) {
+function isCommonPassword(pw) {
+  return ['passwordpassword', '123456789012', 'qwertyuiop12'].includes((pw || '').toLowerCase());
+}
+// A symbol is anything that is not a letter, a digit or a space — defined by
+// exclusion so accented and non-Latin keyboards are accepted. The classes match
+// Go's IsLetter, IsDigit and IsSpace: \p{N} would also leave out ² and ³, which
+// the server counts as symbols.
+function hasPasswordSymbol(pw) { return /[^\p{L}\p{Nd}\p{White_Space}]/u.test(pw); }
+function passwordChecks(pw) {
+  const value = pw || '';
+  return [
+    { key: 'min', label: t('pw.min'), ok: [...value].length >= 12 },
+    { key: 'upper', label: t('pw.reqUpper'), ok: /\p{Lu}/u.test(value) },
+    { key: 'symbol', label: t('pw.reqSymbol'), ok: hasPasswordSymbol(value) },
+  ];
+}
+function passwordProblem(pw, username = '') {
   if (!pw) return t('pw.enter');
   if ([...pw].length < 12) return t('pw.min');
-  if (!/[A-ZÀ-Þ]/.test(pw)) return t('pw.upper');
-  // A symbol is anything that is not a letter, a digit or a space — defined by
-  // exclusion so accented and non-Latin keyboards are accepted.
-  if (!/[^\p{L}\p{N}\s]/u.test(pw)) return t('pw.symbol');
+  if (!/\p{Lu}/u.test(pw)) return t('pw.upper');
+  if (!hasPasswordSymbol(pw)) return t('pw.symbol');
+  const lower = pw.toLowerCase();
+  if (username && lower === username.toLowerCase()) return t('pw.notUsername');
+  if (isCommonPassword(pw)) return t('pw.common');
   return '';
 }
-function passwordHint(pw) {
-  const problem = passwordProblem(pw);
-  if (!pw) return t('pw.rule');
-  return problem || t('pw.ok');
+// Mirrors validEmail in internal/api/api_notifications.go (deliberately shallow).
+// A domain without a dot passes, as it does there: a self-hosted install may use
+// an internal mail server (admin@mailserver). The characters refused below are
+// ones mail.ParseAddress does not take in a bare address, so one pasted with a
+// port (ops@example.com:443) is caught here.
+function emailProblem(raw) {
+  const v = (raw || '').trim();
+  if (!v) return '';
+  if (v.length > 254 || /[\s<>()[\]:;,\\"]/.test(v)) return t('users.invalidEmail');
+  const parts = v.split('@');
+  if (parts.length !== 2) return t('users.invalidEmail');
+  const [local, domain] = parts;
+  if (!local || local.length > 64 || local.startsWith('.') || local.endsWith('.') || local.includes('..')) return t('users.invalidEmail');
+  if (!domain || domain.startsWith('.') || domain.endsWith('.') || domain.includes('..')) return t('users.invalidEmail');
+  return '';
 }
 
 function UsersPanel({ canAdmin }) {
@@ -2105,6 +2519,9 @@ function UsersPanel({ canAdmin }) {
   const [pendingRole, setPendingRole] = useState(null);
   const [confirmScopeSave, setConfirmScopeSave] = useState(false);
   const [newEmail, setNewEmail] = useState('');
+  const [createTouched, setCreateTouched] = useState({ username: false, password: false, email: false });
+  const [createError, setCreateError] = useState('');
+  const [createBusy, setCreateBusy] = useState(false);
   const [editEmail, setEditEmail] = useState(null); // { user, value } while editing an address
   // Through the shared alert service, alerts reach only confirmed addresses.
   const resendConfirmation = async (u) => {
@@ -2136,20 +2553,58 @@ function UsersPanel({ canAdmin }) {
   const roles = rolesQ.data?.roles || [{ key: 'readonly', name: t('users.roleReadonly') }, { key: 'tech', name: t('tok.technician') }, { key: 'admin', name: t('tok.administrator') }];
   const roleLabel = (r) => r.name ? `${r.key} — ${r.name}` : r.key;
 
-  const reset = () => { setUsername(''); setPassword(''); setNewRole('tech'); setScopes([]); setScopeMode('full'); setNewEmail(''); setCreating(false); };
+  const reset = () => { setUsername(''); setPassword(''); setNewRole('tech'); setScopes([]); setScopeMode('full'); setNewEmail(''); setCreateTouched({ username: false, password: false, email: false }); setCreateError(''); setCreateBusy(false); setCreating(false); };
+  const touchCreate = (field) => setCreateTouched((prev) => (prev[field] ? prev : { ...prev, [field]: true }));
+  const clearCreateError = () => { if (createError) setCreateError(''); };
   // "Restricted to…" with nothing selected sends the same empty list as full
   // access, so saving it would quietly grant the fleet. Both forms refuse it.
   const scopeIncomplete = (mode, list) => mode === 'restricted' && list.length === 0;
+  const trimmedUsername = username.trim();
+  const trimmedEmail = newEmail.trim();
+  const usernameTaken = !!trimmedUsername && users.some((u) => u.username === trimmedUsername);
+  const usernameErr = !trimmedUsername ? t('users.enterUsername') : (usernameTaken ? t('users.usernameTaken') : '');
+  const pwErr = passwordProblem(password, trimmedUsername);
+  const emailTaken = canEmail && !!trimmedEmail && users.some((u) => (u.email || '').toLowerCase() === trimmedEmail.toLowerCase());
+  const emailErr = canEmail ? (emailProblem(trimmedEmail) || (emailTaken ? t('users.emailTaken') : '')) : '';
+  const createScopeMissing = newRole !== 'admin' && scopeIncomplete(scopeMode, scopes);
+  const createBlockReason = usernameErr || pwErr || emailErr || (createScopeMissing ? t('users.selectScope') : '');
+  const showUsernameErr = !!usernameErr && (createTouched.username || usernameTaken);
+  // Leaving the password field empty is not an error; trying to create the
+  // user with it empty is (create() marks every field).
+  const pwActive = password.length > 0 || createTouched.password;
+  const showPasswordErr = !!pwErr && pwActive;
+  const showEmailErr = !!emailErr && (createTouched.email || emailTaken);
   const create = async () => {
+    setCreateTouched({ username: true, password: true, email: true });
+    if (createBlockReason || createBusy) return;
+    setCreateBusy(true);
+    setCreateError('');
     try {
-      await api.createUser({ username, password, role: newRole, email: newEmail.trim(), scopes: scopes.map((s) => ({ scope_type: s.scope_type, scope_id: s.scope_id })) });
+      await api.createUser({ username: trimmedUsername, password, role: newRole, email: trimmedEmail, scopes: scopes.map((s) => ({ scope_type: s.scope_type, scope_id: s.scope_id })) });
       reset(); toast.success(t('users.created'), scopes.length ? t('users.scopes', { n: scopes.length }) : t('users.fullAccess'));
-    } catch (e) { toast.error(t('common.failed'), e.message); }
+    } catch (e) {
+      setCreateError(e.message || t('common.failed'));
+      toast.error(t('common.failed'), e.message);
+      // createUser writes the account before applying the optional email, so a
+      // failing email step can still leave the new user in the database.
+      usersQ.refetch();
+      setCreateBusy(false);
+    }
   };
   // Setting someone else's address is an onboarding convenience: a technician
-  // should hear about their devices before their first sign-in.
+  // should hear about their devices before their first sign-in. A new address
+  // is checked as on the create form: blank turns their email off, anything
+  // else must look like an address that no other user already has. The address
+  // they already have is left alone, even one the stricter console check would
+  // refuse (an address literal, ana@[192.0.2.1], which the server accepts).
+  const editEmailValue = (editEmail?.value || '').trim();
+  const editEmailChanged = !!editEmail && editEmailValue.toLowerCase() !== (editEmail.user?.email || '').toLowerCase();
+  const editEmailTaken = editEmailChanged && !!editEmailValue && users.some((u) => u.id !== editEmail.user.id && (u.email || '').toLowerCase() === editEmailValue.toLowerCase());
+  const editEmailErr = editEmailChanged ? (emailProblem(editEmailValue) || (editEmailTaken ? t('users.emailTaken') : '')) : '';
+  const showEditEmailErr = !!editEmailErr && (!!editEmail?.touched || editEmailTaken);
   const saveEmail = async () => {
-    if (!editEmail) return;
+    if (!editEmail || emailBusy) return;
+    if (editEmailErr) { setEditEmail((s) => ({ ...s, touched: true })); return; }
     setEmailBusy(true);
     try {
       await api.setUserEmail(editEmail.user.id, editEmail.value.trim());
@@ -2272,27 +2727,66 @@ function UsersPanel({ canAdmin }) {
           ))}
         </tbody>
       </table>
-      <Modal open={creating} onClose={reset} width="max-w-lg">
+      <Modal open={creating} onClose={() => { if (!createBusy) reset(); }} width="max-w-lg">
         <div className="p-5">
           <div className="text-[15px] font-semibold text-ink mb-4">{t('users.add')}</div>
-          <div className="space-y-3">
-            <Field label={t('users.username')}><Input value={username} onChange={(e) => setUsername(e.target.value)} placeholder="tech@company" autoFocus /></Field>{/* i18n-ignore: an example identifier */}
-            <Field label={t('users.password')} hint={passwordHint(password)}>
-              <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)}
+          {createError && (
+            <div role="alert" className="mb-4 flex items-start gap-2 rounded-xl border border-bad/30 bg-badsoft px-3 py-2.5 text-[12px] text-bad">
+              <Icon name="alert" size={14} className="mt-0.5 shrink-0" />
+              <span>{createError}</span>
+            </div>
+          )}
+          <div className="space-y-3.5">
+            <Field label={<span>{t('users.username')}<span className="text-bad ml-0.5" aria-hidden="true">*</span></span>}>
+              <Input value={username} required autoFocus autoComplete="username"
+                placeholder="tech@company" // i18n-ignore: an example identifier
+                aria-invalid={showUsernameErr} aria-describedby="create-user-username-hint"
+                onChange={(e) => { setUsername(e.target.value); clearCreateError(); }}
+                onBlur={() => touchCreate('username')}
+                onKeyDown={(e) => { if (e.key === 'Enter') create(); }}
+                className={showUsernameErr ? 'border-bad' : ''} />
+              <div id="create-user-username-hint" aria-live="polite" className={cx('mt-1.5 text-[11.5px]', showUsernameErr ? 'flex items-center gap-1.5 text-bad' : 'text-muted')}>
+                {showUsernameErr && <Icon name="alert" size={12} className="shrink-0" />}
+                <span>{showUsernameErr ? usernameErr : t('users.usernameHint')}</span>
+              </div>
+            </Field>
+            <Field label={
+              <PasswordFieldLabel met={password.length > 0 && !pwErr}>
+                <span>{t('users.password')}<span className="text-bad ml-0.5" aria-hidden="true">*</span></span>
+              </PasswordFieldLabel>
+            }>
+              <Input type="password" value={password} required autoComplete="new-password"
                 placeholder={t('users.passwordPlaceholder')}
-                className={password.length > 0 && passwordProblem(password) ? 'border-bad' : ''} />
+                aria-invalid={showPasswordErr} aria-describedby="create-user-password-hint"
+                onChange={(e) => { setPassword(e.target.value); clearCreateError(); }}
+                onKeyDown={(e) => { if (e.key === 'Enter') create(); }}
+                className={showPasswordErr ? 'border-bad' : ''} />
+              <PasswordRules id="create-user-password-hint" password={password} username={trimmedUsername} active={pwActive} />
             </Field>
             {/* Offered only to operators who may set it — the backend rejects an
                 address from anyone without users.email.manage. */}
-            {canEmail && <Field label={t('users.emailAddress')} hint={t('users.emailHint')}><Input type="email" value={newEmail} onChange={(e) => setNewEmail(e.target.value)} placeholder="tech@company.com" autoComplete="off" /></Field>}
-            <Field label={t('users.col.role')}><Select value={newRole} onChange={(e) => setNewRole(e.target.value)}>{roles.map((r) => <option key={r.key} value={r.key}>{roleLabel(r)}</option>)}</Select></Field>
+            {canEmail && (
+              <Field label={<span>{t('users.emailAddress')}<span className="ml-1.5 text-[11px] font-normal text-muted">({t('users.optional')})</span></span>}>
+                <Input type="email" value={newEmail} placeholder="tech@company.com" autoComplete="off"
+                  aria-invalid={showEmailErr} aria-describedby="create-user-email-hint"
+                  onChange={(e) => { setNewEmail(e.target.value); clearCreateError(); }}
+                  onBlur={() => touchCreate('email')}
+                  onKeyDown={(e) => { if (e.key === 'Enter') create(); }}
+                  className={showEmailErr ? 'border-bad' : ''} />
+                <div id="create-user-email-hint" aria-live="polite" className={cx('mt-1.5 text-[11.5px]', showEmailErr ? 'flex items-center gap-1.5 text-bad' : 'text-muted')}>
+                  {showEmailErr && <Icon name="alert" size={12} className="shrink-0" />}
+                  <span>{showEmailErr ? emailErr : t('users.emailHint')}</span>
+                </div>
+              </Field>
+            )}
+            <Field label={t('users.col.role')}><Select value={newRole} onChange={(e) => { setNewRole(e.target.value); clearCreateError(); }}>{roles.map((r) => <option key={r.key} value={r.key}>{roleLabel(r)}</option>)}</Select></Field>
             {newRole === 'admin'
-              ? <div className="text-[11.5px] text-faint flex items-center gap-1.5"><Icon name="info" size={13} />{t('users.adminsFull')}</div>
-              : <Field label={t('users.accessScope')}><ScopePicker scopes={scopes} setScopes={setScopes} mode={scopeMode} setMode={setScopeMode} /></Field>}
+              ? <div className="text-[11.5px] text-muted flex items-center gap-1.5"><Icon name="info" size={13} className="shrink-0" />{t('users.adminsFull')}</div>
+              : <Field group label={t('users.accessScope')}><ScopePicker scopes={scopes} setScopes={setScopes} mode={scopeMode} setMode={setScopeMode} /></Field>}
           </div>
-          <div className="flex justify-end gap-2 mt-5"><Button variant="ghost" onClick={reset}>{t('action.cancel')}</Button><Button variant="primary" onClick={create}
-            disabled={!username || !!passwordProblem(password) || (newRole !== 'admin' && scopeIncomplete(scopeMode, scopes))}
-            title={!username ? t('users.enterUsername') : (passwordProblem(password) || (newRole !== 'admin' && scopeIncomplete(scopeMode, scopes) ? t('users.selectScope') : undefined))}>{t('users.create')}</Button></div>
+          <div className="flex justify-end gap-2 mt-5"><Button variant="ghost" onClick={reset} disabled={createBusy}>{t('action.cancel')}</Button><Button variant="primary" loading={createBusy} onClick={create}
+            disabled={createBusy || !!usernameErr || !!pwErr || !!emailErr || (newRole !== 'admin' && scopeIncomplete(scopeMode, scopes))}
+            title={createBlockReason || undefined}>{t('users.create')}</Button></div>
         </div>
       </Modal>
       <ConfirmDialog open={!!confirmDel} onClose={() => setConfirmDel(null)} onConfirm={() => del(confirmDel.id)} danger title={t('users.removeTitle')} body={t('users.removeBody', { user: confirmDel?.username || '' })} confirmLabel={t('users.remove')} />
@@ -2300,10 +2794,16 @@ function UsersPanel({ canAdmin }) {
         <div className="p-5">
           <div className="text-[15px] font-semibold text-ink mb-1">{t('users.emailAddress')}</div>
           <div className="text-[12px] text-muted mb-4">{t('users.emailFor', { user: editEmail?.user?.username || '' })}</div>
-          <Field label={t('users.emailAddress')} hint={t('users.emailResetHint')}>
+          <Field label={t('users.emailAddress')}>
             <Input type="email" value={editEmail?.value || ''} autoFocus autoComplete="off" placeholder="tech@company.com"
+              aria-invalid={showEditEmailErr} aria-describedby="edit-user-email-hint"
               onChange={(e) => setEditEmail((s) => ({ ...s, value: e.target.value }))}
+              onBlur={() => setEditEmail((s) => (s && !s.touched ? { ...s, touched: true } : s))}
               onKeyDown={(e) => { if (e.key === 'Enter') saveEmail(); }} />
+            <div id="edit-user-email-hint" aria-live="polite" className={cx('mt-1.5 text-[11.5px]', showEditEmailErr ? 'flex items-center gap-1.5 text-bad' : 'text-muted')}>
+              {showEditEmailErr && <Icon name="alert" size={12} className="shrink-0" />}
+              <span>{showEditEmailErr ? editEmailErr : t('users.emailResetHint')}</span>
+            </div>
           </Field>
           {/* The reset destination is an authentication factor, so a change to an
               address that already exists is worth a beat of hesitation. */}
@@ -2313,7 +2813,7 @@ function UsersPanel({ canAdmin }) {
               <div className="text-[11.5px] text-muted">{t('users.emailMoveWarning')}</div>
             </div>
           )}
-          <div className="flex justify-end gap-2 mt-5"><Button variant="ghost" onClick={() => setEditEmail(null)} disabled={emailBusy}>{t('action.cancel')}</Button><Button variant="primary" loading={emailBusy} onClick={saveEmail}>{t('users.saveAddress')}</Button></div>
+          <div className="flex justify-end gap-2 mt-5"><Button variant="ghost" onClick={() => setEditEmail(null)} disabled={emailBusy}>{t('action.cancel')}</Button><Button variant="primary" loading={emailBusy} onClick={saveEmail} disabled={emailBusy || showEditEmailErr}>{t('users.saveAddress')}</Button></div>
         </div>
       </Modal>
       <Modal open={!!editMesh} onClose={() => { if (!meshBusy) setEditMesh(null); }} width="max-w-md">
@@ -2448,7 +2948,7 @@ function RoleEditor({ role, roles, permissions, onClose }) {
   return (
     <Drawer open onClose={onClose} width="max-w-[760px]">
       <div className="px-5 py-4 border-b border-line flex items-center gap-3">
-        <div className="h-9 w-9 rounded-xl bg-elevated border border-line flex items-center justify-center text-muted"><Icon name="shield" size={17} /></div>
+        <div className="h-9 w-9 rounded-xl bg-raised border border-line flex items-center justify-center text-muted"><Icon name="shield" size={17} /></div>
         <div className="flex-1"><div className="text-[15px] font-semibold text-ink">{isNew ? t('roles.new') : role.name}</div><div className="text-[12px] text-faint">{readOnly ? t('roles.systemRole') : t('roles.customRole')}</div></div>
         <button onClick={onClose} className="text-faint hover:text-ink p-1"><Icon name="close" size={18} /></button>
       </div>
@@ -2474,197 +2974,110 @@ function RoleEditor({ role, roles, permissions, onClose }) {
   );
 }
 
-// ScopePicker builds a user's access scope as a lazy-loaded, searchable tree
-// (Company -> Site -> Department -> Machine). Scales to thousands of machines:
-// sites load when a company is expanded, machines when a site is expanded.
-// Empty = full access. Machines without a department stay directly under the
-// site. scopes is [{scope_type, scope_id}]; selection keys are "type:id".
+// ScopePicker builds a user's access scope in the tree of clients, sites,
+// departments and devices. Empty = full access. scopes is [{scope_type,
+// scope_id}].
 // mode/setMode are owned by the caller: "Restricted to…" with nothing selected
 // is indistinguishable from full access in the payload (both send []), so the
 // caller has to see the mode to refuse that save rather than silently widening
 // the user's access. See the callers' scopeIncomplete.
 function ScopePicker({ scopes, setScopes, mode, setMode }) {
-  const [clients, setClients] = useState(null);
-  const [sitesBy, setSitesBy] = useState({});   // clientId -> [sites]
-  const [devsBy, setDevsBy] = useState({});      // siteId -> [devices]
-  const [groups, setGroups] = useState(null);    // departments across all sites
-  const [expC, setExpC] = useState({});          // expanded clients
-  const [expS, setExpS] = useState({});          // expanded sites
-  const [q, setQ] = useState('');
-  const [allSites, setAllSites] = useState(null); // every site (for search + parent lookup)
-  const [found, setFound] = useState([]);          // device search results
-  // Mode is independent of the selection so "Restricted" works before any node is
-  // picked; the caller refuses to save that state rather than reading it as full
-  // access.
+  const org = useScopeOrg();
   const restricted = mode === 'restricted';
-  const searching = q.trim().length > 0;
-  const scopeKey = scopes.map((s) => s.scope_type + ':' + s.scope_id).sort().join('|');
-  const sel = new Set(scopes.map((s) => s.scope_type + ':' + s.scope_id));
-
-  const loadClients = async () => { try { const r = await api.listClients(); setClients(r.clients || []); return r.clients || []; } catch (e) { setClients([]); return []; } };
-  const loadGroups = async () => { try { const r = await api.listGroups(); setGroups(r.groups || []); return r.groups || []; } catch (e) { setGroups([]); return []; } };
-  const loadSites = async (cid) => { if (sitesBy[cid]) return sitesBy[cid]; try { const r = await api.listSites(cid); const sites = r.sites || []; setSitesBy((m) => ({ ...m, [cid]: sites })); return sites; } catch (e) { return []; } };
-  const loadDevs = async (sid) => { if (devsBy[sid]) return devsBy[sid]; try { const r = await api.listDevices({ site_id: sid }); const devs = r.devices || []; setDevsBy((m) => ({ ...m, [sid]: devs })); return devs; } catch (e) { return []; } };
-
-  useEffect(() => { if (restricted) { if (clients === null) loadClients(); if (groups === null) loadGroups(); } }, [mode]);
-
-  // When editing an existing user, expand the tree down to the saved scopes so
-  // the admin immediately sees the selected company/site/department/device.
-  useEffect(() => {
-    if (!restricted || !scopeKey) return;
-    let cancelled = false;
-    (async () => {
-      const [cr, sr, gr, dr] = await Promise.all([api.listClients(), api.listSites(), api.listGroups(), api.listDevices()]);
-      if (cancelled) return;
-      const cs = cr.clients || [], ss = sr.sites || [], gs = gr.groups || [], ds = dr.devices || [];
-      const siteByID = {}; ss.forEach((s) => { siteByID[s.id] = s; });
-      const groupByID = {}; gs.forEach((g) => { groupByID[g.id] = g; });
-      const devByID = {}; ds.forEach((d) => { devByID[d.id] = d; });
-      const nextC = {}, nextS = {};
-      const includeSite = (sid) => { const st = siteByID[sid]; if (!st) return; nextC[st.client_id] = true; nextS[st.id] = true; };
-      scopes.forEach((sc) => {
-        if (sc.scope_type === 'client') nextC[sc.scope_id] = true;
-        if (sc.scope_type === 'site') includeSite(sc.scope_id);
-        if (sc.scope_type === 'group') includeSite(groupByID[sc.scope_id]?.site_id);
-        if (sc.scope_type === 'agent') includeSite(devByID[sc.scope_id]?.site_id);
-      });
-      const nextSitesBy = {}; Object.keys(nextC).forEach((cid) => { nextSitesBy[cid] = ss.filter((s) => s.client_id === cid); });
-      const nextDevsBy = {}; Object.keys(nextS).forEach((sid) => { nextDevsBy[sid] = ds.filter((d) => d.site_id === sid); });
-      setClients(cs); setAllSites(ss); setGroups(gs);
-      setExpC((m) => ({ ...m, ...nextC })); setExpS((m) => ({ ...m, ...nextS }));
-      setSitesBy((m) => ({ ...m, ...nextSitesBy })); setDevsBy((m) => ({ ...m, ...nextDevsBy }));
-    })();
-    return () => { cancelled = true; };
-  }, [restricted, scopeKey]);
-
-  // Search across the whole org (not just loaded/expanded nodes): devices via the
-  // server (?q=), companies/sites/departments client-side. Debounced.
-  useEffect(() => {
-    if (!searching) { setFound([]); return; }
-    if (allSites === null) api.listSites().then((r) => setAllSites(r.sites || [])).catch(() => setAllSites([]));
-    if (groups === null) api.listGroups().then((r) => setGroups(r.groups || [])).catch(() => setGroups([]));
-    const timer = setTimeout(() => { api.listDevices({ q: q.trim() }).then((r) => setFound(r.devices || [])).catch(() => setFound([])); }, 250);
-    return () => clearTimeout(timer);
-  }, [q]);
-
-  const toggle = (type, id) => {
-    const k = type + ':' + id;
-    setScopes(sel.has(k) ? scopes.filter((s) => s.scope_type + ':' + s.scope_id !== k) : [...scopes, { scope_type: type, scope_id: id }]);
-  };
-  const match = (name) => !q || (name || '').toLowerCase().includes(q.toLowerCase());
-  const groupsForSite = (sid) => (groups || []).filter((g) => g.site_id === sid);
-  const deviceCovered = (siteCovered, d) => siteCovered || (d.group_id && sel.has('group:' + d.group_id));
-
-  const Row = ({ depth, icon, name, checked, disabled, onCheck, expandable, expanded, onExpand, hint }) => (
-    <div className={cx('flex items-center gap-1.5 py-1 hover:bg-elevated rounded-sm', `tree-depth-${depth}`)}>
-      {expandable
-        ? <button onClick={onExpand} className="text-faint hover:text-ink w-4"><Icon name={expanded ? 'chevdown' : 'chevright'} size={14} /></button>
-        : <span className="w-4" />}
-      <input type="checkbox" checked={checked} disabled={disabled} onChange={onCheck} className="h-3.5 w-3.5 accent-brand disabled:opacity-50" />
-      <Icon name={icon} size={13} className="text-muted shrink-0" />
-      <span className={cx('text-[12.5px] truncate', disabled ? 'text-faint' : 'text-ink')}>{name}</span>
-      {hint && <span className="text-[10.5px] text-faint">· {hint}</span>}
-    </div>
-  );
-
   return (
     <div className="space-y-2">
       <div className="flex gap-4 text-[12px]">
         <label className="flex items-center gap-1.5 cursor-pointer"><input type="radio" checked={!restricted} onChange={() => { setMode('full'); setScopes([]); }} className="accent-brand" />{t('scope.full')}</label>
-        <label className="flex items-center gap-1.5 cursor-pointer"><input type="radio" checked={restricted} onChange={() => { setMode('restricted'); if (clients === null) loadClients(); if (groups === null) loadGroups(); }} className="accent-brand" />{t('scope.restricted')}</label>
-        {restricted && <span className="ml-auto text-[11px] text-faint">{t('scope.selected', { n: scopes.length })}</span>}
+        <label className="flex items-center gap-1.5 cursor-pointer"><input type="radio" checked={restricted} onChange={() => setMode('restricted')} className="accent-brand" />{t('scope.restricted')}</label>
       </div>
-      {restricted && (
-        <div className="rounded-xl border border-line overflow-hidden">
-          <div className="p-2 border-b border-line"><Input value={q} onChange={(e) => setQ(e.target.value)} placeholder={t('scope.search')} className="text-[12px] h-8" /></div>
-          <div className="max-h-72 overflow-y-auto p-1">
-            {searching ? (() => {
-              if (allSites === null || clients === null || groups === null) return <div className="p-3 text-center text-faint text-[12px]">{t('scope.searching')}</div>;
-              const m = (n) => (n || '').toLowerCase().includes(q.trim().toLowerCase());
-              const siteObj = {}; allSites.forEach((s) => { siteObj[s.id] = s; });
-              const clientObj = {}; clients.forEach((c) => { clientObj[c.id] = c; });
-              const devBySite = {}; found.forEach((d) => { (devBySite[d.site_id] = devBySite[d.site_id] || []).push(d); });
-              const groupBySite = {}; groups.forEach((g) => { (groupBySite[g.site_id] = groupBySite[g.site_id] || []).push(g); });
-              const siteIds = new Set([...Object.keys(devBySite), ...allSites.filter((s) => m(s.name)).map((s) => s.id), ...groups.filter((g) => m(g.name)).map((g) => g.site_id)]);
-              const clientIds = new Set(clients.filter((c) => m(c.name)).map((c) => c.id));
-              siteIds.forEach((sid) => { const s = siteObj[sid]; if (s) clientIds.add(s.client_id); });
-              if (clientIds.size === 0) return <div className="p-3 text-center text-faint text-[12px]">{t('scope.noResults', { q })}</div>;
-              return [...clientIds].map((cid) => {
-                const c = clientObj[cid]; if (!c) return null;
-                const clientCov = sel.has('client:' + cid);
-                const sitesUnder = [...siteIds].map((id) => siteObj[id]).filter((s) => s && s.client_id === cid);
-                return (
-                  <div key={cid}>
-                    <Row depth={0} icon="building" name={c.name} checked={clientCov} onCheck={() => toggle('client', cid)} />
-                    {sitesUnder.map((s) => {
-                      const siteCov = clientCov || sel.has('site:' + s.id);
-                      const siteDevices = devBySite[s.id] || [];
-                      const siteGroups = (groupBySite[s.id] || []).filter((g) => m(g.name) || siteDevices.some((d) => d.group_id === g.id));
-                      const ungroupedDevices = siteDevices.filter((d) => !d.group_id || !siteGroups.some((g) => g.id === d.group_id));
-                      return (
-                        <div key={s.id}>
-                          <Row depth={1} icon="pin" name={s.name} checked={siteCov} disabled={clientCov} onCheck={() => toggle('site', s.id)} />
-                          {siteGroups.map((g) => {
-                            const groupDevices = siteDevices.filter((d) => d.group_id === g.id);
-                            return <div key={g.id}><Row depth={2} icon="building" name={g.name} hint={t('org.department')} checked={siteCov || sel.has('group:' + g.id)} disabled={siteCov} onCheck={() => toggle('group', g.id)} />{groupDevices.map((d) => { const cov = deviceCovered(siteCov, d); return <Row key={d.id} depth={3} icon="devices" name={d.hostname} hint={statusLabel(d.status)} checked={cov || sel.has('agent:' + d.id)} disabled={cov} onCheck={() => toggle('agent', d.id)} />; })}</div>;
-                          })}
-                          {ungroupedDevices.map((d) => { const cov = deviceCovered(siteCov, d); return <Row key={d.id} depth={2} icon="devices" name={d.hostname} hint={statusLabel(d.status || '') + ' · ' + t('scope.noDepartment')} checked={cov || sel.has('agent:' + d.id)} disabled={cov} onCheck={() => toggle('agent', d.id)} />; })}
-                        </div>
-                      );
-                    })}
-                  </div>
-                );
-              });
-            })() : <>
-            {clients === null && <div className="p-3 text-center text-faint text-[12px]">{t('common.loading')}</div>}
-            {clients && clients.length === 0 && <div className="p-3 text-center text-faint text-[12px]">{t('scope.noCompanies')}</div>}
-            {(clients || []).filter((c) => match(c.name) || expC[c.id]).map((c) => (
-              <div key={c.id}>
-                <Row depth={0} icon="building" name={c.name} checked={sel.has('client:' + c.id)} onCheck={() => toggle('client', c.id)}
-                  expandable expanded={!!expC[c.id]} onExpand={() => { setExpC((m) => ({ ...m, [c.id]: !m[c.id] })); loadSites(c.id); }} />
-                {expC[c.id] && (sitesBy[c.id] || []).filter((st) => match(st.name)).map((st) => {
-                  const siteCovered = sel.has('client:' + c.id) || sel.has('site:' + st.id);
-                  const siteDevices = (devsBy[st.id] || []).filter((d) => match(d.hostname));
-                  const siteGroups = groupsForSite(st.id).filter((g) => match(g.name) || siteDevices.some((d) => d.group_id === g.id));
-                  const ungroupedDevices = siteDevices.filter((d) => !d.group_id || !siteGroups.some((g) => g.id === d.group_id));
-                  return (
-                    <div key={st.id}>
-                      <Row depth={1} icon="pin" name={st.name} checked={siteCovered} disabled={sel.has('client:' + c.id)} onCheck={() => toggle('site', st.id)}
-                        expandable expanded={!!expS[st.id]} onExpand={() => { setExpS((m) => ({ ...m, [st.id]: !m[st.id] })); loadDevs(st.id); }} />
-                      {expS[st.id] && siteGroups.map((g) => {
-                        const groupDevices = siteDevices.filter((d) => d.group_id === g.id);
-                        return <div key={g.id}><Row depth={2} icon="building" name={g.name} hint={t('org.department')} checked={siteCovered || sel.has('group:' + g.id)} disabled={siteCovered} onCheck={() => toggle('group', g.id)} />{groupDevices.map((d) => { const covered = deviceCovered(siteCovered, d); return <Row key={d.id} depth={3} icon="devices" name={d.hostname} hint={statusLabel(d.status)} checked={covered || sel.has('agent:' + d.id)} disabled={covered} onCheck={() => toggle('agent', d.id)} />; })}</div>;
-                      })}
-                      {expS[st.id] && ungroupedDevices.map((d) => {
-                        const covered = deviceCovered(siteCovered, d);
-                        return <Row key={d.id} depth={2} icon="devices" name={d.hostname} hint={statusLabel(d.status || '') + ' · ' + t('scope.noDepartment')} checked={covered || sel.has('agent:' + d.id)} disabled={covered} onCheck={() => toggle('agent', d.id)} />;
-                      })}
-                      {expS[st.id] && siteGroups.length === 0 && siteDevices.length === 0 && <div className="tree-empty-depth-2 text-[11px] text-faint py-1">{t('scope.nothingUnder')}</div>}
-                    </div>
-                  );
-                })}
-                {expC[c.id] && (sitesBy[c.id] || []).length === 0 && <div className="tree-empty-depth-1 text-[11px] text-faint py-1">{t('scope.noSites')}</div>}
-              </div>
-            ))}
-            </>}
-          </div>
-        </div>
-      )}
+      {restricted && <ScopeTree org={org} label={t('users.accessScope')} selected={scopes.map((s) => scopeKey(s.scope_type, s.scope_id))} onChange={(keys) => setScopes(keys.map(scopeOf))} />}
       {restricted && scopes.length === 0
-        ? <div className="text-[11px] text-bad flex items-center gap-1.5"><Icon name="alert" size={12} />{t('scope.mustSelect')}</div>
-        : <div className="text-[11px] text-faint">{t('scope.union')}</div>}
+        ? <div className="text-[11.5px] text-bad flex items-start gap-1.5"><Icon name="alert" size={14} className="mt-0.5 shrink-0" /><span>{t('scope.mustSelect')}</span></div>
+        : <div className="text-[11.5px] text-muted">{t('scope.union')}</div>}
     </div>
   );
 }
 
 function ConfigItem({ label, value, mono }) {
-  return <div className="flex items-center justify-between py-2.5 border-b border-line/60 last:border-0"><span className="text-[12.5px] text-muted">{label}</span><span className={cx('text-[12.5px] text-ink font-medium', mono && 'mono')}>{value}</span></div>;
+  return <div className="flex items-center justify-between py-2.5 border-b border-line last:border-0"><span className="text-[12.5px] text-muted">{label}</span><span className={cx('text-[12.5px] text-ink font-medium', mono && 'mono')}>{value}</span></div>;
 }
 // RustDesk can be the default only while it is on: the server refuses the
 // combination, since every session started without a provider would fail.
 const rustdeskDefaultDisabled = (form) => form.remote_default === 'rustdesk' && !form.rustdesk_enabled;
 // Form values belong to ConfigPanel so changing the visible provider never
 // discards unsaved settings (including the write-only token).
+function RemoteChatLogoControl({ remote, canManage }) {
+  const toast = useToast();
+  const [previewUrl, setPreviewUrl] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const sha = remote?.chat_logo_sha256 || '';
+  const logoSet = !!remote?.chat_logo_set;
+  useEffect(() => {
+    if (!logoSet || !api.getRemoteLogoBlob || typeof URL === 'undefined') { setPreviewUrl(null); return; }
+    let active = true;
+    let objUrl = null;
+    api.getRemoteLogoBlob().then((blob) => {
+      if (!active) return;
+      if (blob) { objUrl = URL.createObjectURL(blob); setPreviewUrl(objUrl); }
+      else setPreviewUrl(null);
+    }).catch(() => { if (active) setPreviewUrl(null); });
+    return () => { active = false; if (objUrl) URL.revokeObjectURL(objUrl); };
+  }, [logoSet, sha]);
+  const onFile = async (e) => {
+    const file = e.target.files?.[0];
+    if (e.target) e.target.value = '';
+    if (!file) return;
+    if (file.size > 512 * 1024) { toast.error(t('cfg.remoteLogoFailed'), t('cfg.remoteLogoTooLarge')); return; }
+    setBusy(true);
+    try {
+      await api.uploadRemoteLogo(file);
+      toast.success(t('cfg.remoteLogoSaved'));
+    } catch (err) {
+      toast.error(t('cfg.remoteLogoFailed'), err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const onReset = async () => {
+    setBusy(true);
+    try {
+      await api.deleteRemoteLogo();
+      toast.info(t('cfg.remoteLogoRemoved'));
+    } catch (err) {
+      toast.error(t('cfg.remoteLogoFailed'), err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <Field label={t('cfg.remoteChatLogo')} hint={t('cfg.remoteChatLogoHint')}>
+        <div className="flex items-center gap-3 flex-wrap">
+          <div className="h-11 w-11 rounded-xl border border-line bg-raised flex items-center justify-center overflow-hidden shrink-0">
+            {previewUrl
+              ? <img src={previewUrl} alt={t('cfg.remoteChatLogo')} className="max-h-9 max-w-9 object-contain" />
+              : <Icon name="remote" size={18} className="text-brandhi" />}
+          </div>
+          <div className="text-[12px] text-muted min-w-[140px]">
+            {logoSet ? t('cfg.remoteLogoCustom') : t('cfg.remoteLogoDefault')}
+          </div>
+          {canManage && (
+            <div className="flex items-center gap-2">
+              <input id="remote-chat-logo-input" type="file" accept="image/png,image/jpeg" className="hidden" onChange={onFile} />
+              <Button size="sm" variant="secondary" icon="upload" loading={busy} onClick={() => { if (typeof document !== 'undefined') document.getElementById('remote-chat-logo-input')?.click(); }}>{t('cfg.remoteLogoUpload')}</Button>
+              {logoSet && <Button size="sm" variant="ghost" icon="trash" disabled={busy} onClick={() => setConfirmReset(true)}>{t('cfg.remoteLogoReset')}</Button>}
+            </div>
+          )}
+        </div>
+      </Field>
+      {/* Outside the Field: it is a label, and a click in it opens the file picker. */}
+      <ConfirmDialog open={confirmReset} onClose={() => setConfirmReset(false)} onConfirm={onReset} danger
+        title={t('cfg.remoteLogoResetTitle')} body={t('cfg.remoteLogoResetBody')} confirmLabel={t('cfg.remoteLogoReset')} />
+    </>
+  );
+}
+
 function RemoteProviderSettings({ form, onChange, remote, canManage }) {
   // The default provider comes first: it is the choice that matters most, and
   // the one an operator comes here to change.
@@ -2690,7 +3103,7 @@ function RemoteProviderSettings({ form, onChange, remote, canManage }) {
   };
   return (
     <Card className="p-4 md:col-span-2">
-      <div className="flex items-center gap-2 mb-4"><div className="h-8 w-8 rounded-lg bg-elevated border border-line flex items-center justify-center text-muted"><Icon name="remote" size={15} /></div><div className="text-[13px] font-semibold text-ink">{t('cfg.remote')}</div></div>
+      <div className="flex items-center gap-2 mb-4"><div className="h-8 w-8 rounded-lg bg-raised border border-line flex items-center justify-center text-muted"><Icon name="remote" size={15} /></div><div className="text-[13px] font-semibold text-ink">{t('cfg.remote')}</div></div>
       <div role="tablist" aria-label={t('cfg.remote')} className="grid grid-cols-2 sm:grid-cols-4 gap-1 rounded-xl border border-line bg-elevated/50 p-1 mb-4">
         {tabs.map((item) => <button key={item.key} type="button" role="tab" id={'remote-config-tab-' + item.key} aria-controls={'remote-config-panel-' + item.key} aria-selected={tab === item.key} tabIndex={tab === item.key ? 0 : -1} onClick={() => setTab(item.key)} onKeyDown={navigate} className={cx('rounded-lg px-3 py-2 text-[12.5px] font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand', tab === item.key ? 'bg-card text-brandhi shadow-xs' : 'text-muted hover:text-ink hover:bg-card/50')}>{item.label}</button>)}
       </div>
@@ -2699,6 +3112,9 @@ function RemoteProviderSettings({ form, onChange, remote, canManage }) {
           <p className="text-[12px] text-muted">{t('cfg.nativeHint')}</p>
           <Field label={t('cfg.remoteEncryption')}><Select value={form.e2e_policy} disabled={!canManage} onChange={(e) => onChange('e2e_policy', e.target.value)}><option value="preferred">{t('cfg.remoteEncryptionPreferred')}</option><option value="required">{t('cfg.remoteEncryptionRequired')}</option></Select></Field>
           <Field label={t('cfg.guestAccess')} hint={t('cfg.guestAccessHint')}><Select value={form.guest_access ? 'on' : 'off'} disabled={!canManage} onChange={(e) => onChange('guest_access', e.target.value === 'on')}><option value="off">{t('cfg.disabled')}</option><option value="on">{t('cfg.enabled')}</option></Select></Field>
+          <Field label={t('cfg.showTechnicianName')} hint={t('cfg.showTechnicianNameHint')}><Select value={form.show_technician_name ? 'on' : 'off'} disabled={!canManage} onChange={(e) => onChange('show_technician_name', e.target.value === 'on')}><option value="off">{t('cfg.disabled')}</option><option value="on">{t('cfg.enabled')}</option></Select></Field>
+          <RemoteChatLogoControl remote={remote} canManage={canManage} />
+          <Field label={t('cfg.remoteCompanyName')} hint={t('cfg.remoteCompanyNameHint')}><Input value={form.company_name} disabled={!canManage} maxLength={60} onChange={(e) => onChange('company_name', e.target.value)} placeholder={t('cfg.remoteCompanyNamePlaceholder')} /></Field>
         </>}
         {item.key === 'meshcentral' && <div className="grid sm:grid-cols-2 gap-4">
           <Field label="MeshCentral" hint={t('cfg.meshHint')}><Select value={form.meshcentral_enabled ? 'on' : 'off'} disabled={!canManage} onChange={(e) => onChange('meshcentral_enabled', e.target.value === 'on')}><option value="on">{t('cfg.enabled')}</option><option value="off">{t('cfg.disabled')}</option></Select></Field>
@@ -2746,9 +3162,13 @@ function ConfigPanel() {
       rustdesk_enabled: !!c.remote.rustdesk_enabled,
       guest_access: !!c.remote.guest_access,
       e2e_policy: c.remote.e2e_policy || 'preferred',
+      show_technician_name: !!c.remote.show_technician_name,
+      company_name: c.remote.company_name || '',
       autonomy_paused: !!c.ai.autonomy_paused,
       // An older server sends only server.allow_unapproved_jobs.
       allow_unapproved: !!(c.jobs ? c.jobs.allow_unapproved : c.server?.allow_unapproved_jobs),
+      // An older server has no option and names every Mac by its hostname.
+      macos_name: c.devices?.macos_name || 'hostname',
     });
   }, [c]);
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
@@ -2758,8 +3178,9 @@ function ConfigPanel() {
     try {
       await api.updateConfig({
         ai: { provider: form.ai_provider, base_url: form.ai_base_url, model: form.ai_model, api_key: form.ai_api_key, autonomy_paused: form.autonomy_paused },
-        remote: { default: form.remote_default, meshcentral_url: form.meshcentral_url, meshcentral_user: form.meshcentral_user, meshcentral_token_key: form.meshcentral_token_key, meshcentral_enabled: form.meshcentral_enabled, meshcentral_match_hostname: form.meshcentral_match_hostname, meshcentral_shared_account: form.meshcentral_shared_account, rustdesk_enabled: form.rustdesk_enabled, guest_access: form.guest_access, e2e_policy: form.e2e_policy },
+        remote: { default: form.remote_default, meshcentral_url: form.meshcentral_url, meshcentral_user: form.meshcentral_user, meshcentral_token_key: form.meshcentral_token_key, meshcentral_enabled: form.meshcentral_enabled, meshcentral_match_hostname: form.meshcentral_match_hostname, meshcentral_shared_account: form.meshcentral_shared_account, rustdesk_enabled: form.rustdesk_enabled, guest_access: form.guest_access, e2e_policy: form.e2e_policy, show_technician_name: form.show_technician_name, company_name: form.company_name.trim() },
         jobs: { allow_unapproved: form.allow_unapproved },
+        ...(c.devices ? { devices: { macos_name: form.macos_name } } : {}),
       });
       set('ai_api_key', ''); set('meshcentral_token_key', '');
       toast.success(t('cfg.saved'), t('cfg.savedMsg'));
@@ -2783,13 +3204,20 @@ function ConfigPanel() {
         </div>
       </Card>
       <Card className="p-4">
-        <div className="flex items-center gap-2 mb-3"><div className="h-8 w-8 rounded-lg bg-elevated border border-line flex items-center justify-center text-muted"><Icon name="play" size={15} /></div><div className="text-[13px] font-semibold text-ink">{t('cfg.jobs')}</div></div>
+        <div className="flex items-center gap-2 mb-3"><div className="h-8 w-8 rounded-lg bg-raised border border-line flex items-center justify-center text-muted"><Icon name="play" size={15} /></div><div className="text-[13px] font-semibold text-ink">{t('cfg.jobs')}</div></div>
         <Field label={t('cfg.unapprovedJobs')} hint={t('cfg.unapprovedJobsHint')}><Select value={form.allow_unapproved ? 'on' : 'off'} disabled={!can('settings.manage')} onChange={(e) => set('allow_unapproved', e.target.value === 'on')}><option value="off">{t('cfg.disabled')}</option><option value="on">{t('cfg.enabled')}</option></Select></Field>
         {form.allow_unapproved && <div className="mt-3 flex items-start gap-2 rounded-xl border border-bad/25 bg-badsoft px-3 py-2.5 text-[12px] text-ink"><Icon name="info" size={14} className="mt-0.5 shrink-0 text-bad" />{t('cfg.unapprovedJobsWarn')}</div>}
       </Card>
+      {/* How the console names a Mac: the hostname its OS reports (on some
+          networks a name the network gives it) or the Computer Name set on
+          the Mac. */}
+      {c.devices && <Card className="p-4">
+        <div className="flex items-center gap-2 mb-3"><div className="h-8 w-8 rounded-lg bg-raised border border-line flex items-center justify-center text-muted"><Icon name="devices" size={15} /></div><div className="text-[13px] font-semibold text-ink">{t('cfg.devices')}</div></div>
+        <Field label={t('cfg.macosName')} hint={t('cfg.macosNameHint')}><Select value={form.macos_name} disabled={!can('settings.manage')} onChange={(e) => set('macos_name', e.target.value)}><option value="hostname">{t('cfg.macosNameHostname')}</option><option value="computer_name">{t('cfg.macosNameComputer')}</option></Select></Field>
+      </Card>}
       <RemoteProviderSettings form={form} onChange={set} remote={c.remote} canManage={can('settings.manage')} />
       <Card className="p-4 md:col-span-2">
-        <div className="flex items-center gap-2 mb-3"><div className="h-8 w-8 rounded-lg bg-elevated border border-line flex items-center justify-center text-muted"><Icon name="shield" size={15} /></div><div className="text-[13px] font-semibold text-ink">{t('cfg.server')}</div></div>
+        <div className="flex items-center gap-2 mb-3"><div className="h-8 w-8 rounded-lg bg-raised border border-line flex items-center justify-center text-muted"><Icon name="shield" size={15} /></div><div className="text-[13px] font-semibold text-ink">{t('cfg.server')}</div></div>
         <ConfigItem label={t('cfg.version')} value={c.server.version} mono /><ConfigItem label={t('cfg.agentsUrl')} value={c.server.base_url} mono />
         <div className="flex items-center justify-between gap-3 mt-4">
           <div className="text-[11.5px] text-faint flex items-center gap-1.5"><Icon name="info" size={13} />{t('cfg.secretsNote')}</div>
@@ -2837,7 +3265,7 @@ function SupportPanel() {
   return (
     <Card className="p-4 max-w-2xl">
       <div className="flex items-center gap-2 mb-3">
-        <div className="h-8 w-8 rounded-lg bg-elevated border border-line flex items-center justify-center text-muted"><Icon name="info" size={15} /></div>
+        <div className="h-8 w-8 rounded-lg bg-raised border border-line flex items-center justify-center text-muted"><Icon name="info" size={15} /></div>
         <div className="text-[13px] font-semibold text-ink">{t('support.title')}</div>
         {st && <span className="ml-auto"><StatusPill status={st.status === 'active' ? 'online' : st.status === 'ending' ? 'warning' : 'offline'} label={t('support.status.' + st.status)} size="sm" /></span>}
       </div>
@@ -3033,7 +3461,7 @@ function SMTPProfilePanel() {
       }
       <Card className="p-4">
         <div className="flex items-center gap-2 mb-3">
-          <div className="h-8 w-8 rounded-lg bg-elevated border border-line flex items-center justify-center text-muted"><Icon name="send" size={15} /></div>
+          <div className="h-8 w-8 rounded-lg bg-raised border border-line flex items-center justify-center text-muted"><Icon name="send" size={15} /></div>
           <div className="text-[13px] font-semibold text-ink">{t('mail.server')}</div>
           <span className="ml-auto"><StatusPill status={c.enabled || viaService ? 'online' : 'warning'} label={c.enabled ? t('cfg.configured') : viaService ? t('mail.serviceActive') : t('mail.notConfigured')} size="sm" /></span>
         </div>
@@ -3060,7 +3488,7 @@ function SMTPProfilePanel() {
 
       <Card className="p-4">
         <div className="flex items-center gap-2 mb-3">
-          <div className="h-8 w-8 rounded-lg bg-elevated border border-line flex items-center justify-center text-muted"><Icon name="user" size={15} /></div>
+          <div className="h-8 w-8 rounded-lg bg-raised border border-line flex items-center justify-center text-muted"><Icon name="user" size={15} /></div>
           <div className="text-[13px] font-semibold text-ink">{t('mail.sender')}</div>
         </div>
         <div className="space-y-3">
@@ -3077,7 +3505,7 @@ function SMTPProfilePanel() {
 
       <Card className="p-4 md:col-span-2">
         <div className="flex items-center gap-2 mb-3">
-          <div className="h-8 w-8 rounded-lg bg-elevated border border-line flex items-center justify-center text-muted"><Icon name="bell" size={15} /></div>
+          <div className="h-8 w-8 rounded-lg bg-raised border border-line flex items-center justify-center text-muted"><Icon name="bell" size={15} /></div>
           <div className="text-[13px] font-semibold text-ink">{t('mail.test')}</div>
         </div>
         <div className="flex items-end gap-2 flex-wrap">
@@ -3121,3 +3549,7 @@ function EnrollPanel({ canAdmin }) {
 }
 
 window.SettingsScreen = SettingsScreen;
+// The signed-out reset screen (app.jsx) asks for a new password too.
+window.passwordProblem = passwordProblem;
+window.PasswordFieldLabel = PasswordFieldLabel;
+window.PasswordRules = PasswordRules;

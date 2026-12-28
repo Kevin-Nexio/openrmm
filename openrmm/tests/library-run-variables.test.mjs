@@ -35,7 +35,8 @@ function harness({ allowUnapproved = false, perms } = {}) {
     t: (key, vars) => (vars ? key + ' ' + JSON.stringify(vars) : key),
     cx: (...v) => v.filter(Boolean).join(' '),
     api: Object.fromEntries(['createJob', 'runLibraryScript'].map((name) => [name, async (...args) => { calls.push({ name, args: JSON.parse(JSON.stringify(args)) }); return {}; }])),
-    ...Object.fromEntries(['Field', 'Select', 'Input', 'Button', 'CodeEditor', 'Icon', 'EmptyState', 'Combobox'].map((n) => [n, n])),
+    jobTimeoutValid: () => true,
+    ...Object.fromEntries(['Field', 'Select', 'Input', 'Button', 'CodeEditor', 'Icon', 'EmptyState', 'Combobox', 'JobTimeoutField'].map((n) => [n, n])),
   };
   vm.createContext(sandbox);
   vm.runInContext(transformSync(form, { loader: 'jsx' }).code, sandbox);

@@ -224,7 +224,8 @@ docker run -d --name "$rehearsal_container" --network none --user 70:70 \
 # With a target, the rehearsal server stops by itself: at the target ("recovery
 # stopping ...") or on an error. Without one it replays everything, promotes and
 # keeps running, which is the success to wait for.
-outcome=timeout
+# Quoted: the word, not the timeout command (shellcheck SC2209).
+outcome='timeout'
 log=
 for ((i = 0; i < RESTORE_WAIT_TIMEOUT; i++)); do
   running=$(docker inspect -f '{{.State.Running}}' "$rehearsal_container" 2>/dev/null || echo false)

@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Go 1.26 (to build; `go.mod` pins the toolchain, currently go1.26.11) or Docker
+- Go 1.26 (to build; `go.mod` pins the toolchain, currently go1.26.12) or Docker
   (to run via compose).
 - PostgreSQL 14+.
 - Node/npm only when building the console outside Docker.
@@ -14,10 +14,18 @@
 
 ```bash
 cp .env.example .env
-# replace RMM_ADMIN_TOKEN with a generated value; AI keys are optional
+# replace RMM_ADMIN_TOKEN in it with a generated value (openssl rand -hex 32);
+# AI keys are optional
 docker compose up -d
-curl localhost:3005/healthz      # -> ok
+curl localhost:3005/healthz      # -> ok, once the server has started
+
+# the commands further down read the token from the shell
+export RMM_ADMIN_TOKEN="$(sed -n 's/^RMM_ADMIN_TOKEN=//p' .env)"
 ```
+
+The server connects to this development database as its owner and applies the
+migrations when it starts, as the production Compose file does. To work with the
+restricted role instead, see [below](#use-the-restricted-database-role).
 
 The stack runs as the Compose project `openrmm-dev`, so it never shares
 containers or volumes with a production install from `deploy/` (project
@@ -41,10 +49,10 @@ make build
 ./bin/rmm-server
 ```
 
-Immutable migrations (`internal/store/migrations`, `001_baseline` through
-`019_oidc_browser_handoff` today) are embedded and applied before the listener
-starts; recorded names and checksums are validated on every start.
-`db/schema.sql` is a current snapshot, not the migration runner.
+Immutable migrations (the numbered files in `internal/store/migrations`) are
+embedded and applied before the listener starts; recorded names and checksums are
+validated on every start. `db/schema.sql` is a current snapshot, not the migration
+runner.
 
 In production the serving role should not own the schema — the audit trail's
 append-only guarantee depends on it being unable to delete from its own table.
@@ -56,11 +64,33 @@ RMM_DATABASE_URL=<owner dsn> ./bin/rmm-server -migrate-only
 ```
 
 A server whose role cannot change the schema stops with that instruction instead
-of a bare permission error. With Compose, `make migrate` runs the same thing in a
-one-shot `server` container, using the owner DSN in `RMM_MIGRATE_DATABASE_URL`
-(see `.env.example`).
-The remaining direct-server examples use port `8080`; replace it with `3005` when
-using the bundled Docker Compose frontend/proxy.
+of a bare permission error.
+
+### Use the restricted database role
+
+The development stack can serve as the restricted `openrmm_app` role too, for
+example to test a migration's grants. Start the stack once, so that the
+migrations create the role. Then give the role a password and put the same value in
+`APP_DB_PASSWORD` in `.env` (letters and digits only, since it becomes part of a URL):
+
+```bash
+docker compose exec postgres psql -U rmm -c "ALTER ROLE openrmm_app WITH LOGIN PASSWORD '<password>'"
+docker compose up -d
+```
+
+From then on the server cannot apply migrations itself. After pulling a version
+that has a new one, run it as the owner, in a one-shot `server` container:
+
+```bash
+docker compose build
+make migrate RMM_MIGRATE_DATABASE_URL='postgres://rmm:rmm@postgres:5432/rmm?sslmode=disable'
+docker compose up -d
+```
+
+## Ports in the examples below
+
+The examples use port `8080`, a server run directly. With Docker Compose, use
+`3005` instead.
 
 ## Create the first console user
 
@@ -71,7 +101,7 @@ administrator with that token; the call works only while no user exists:
 ```bash
 curl -s -X POST localhost:8080/api/auth/bootstrap \
   -H "Authorization: Bearer $RMM_ADMIN_TOKEN" -H "Content-Type: application/json" \
-  -d '{"username":"admin","password":"<at least 12 characters>"}' | jq '{role, user: .user.username}'
+  -d '{"username":"admin","password":"<12+ characters, an uppercase letter and a symbol>"}' | jq '{role, user: .user.username}'
 ```
 
 Then open the console (`http://localhost:3005` with Compose), sign in, and turn on
@@ -88,14 +118,21 @@ TOKEN=$(curl -s -X POST localhost:8080/api/enroll-tokens \
   -H "Content-Type: application/json" \
   -d '{"description":"lab","uses":1}' | jq -r .token)
 
-# 2. Enroll once (stores the identity), then run the long-lived agent without
-# retaining the bootstrap token in its process/service arguments.
-./bin/rmm-agent -server ws://localhost:8080/ws/agent -enroll-token "$TOKEN" -enroll-only
-./bin/rmm-agent -server ws://localhost:8080/ws/agent
+# 2. Build the agent, if you have not run `make build`.
+make agent
 
-# 3. Confirm it registered.
+# 3. Enroll once (stores the identity), then run the long-lived agent without
+# retaining the bootstrap token in its process/service arguments.
+./bin/rmm-agent -lab-mode -server ws://localhost:8080/ws/agent -enroll-token "$TOKEN" -enroll-only
+./bin/rmm-agent -lab-mode -server ws://localhost:8080/ws/agent
+
+# 4. In another terminal, confirm it registered.
 curl -s localhost:8080/api/devices -H "Authorization: Bearer $RMM_ADMIN_TOKEN" | jq
 ```
+
+`-lab-mode` is needed because this address is `ws://`: without it the agent accepts
+only `wss://` and requires an update signing key. Use it only on an isolated
+development machine.
 
 Cross-compile the agent for endpoints with `make agent-all` (publish with
 `make agent-dist`). Both **amd64 and arm64** are built for Windows, Linux, and
@@ -200,6 +237,76 @@ inheritance and rewrites the entry list (SYSTEM and Administrators full control,
 Users read and execute) on every run, which is also what repairs an endpoint
 installed by an older installer.
 
+### Full Disk Access on macOS (MDM)
+
+Scripts that read Mail, Messages, Safari or Time Machine data, or other users'
+`Library` folders, need Full Disk Access. macOS charges a launchd daemon's child
+processes to the daemon, so one grant to the agent covers every script it runs.
+An MDM (Intune, Jamf, Kandji, Mosyle and others) can give that grant with a
+Privacy Preferences Policy Control payload:
+
+| Key | Value |
+|---|---|
+| Service | `SystemPolicyAllFiles` |
+| `Identifier` | `/usr/local/libexec/openrmm/rmm-agent` |
+| `IdentifierType` | `path` |
+| `CodeRequirement` | `identifier "io.openrmm.agent"` |
+| `Authorization` | `Allow` |
+
+Release builds sign both macOS agents under the identifier `io.openrmm.agent`
+(`scripts/sign-macos-agent.sh`). The requirement therefore holds across
+self-updates, where pinning a build's `cdhash` would not. When the release is
+signed with a persistent identity, a stricter requirement can name it as well.
+Read it from an installed agent with
+`codesign -d -r- /usr/local/libexec/openrmm/rmm-agent`.
+
+Like the remote-desktop bundle, each macOS agent comes in two variants, and a
+Mac takes the one it was installed with (`install.sh --macos-bundle
+signed|adhoc`, see
+[Signing the macOS sidecar yourself](08-remote-access.md#signing-the-macos-sidecar-yourself)):
+
+| | `rmm-agent-darwin-<arch>` (`signed`, default) | `rmm-agent-darwin-<arch>.adhoc` |
+|---|---|---|
+| Signature | the project's certificate | ad hoc |
+| Identifier | `io.openrmm.agent` | `io.openrmm.agent` |
+| Full Disk Access allowed by hand in System Settings | kept across agent updates | lost at every agent update, to be allowed again |
+
+The `CodeRequirement` in the payload above names only the identifier, which
+both variants carry, as does any binary signed ad hoc under that name. Only root
+can write the agent's path, and root can already replace the agent, so this
+opens no new way in. Where every Mac takes the signed variant, name the
+certificate as well; the grant then matches the signed variant only. For the
+project's releases the requirement is:
+
+```text
+identifier "io.openrmm.agent" and certificate root = H"a2fb72d51927bc7b5157a3d4b61d89a393ddb029"
+```
+
+It is what `codesign -d -r-` prints for a signed agent, and what macOS records
+when Full Disk Access is allowed to that agent by hand. A build signed with
+another identity names that identity instead.
+
+The price of naming the certificate: if the project ever replaces it, the next
+agent update no longer meets the requirement, and the Mac loses Full Disk
+Access, without asking, until the profile names the new certificate.
+
+Switching a Mac between the variants changes the agent's identity. Full Disk
+Access allowed by hand to one variant does not apply to the other, and macOS
+can replace the entry with a denial bound to the variant that asked. macOS never
+asks for Full Disk Access: remove the agent's entry under System Settings >
+Privacy & Security > Full Disk Access and add
+`/usr/local/libexec/openrmm/rmm-agent` again. A grant from an MDM payload that
+names only the identifier covers both variants.
+
+Agents from earlier releases carry no such identifier. The Intel agent is
+unsigned, and macOS applies an MDM grant only to signed code. The Apple Silicon
+agent is signed ad hoc as `a.out`, an identifier every Go binary shares, so a
+grant that names it trusts whatever sits at that path. Builds of your own get
+the identifier from `make agent-dist-darwin`, which needs a Mac. Grants made by
+an MDM are not listed under System Settings > Privacy & Security. To check one,
+run a script on the Mac:
+`ls "/Library/Application Support/com.apple.TCC/" >/dev/null && echo yes`.
+
 ## Removing an agent
 
 Run [`uninstall.sh`](../deploy/public/uninstall.sh) (Linux/macOS, served at
@@ -225,7 +332,9 @@ applied (the same mechanism the remote sidecar uses). When a new binary is
 published it downloads it, verifies the detached Ed25519 signature when
 configured, validates it runs (`-print-version`), confirms it is not
 byte-identical to the running one, atomically swaps it in, and reloads (re-exec
-on Unix; a detached service restart on Windows).
+on Unix; a detached service restart on Windows). While a job runs, the reload
+waits for a later check, so an update does not cut a long job short; after 24
+hours of running jobs (the longest one may run) the agent updates anyway.
 
 ### Serving `/dl` on Kubernetes
 
@@ -238,7 +347,7 @@ The `artifacts` build target packages a published `deploy/public` into an image
 that copies itself into a volume:
 
 ```bash
-docker build --target artifacts -t openrmm-artifacts:v0.13.0 .
+docker build --target artifacts -t openrmm-artifacts:v0.15.1 .
 ```
 
 Run it as an initContainer writing to a volume the web container mounts at

@@ -197,6 +197,7 @@ func (s *Server) confirmPasswordReset(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.DeleteUserSessionsExcept(r.Context(), userID, ""); err != nil {
 		log.Printf("password reset: could not clear sessions for %s: %v", userID, err)
 	}
+	s.endRemoteWithoutAccess()
 	_ = s.store.AddAudit(r.Context(), userID, "user.password.reset_completed", userID, nil)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "password changed"})
 }

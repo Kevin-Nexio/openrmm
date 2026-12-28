@@ -40,11 +40,13 @@ Managed endpoints.
 | device_key_issue, pending_device_public_key | text | active key review state (`''` / `changed` / `missing` / `outdated` / `duplicate`) and the last conflicting key presented (migration 043) |
 | device_key_issue_since, device_key_issue_seen_at, device_key_issue_ip, device_key_issue_version, device_key_issue_count | timestamptz / text / int | timing, source address, agent version and observation count for the active key review (migration 043) |
 | device_key_changed_at, device_key_changed_by | timestamptz / text | last administrator-approved key change, shown by browsers that remembered the previous key (migration 043) |
+| remote_approval_required | boolean | the device's own remote access approval: `true`, `false`, or `NULL` to inherit from its department, site or client (migration 052) |
 
 ### `device_groups`
 **Departments**: a group bound to a site (`id`, `name`, `site_id` FK → sites
-cascade, `created_at`). Company > Site > Department — a group never spans
-companies/sites; optional. An agent's `group_id` must point at a department of
+cascade, `created_at`, and `remote_approval_required`, as on `agents`). Company >
+Site > Department — a group never spans companies/sites; optional. An agent's
+`group_id` must point at a department of
 the agent's own site.
 
 ### `enroll_tokens`
@@ -151,6 +153,7 @@ Units of work targeted at an agent.
 | description | text | human summary |
 | shell | text | `bash`/`sh`/`powershell`/`cmd`/`python` |
 | script | text | source to run |
+| timeout_sec | int | maximum execution time in seconds (5–86400, default 600; migration 047) |
 | status | text | `awaiting_approval`→`pending`→`sent`→`running`→`completed`/`failed`, or `rejected` |
 | requires_approval | bool | true for AI proposals |
 | created_by | text | actor (`admin`, `api`, `ai:<actor>`, `mcp:<actor>`) |
@@ -175,7 +178,9 @@ connect_url, created_by, expires_at). Native/files/terminal sessions additionall
 store independent `viewer_ticket_hash` and `agent_ticket_hash` values plus
 single-use timestamps, and `e2e` (migration 042, whether the session uses
 end-to-end encryption); raw tickets are returned only at session creation and are
-never persisted.
+never persisted. Migration 052 adds `require_approval` (the person at the device
+must allow the session) and `consent_decision` (`approved`, `denied`, `timeout`,
+`no_user` or `unsupported`, once the device reports it).
 
 ### `remote_shares`
 One-time guest invitations to a device's screen (migration 020,
@@ -195,12 +200,16 @@ times the code was accepted). Migration 042 adds `guest_public_key`,
 ### `audit_log`
 Record of sensitive actions (actor, action, target, detail jsonb, created_at).
 Actions include `job.propose`, `job.approve`, `job.reject`, `job.result`,
-`remote.start`; every action the server records has a console label.
+`remote.start`, configuration changes (`check.create`, `task.update`,
+`script.delete`, …) and AI proposals (`check.propose`, …; see
+[04-api-reference](04-api-reference.md#audit)); every action the server records
+has a console label.
 
 Append-only in three layers (migration `012_audit_append_only`):
 
 1. **Triggers** refuse `UPDATE` and `DELETE`, except retention's removal of the
-   machine-written entries (`job.automated`, `job.result`).
+   machine-written entries (`job.automated`, `job.result`,
+   `task.check_failure_run`).
 2. **Privileges**: run the server as a role that does not own the table
    (`openrmm_app`, with migrations applied separately by the owner) and a
    compromised server cannot disable the triggers or erase the trail. The server
@@ -216,15 +225,20 @@ offset drifts while entries arrive at the top. See
 
 ### `chat_sessions` / `chat_messages`
 Conversations with the AI. `chat_sessions.created_by` owns the session (private
-to its creator). `chat_messages` stores `role`, `content`, `tool_calls` (jsonb),
-`tool_call_id`, `name` — mirroring the OpenAI-compatible schema so history can be
-replayed to the model verbatim.
+to its creator). Migration 054 adds `pinned_at` (nullable timestamp), which pins a
+conversation to the top of its owner's sidebar, and `title_custom` (boolean), set
+when the owner renames it so that messages no longer name it automatically.
+`chat_messages` stores `role`, `content`, `tool_calls` (jsonb), `tool_call_id`,
+`name` — mirroring the OpenAI-compatible schema so history can be replayed to the
+model verbatim.
 
 ### `clients` / `sites`
 The org hierarchy. `clients` (id, name, created_at) is a customer/organization;
 `sites` (id, `client_id` FK → clients, name, created_at) is a location under a
 client. An agent's `site_id` places it in this tree; deleting a client cascades
 to its sites, and a deleted site nulls the agents'/enroll-tokens' `site_id`.
+Both carry `remote_approval_required` (migration 052): `true`, `false` or `NULL`
+(inherit; on a client, off).
 
 ### `scripts`
 Reusable script library: `id`, `name`, `description`, `category`,
@@ -276,7 +290,11 @@ provided the policy is switched on: `enabled` (migration 032, default true)
 gates every resolution, and `approved_at` records when an AI proposal was
 reviewed. Since migration 033 an assignment can be narrowed by `os` and `role`
 (empty = any) or be `global`; `policy_exclusions` / `patch_policy_exclusions`
-(policy_id, agent_id) list devices a policy leaves out; `agents.os_role`
+list what a policy leaves out. Since migration 057 an exception is a
+`scope_type` (`client`/`site`/`group`/`agent`) + `scope_id`, like an
+assignment, unique per policy; exceptions made before it are kept as `agent`.
+Triggers remove an exception when its client, site, department or device is
+deleted. `agents.os_role`
 (detected) and `agents.role_override` (an administrator's correction) give a
 device's role. Since migration 034 `agents.logged_in_user` (text, `''` when no
 one is logged in or the agent is older than 0.11) holds the user of the active
@@ -347,7 +365,7 @@ made, and dropped the columns. An item with no row is Not in use.
 Edits the AI proposed to existing objects (migration 038): `kind` (script, check,
 task, policy, patch_policy), `target_id`, `base_hash` (the object's editable view
 as the proposal saw it), `changes` (JSONB: fields, attachments, assignments,
-exclusions), `reason`, `proposed_by`, `status` (pending, applied, rejected,
+exceptions), `reason`, `proposed_by`, `status` (pending, applied, rejected,
 stale, superseded, failed), `decided_by`, `outcome`, `created_at`,
 `decided_at`. One pending row per object (partial unique index). A decision
 locks both the proposal and its target. The edit, outcome and audit commit in
@@ -371,18 +389,32 @@ Scheduled automation. Like checks, it applies through its rows in
 | name | text | |
 | script_id | uuid FK → scripts | nullable; inline `shell`+`script` is the fallback |
 | shell, script | text | inline source when no `script_id` |
-| schedule_kind | text | `interval` / `daily` / `weekly` |
+| schedule_kind | text | `interval` / `daily` / `weekly` / `on_check_failure` |
 | interval_sec | int | for `interval` |
 | run_at_minute | int | for `daily`: minutes since midnight in `timezone` |
 | days_of_week | smallint | for `weekly`: bitmask, bit N = `time.Weekday` N (0 = Sunday), in `timezone` |
 | run_at_minutes | int[] | for `weekly`: times of day, minutes since midnight in `timezone` |
 | timezone | text | IANA zone the times of day are in, daylight saving included; default `UTC` (migration 025) |
+| timeout_sec | int | maximum execution time in seconds for each job this task creates (5–86400, default 600; migration 047) |
+| trigger_on_warning | bool | `on_check_failure`: also run when a check reaches warning (default false; migration 051) |
+| trigger_cooldown_sec | int | `on_check_failure`: least time between two runs for the same check and device (60–86400, default 900) |
+| trigger_max_runs | int | `on_check_failure`: most runs for the same check and device in 24 hours (1–100, default 3) |
 | enabled | bool | default true |
 | proposed_by | text | AI actor that authored it (`''` = a person). **Permanent** provenance: it survives review |
 | approved_by | text | who released it (`''` = nobody yet) |
 | created_at | timestamptz | |
 
 Each dispatched run links back via `jobs.task_id`.
+
+### `task_check_triggers` / `task_check_runs`
+A task that runs on check failure (migration 051) has no `task_attachments`;
+`task_check_triggers` (`task_id`, `check_id`, both cascading) lists the checks it
+runs for. `task_check_runs` records each decision to run it: `task_id`,
+`check_id`, `agent_id`, `alert_id`, `job_id` (set null when the job is purged),
+`outcome` (`started`, `limit`, `failed`), `detail`, and the check's name, type,
+status and one-line output at that time. `UNIQUE (task_id, alert_id)` is what
+makes it run once per alert, and the 24-hour limit and cooldown count its
+`started` rows.
 
 **`tasks` and `checks` both carry `CHECK (proposed_by = '' OR approved_by <> ''
 OR NOT enabled)`.** An AI proposal nobody has reviewed cannot be enabled, and the
@@ -431,8 +463,21 @@ where `status <> 'resolved'`) guarantees **at most one open alert per source**.
 
 ### `alert_events`
 The timeline of an alert (`alert_id`, `event_type`, actor, detail, timestamp) —
-raised, acknowledged, suppressed, resolved, reopened. The alert row holds current
+raised, acknowledged, suppressed, resolved, reopened, and `task_run` when a task
+that runs on check failure started, failed to start or was over its limit for it. The alert row holds current
 state; this holds how it got there.
+
+### `device_events`
+What a device's [History tab](29-device-history.md) shows that no other table
+keeps: `kind` (`patch_installed`, `patch_failed`, `patch_scan_failed`,
+`restarted`, `agent_updated`, `online`, `offline`), `title` (the patch's),
+`detail` jsonb (identifier and error of a patch, error category of a scan, the
+versions of an agent update or an estimated restart flag) and `created_at`.
+For restarts, the timestamp records when the server observed a changed boot ID.
+Without a boot ID, it records the estimated boot time and `detail.estimated` is
+true. The trigger `agents_device_events` on `agents` writes the last
+four kinds and keeps the newest 1,000 of each per device. Rows go after
+`RMM_DEVICE_HISTORY_RETENTION_DAYS` (365), or with the device.
 
 ### `alert_suppressions`
 A silence or maintenance window (`kind` = `silence`/`maintenance`, `ends_at`,
@@ -457,7 +502,13 @@ must be recovered separately with the database backup.
 
 `patches` is the fleet catalog keyed by `(os, identifier)`.
 `agent_patches` tracks each device's missing/approved/installing/installed/failed/
-excluded state. `patch_approvals` stores the latest global/client/site/agent
+excluded state, with server times for the install claim (`install_claimed_at`)
+and its result (`install_result_at`) so an older scan cannot reopen them.
+Migration 056 adds `install_request_id` for each outstanding install. The
+server clears it on completion or if it cannot queue the install.
+`agent_patch_scan_state` holds one row per device: the current scan request and
+its deadline, the last attempt and last success, the last refreshed catalog,
+the scan source and the failure count used for backoff (migration 049). `patch_approvals` stores the latest global/client/site/group/agent
 approve-or-decline decision; a device reporting a patch takes the most specific
 one covering it, and a new decision replaces the narrower ones inside its scope. `patch_policies` stores auto-approval, exclusions,
 maintenance windows (with the IANA `timezone` their days and minutes are in,
@@ -499,6 +550,17 @@ Moves and deletions of devices **proposed** by the AI or an MCP client. `kind`
 `rejected`; `proposed_by` and, once decided, `decided_by` (enforced by a check);
 `result` jsonb with per-device outcomes. Deleting the destination site or
 department deletes a pending move to it.
+
+### `remote_approval_proposals`
+
+Changes to remote access approval **proposed** by the AI or an MCP client
+(migration 053). `scope_type` is `client`, `site` or `group`, with `target_id`,
+or `agent`, with 1–500 `agent_ids`; `required` is the proposed value; `reason`
+(500 characters at most) is shown to the person deciding. `status`
+`awaiting_approval` → `completed` or `rejected`, in the same transaction as the
+change (`approved` and `failed` are reserved); `proposed_by` and, once decided,
+`decided_by` (enforced by a check); `result` jsonb. A proposal expires after
+seven days (`expires_at`), and deleting its target rejects it.
 
 ### Single sign-on tables
 

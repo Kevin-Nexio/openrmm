@@ -86,7 +86,7 @@ func (s *Store) EditTarget(ctx context.Context, kind, id string) (*EditTarget, e
 		for _, a := range asg {
 			t.View.Assignments = append(t.View.Assignments, models.EditAssignment{ID: a.ID, ScopeType: a.ScopeType, ScopeID: a.ScopeID, OS: a.OS, Role: a.Role})
 		}
-		if t.View.Exclusions, err = s.excludedAgentIDs(ctx, false, id); err != nil {
+		if err := s.viewExclusions(ctx, false, id, &t.View); err != nil {
 			return nil, err
 		}
 	case models.EditPatchPolicy:
@@ -102,7 +102,7 @@ func (s *Store) EditTarget(ctx context.Context, kind, id string) (*EditTarget, e
 		for _, a := range asg {
 			t.View.Assignments = append(t.View.Assignments, models.EditAssignment{ID: a.ID, ScopeType: a.ScopeType, ScopeID: a.ScopeID, OS: a.OS, Role: a.Role})
 		}
-		if t.View.Exclusions, err = s.excludedAgentIDs(ctx, true, id); err != nil {
+		if err := s.viewExclusions(ctx, true, id, &t.View); err != nil {
 			return nil, err
 		}
 	default:
@@ -118,16 +118,16 @@ func (s *Store) EditTarget(ctx context.Context, kind, id string) (*EditTarget, e
 	return t, nil
 }
 
-func (s *Store) excludedAgentIDs(ctx context.Context, patch bool, policyID string) ([]string, error) {
+// viewExclusions fills in what a policy (or patch policy) leaves out.
+func (s *Store) viewExclusions(ctx context.Context, patch bool, policyID string, v *models.EditView) error {
 	list, err := s.ListExclusions(ctx, patch, policyID)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	out := make([]string, 0, len(list))
 	for _, e := range list {
-		out = append(out, e.AgentID)
+		v.Exclude(e.Scope())
 	}
-	return out, nil
+	return nil
 }
 
 const editProposalCols = `id, kind, target_id, base_hash, changes, reason, proposed_by, status, decided_by, outcome, created_at, decided_at`

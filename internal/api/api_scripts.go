@@ -3,8 +3,10 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 
@@ -14,12 +16,45 @@ import (
 )
 
 func (s *Server) listScripts(w http.ResponseWriter, r *http.Request) {
+	p, errMsg := parseListQuery(r, 0)
+	if errMsg != "" {
+		writeErr(w, http.StatusBadRequest, errMsg)
+		return
+	}
+	category := strings.TrimSpace(r.URL.Query().Get("category"))
+	if !utf8.ValidString(category) || strings.ContainsRune(category, 0) {
+		writeErr(w, http.StatusBadRequest, "category contains invalid characters")
+		return
+	}
+	if utf8.RuneCountInString(category) > store.MaxSearchQueryLen {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("category must be at most %d characters", store.MaxSearchQueryLen))
+		return
+	}
 	scripts, err := s.store.ListScripts(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"scripts": scripts})
+	if category != "" || p.Q != "" {
+		matched := scripts[:0]
+		for _, sc := range scripts {
+			if category != "" && sc.Category != category {
+				continue
+			}
+			if !anyContainsFold(p.Q, sc.Name, sc.Description, sc.Category, sc.Shell, sc.ProposedBy) {
+				continue
+			}
+			matched = append(matched, sc)
+		}
+		scripts = matched
+	}
+	scripts, total := slicePage(scripts, p.Limit, p.Offset)
+	resp := map[string]any{"scripts": scripts, "total": total}
+	if p.HasPagination {
+		resp["limit"] = p.Limit
+		resp["offset"] = p.Offset
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // listScriptCategories returns the categories in use with their script counts.
@@ -214,6 +249,7 @@ func (s *Server) createScript(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.store.RegisterScriptCategory(r.Context(), out.Category)
+	s.auditConfig(r, "script.create", out.ID, scriptAuditDetail(out))
 	writeJSON(w, http.StatusCreated, out)
 }
 
@@ -284,6 +320,9 @@ func (s *Server) updateScriptFields(w http.ResponseWriter, r *http.Request, regi
 		writeErr(w, httpStatusFor(err), err.Error())
 		return
 	}
+	if changed := changedFieldNames(scriptAuditFields(existing, out)); len(changed) > 0 {
+		s.auditConfig(r, "script.update", out.ID, map[string]any{"name": out.Name, "changed": changed})
+	}
 	if registerCategory {
 		s.store.RegisterScriptCategory(r.Context(), out.Category)
 	}
@@ -294,10 +333,19 @@ func (s *Server) deleteScript(w http.ResponseWriter, r *http.Request) {
 	if !s.requireUnrestricted(w, r, "the global script library") {
 		return
 	}
-	if err := s.store.DeleteScript(r.Context(), chi.URLParam(r, "id")); err != nil {
+	id := chi.URLParam(r, "id")
+	// A script that does not exist is a 404, as for every other delete, and
+	// leaves no entry: the trail records what was removed, not what was asked.
+	sc, err := s.store.GetScript(r.Context(), id)
+	if err != nil {
+		writeErr(w, httpStatusFor(err), err.Error())
+		return
+	}
+	if err := s.store.DeleteScript(r.Context(), id); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.auditConfig(r, "script.delete", id, map[string]any{"name": sc.Name})
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
@@ -378,14 +426,24 @@ func (s *Server) runLibraryScript(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		ScriptID        string         `json:"script_id"`
-		RequireApproval *bool          `json:"require_approval"`
-		Params          map[string]any `json:"params"`
+		ScriptID        string                    `json:"script_id"`
+		RequireApproval *bool                     `json:"require_approval"`
+		Params          map[string]any            `json:"params"`
+		TimeoutSec      models.OptionalTimeoutSec `json:"timeout_sec"`
 	}
-	if err := decode(r, &in); err != nil || in.ScriptID == "" {
+	if err := decode(r, &in); err != nil {
+		if timeoutErr := (*models.TimeoutSecError)(nil); errors.As(err, &timeoutErr) {
+			writeErr(w, http.StatusBadRequest, timeoutErr.Error())
+			return
+		}
 		writeErr(w, http.StatusBadRequest, "script_id required")
 		return
 	}
+	if in.ScriptID == "" {
+		writeErr(w, http.StatusBadRequest, "script_id required")
+		return
+	}
+	timeoutSec := in.TimeoutSec.Resolve(models.DefaultJobTimeoutSec)
 	sc, err := s.store.GetScript(r.Context(), in.ScriptID)
 	if err != nil {
 		writeErr(w, httpStatusFor(err), err.Error())
@@ -412,7 +470,7 @@ func (s *Server) runLibraryScript(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		job, err := s.jobs.RunScriptWithParams(r.Context(), chi.URLParam(r, "id"), sc, params, "library: "+sc.Name, actorOf(r), require)
+		job, err := s.jobs.RunScriptWithParams(r.Context(), chi.URLParam(r, "id"), sc, params, "library: "+sc.Name, actorOf(r), require, timeoutSec)
 		if err != nil {
 			writeErr(w, httpStatusFor(err), err.Error())
 			return
@@ -420,7 +478,7 @@ func (s *Server) runLibraryScript(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusCreated, job)
 		return
 	}
-	job, err := s.jobs.Propose(r.Context(), chi.URLParam(r, "id"), sc.Shell, sc.Body, "library: "+sc.Name, actorOf(r), require)
+	job, err := s.jobs.Propose(r.Context(), chi.URLParam(r, "id"), sc.Shell, sc.Body, "library: "+sc.Name, actorOf(r), require, timeoutSec)
 	if err != nil {
 		writeErr(w, httpStatusFor(err), err.Error())
 		return

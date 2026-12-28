@@ -10,53 +10,165 @@ function useDeviceMap() {
   return map;
 }
 
+const JOBS_PAGE_SIZE_KEY = 'rmm-jobs-page-size';
+const JOBS_MAX_OFFSET = 1000000;
+const JOBS_SEARCH_DEBOUNCE_MS = 250;
+
 function JobsScreen({ route }) {
   // Deep-linking to a specific job (e.g. from a device's Jobs tab) must land on
   // "All jobs" — an already-executed job isn't in the awaiting-approval list, so
   // defaulting to that tab would hide it and drop the user on the approval queue.
   const [tab, setTab] = useState(route?.params?.focus ? 'all' : 'awaiting');
-  const jobsQ = useQuery(['jobs-all'], () => api.listJobs(), { invalidateOn: ['jobs'], poll: 2500 });
+  const [search, setSearch] = useState('');
+  const [needle, setNeedle] = useState('');
+  useEffect(() => {
+    const trimmed = search.trim();
+    if (!trimmed) { setNeedle(''); return undefined; }
+    const timer = setTimeout(() => setNeedle(trimmed), JOBS_SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [search]);
+  const [pageSize, setPageSize] = useState(() => readListPageSize(JOBS_PAGE_SIZE_KEY));
+  const navKey = tab + '\n' + needle + '\n' + pageSize;
+  const [nav, setNav] = useState({ key: navKey, offsets: [0] });
+  if (nav.key !== navKey) setNav({ key: navKey, offsets: [0] });
+  const offsets = nav.key === navKey ? nav.offsets : [0];
+  const page = offsets.length - 1;
+  const offset = offsets[page];
+  const onPageSize = (n) => setPageSize(saveListPageSize(JOBS_PAGE_SIZE_KEY, n));
   const devMap = useDeviceMap();
-  const [focus, setFocus] = useState(route?.params?.focus || null);
+  const [focus] = useState(route?.params?.focus || null);
+
+  const query = {
+    limit: pageSize,
+    offset,
+    group_batches: '1',
+    ...(tab === 'awaiting' ? { status: 'awaiting_approval' } : {}),
+    ...(needle ? { q: needle } : {}),
+  };
+  // Poll live only on the first page with no active search so incoming status
+  // updates stream in without repeating expensive free-text searches or shifting
+  // rows while paging through history. Any approve/reject/cancel mutation still
+  // invalidates 'jobs'.
+  const live = page === 0 && !needle;
+  const jobsQ = useQuery(['jobs-all', JSON.stringify(query)], () => api.listJobs(query), { invalidateOn: ['jobs'], poll: live ? 2500 : 0 });
 
   const jobs = jobsQ.data?.jobs || [];
-  const awaiting = jobs.filter((j) => j.status === 'awaiting_approval');
-  const list = tab === 'awaiting' ? awaiting : jobs;
   // Group jobs that share a batch_id (a bulk deployment) into one card.
   const byBatch = {};
-  list.forEach((j) => { if (j.batch_id) (byBatch[j.batch_id] = byBatch[j.batch_id] || []).push(j); });
+  jobs.forEach((j) => { if (j.batch_id) (byBatch[j.batch_id] = byBatch[j.batch_id] || []).push(j); });
   const seenBatch = new Set();
+  const entries = [];
+  jobs.forEach((j) => {
+    if (j.batch_id) {
+      if (seenBatch.has(j.batch_id)) return;
+      seenBatch.add(j.batch_id);
+      entries.push({ kind: 'batch', key: 'b-' + j.batch_id, jobs: byBatch[j.batch_id] });
+    } else {
+      entries.push({ kind: 'job', key: j.id, job: j });
+    }
+  });
+
+  const awaitingCount = jobsQ.data?.counts?.awaiting ?? jobs.filter((j) => j.status === 'awaiting_approval').length;
+  const allCount = jobsQ.data?.counts?.all ?? jobs.length;
+  const total = jobsQ.data?.total ?? entries.length;
+  const rawNext = jobsQ.data?.next_offset !== undefined
+    ? jobsQ.data.next_offset
+    : (offset + entries.length < total ? offset + Math.max(entries.length, pageSize) : null);
+  const nextOffset = rawNext != null && rawNext > offset && rawNext < total && rawNext <= JOBS_MAX_OFFSET ? rawNext : null;
+  const estPages = Math.max(1, Math.ceil(total / pageSize));
+  const pageCount = nextOffset != null ? Math.max(estPages, page + 2) : page + 1;
+  const info = {
+    total,
+    first: total > 0 && entries.length > 0 ? offset + 1 : 0,
+    last: total > 0 && entries.length > 0 ? Math.min(total, offset + entries.length) : 0,
+    current: page,
+    pageCount,
+    pageSize,
+  };
+  const onPage = (nextPage) => {
+    if (nextPage > page) {
+      if (nextOffset != null) setNav({ key: navKey, offsets: [...offsets, nextOffset] });
+    } else if (nextPage < page && page > 0) {
+      setNav({ key: navKey, offsets: offsets.slice(0, Math.max(1, nextPage + 1)) });
+    }
+  };
+  // If approvals or rejections shrink the list (including draining to 0) while
+  // viewing a later page, step back to the last page that still exists so the
+  // operator is never stranded on a silent, unpolled empty page.
+  useEffect(() => {
+    if (!jobsQ.loading && !jobsQ.error && jobsQ.data && page > 0 && (total === 0 || offset >= total)) {
+      const kept = offsets.filter((o, idx) => idx === 0 || o < total);
+      setNav({ key: navKey, offsets: kept });
+    }
+  }, [jobsQ.loading, jobsQ.error, jobsQ.data, total, page, offset, navKey]);
+
+  // A deep-linked job may live on a later page; fetch it directly so opening a
+  // link from a device or alert still surfaces it.
+  const focusInPage = !!focus && jobs.some((j) => j.id === focus);
+  const focusQ = useQuery(
+    ['job-focus', focus || '', focusInPage ? 'in' : 'out', tab, needle],
+    () => (focus && !focusInPage && tab === 'all' && !needle ? api.getJob(focus) : Promise.resolve(null)),
+    { invalidateOn: ['jobs'] },
+  );
+  const focusedJob = !jobsQ.error && !focusInPage && tab === 'all' && !needle && focusQ.data?.id ? focusQ.data : null;
 
   return (
     <Page wide>
       <PageHeader title={t('title.jobs')} subtitle={t('jobs.subtitle')} />
 
       <div className="flex items-center justify-between mb-4">
-        <Tabs value={tab} onChange={setTab} tabs={[{ value: 'awaiting', label: t('jobs.tab.awaiting'), count: awaiting.length }, { value: 'all', label: t('jobs.tab.all'), count: jobs.length }]} />
-        <div className="flex items-center gap-1.5 text-[11.5px] text-faint"><Spinner size={11} className="text-faint" />{t('jobs.live')}</div>
+        <Tabs value={tab} onChange={setTab} tabs={[
+          { value: 'awaiting', label: t('jobs.tab.awaiting'), count: jobsQ.error ? undefined : awaitingCount },
+          { value: 'all', label: t('jobs.tab.all'), count: jobsQ.error ? undefined : allCount },
+        ]} />
+        {live && !jobsQ.error && <div className="flex items-center gap-1.5 text-[11.5px] text-faint"><Spinner size={11} className="text-faint" />{t('jobs.live')}</div>}
       </div>
 
-      {tab === 'awaiting' && awaiting.length > 0 && (
+      <Card className="mb-4">
+        <div className="flex flex-wrap items-center gap-2 p-2.5">
+          <div className="relative flex-1 min-w-[200px]">
+            <Icon name="search" size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-faint" />
+            <Input value={search} onChange={(e) => setSearch(e.target.value)} maxLength={200} placeholder={t('jobs.search')} className="pl-9" />
+          </div>
+          {search && <Button variant="ghost" onClick={() => setSearch('')}>{t('action.clear')}</Button>}
+        </div>
+      </Card>
+
+      {!jobsQ.error && tab === 'awaiting' && awaitingCount > 0 && (
         <div className="flex items-start gap-2.5 rounded-xl border border-warn/25 bg-warnsoft px-4 py-3 mb-4">
           <Icon name="shield" size={17} className="text-warn mt-0.5 shrink-0" />
-          <div className="text-[12.5px] text-ink leading-relaxed">{tn('jobs.waiting', awaiting.length)}</div>
+          <div className="text-[12.5px] text-ink leading-relaxed">{tn('jobs.waiting', awaitingCount)}</div>
         </div>
       )}
 
       <div className="space-y-3">
         {jobsQ.loading && Array.from({ length: 3 }).map((_, i) => <Skeleton key={i} className="h-32 w-full rounded-2xl" />)}
-        {!jobsQ.loading && list.length === 0 && (
-          <Card><EmptyState icon={tab === 'awaiting' ? 'approve' : 'flash'} title={tab === 'awaiting' ? t('jobs.queueClear') : t('djobs.empty')} msg={tab === 'awaiting' ? t('jobs.queueClearMsg') : t('jobs.emptyMsg')} /></Card>
+        {!jobsQ.loading && jobsQ.error && (
+          <Card>
+            <EmptyState icon="alert" title={t('dmon.loadFailed')} msg={jobsQ.error.message}
+              action={<Button variant="secondary" icon="refresh" onClick={jobsQ.refetch}>{t('action.retry')}</Button>} />
+          </Card>
         )}
-        {!jobsQ.loading && list.map((j) => {
-          if (j.batch_id) {
-            if (seenBatch.has(j.batch_id)) return null;
-            seenBatch.add(j.batch_id);
-            return <BatchCard key={'b-' + j.batch_id} jobs={byBatch[j.batch_id]} devMap={devMap} defaultOpen={tab === 'awaiting'} />;
-          }
-          return <JobCard key={j.id} job={j} device={devMap[j.agent_id]} defaultOpen={tab === 'awaiting' || focus === j.id} focused={focus === j.id} />;
-        })}
+        {!jobsQ.loading && !jobsQ.error && focusedJob && (
+          <JobCard key={'focus-' + focusedJob.id} job={focusedJob} device={devMap[focusedJob.agent_id]} defaultOpen focused />
+        )}
+        {!jobsQ.loading && !jobsQ.error && entries.length === 0 && !focusedJob && (
+          <Card>
+            {needle
+              ? <EmptyState icon="search" title={t('ui.noMatches')} msg={t('jobs.noMatch')} />
+              : <EmptyState icon={tab === 'awaiting' ? 'approve' : 'flash'} title={tab === 'awaiting' ? t('jobs.queueClear') : t('djobs.empty')} msg={tab === 'awaiting' ? t('jobs.queueClearMsg') : t('jobs.emptyMsg')} />}
+          </Card>
+        )}
+        {!jobsQ.loading && !jobsQ.error && entries.map((entry) => (
+          entry.kind === 'batch'
+            ? <BatchCard key={entry.key} jobs={entry.jobs} devMap={devMap} defaultOpen={tab === 'awaiting'} />
+            : <JobCard key={entry.key} job={entry.job} device={devMap[entry.job.agent_id]} defaultOpen={tab === 'awaiting' || focus === entry.job.id} focused={focus === entry.job.id} />
+        ))}
       </div>
+
+      {!jobsQ.loading && !jobsQ.error && total > 0 && (
+        <ListPager name="jobs" standalone pageSize={pageSize} onPageSize={onPageSize} info={info} onPage={onPage} />
+      )}
     </Page>
   );
 }
@@ -99,9 +211,9 @@ function JobCard({ job, device, defaultOpen, focused }) {
   };
 
   return (
-    <Card ref={ref} className={cx('overflow-hidden transition-all', isAwaiting && 'border-warn/30', focused && 'ring-2 ring-brand/40')}>
+    <Card ref={ref} className={cx('overflow-hidden transition-all', isAwaiting && !focused && 'border-warn/30', focused && 'border-transparent ring-2 ring-run/70')}>
       <div className="flex items-start gap-3 p-4">
-        <div className={cx('h-9 w-9 rounded-xl flex items-center justify-center shrink-0 border', ai ? 'bg-brandsoft border-brand/30 text-brandhi' : 'bg-elevated border-line text-muted')}>
+        <div className={cx('h-9 w-9 rounded-xl flex items-center justify-center shrink-0 border', ai ? 'bg-brandsoft border-brand/30 text-brandhi' : 'bg-raised border-line text-muted')}>
           <Icon name={ai ? 'sparkle' : 'terminal'} size={17} />
         </div>
         <div className="min-w-0 flex-1">
@@ -113,6 +225,7 @@ function JobCard({ job, device, defaultOpen, focused }) {
           <div className="text-[12px] text-faint mt-1 flex items-center gap-1.5 flex-wrap">
             <OsIcon os={device?.os} size={12} /><span className="text-muted">{device?.hostname || job.agent_id}</span>
             <span>·</span><span className="mono">{job.type === 'device_query' ? t('jobs.deviceQuery') : job.shell}</span>
+            {job.timeout_sec && (isAwaiting || job.timeout_sec !== 600) && <><span>·</span><span>{t('jobs.timeoutValue', { duration: fmtDuration(job.timeout_sec) })}</span></>}
             <span>·</span><span title={ai ? undefined : job.created_by}>{ai ? <span className="text-brandhi">{t('jobs.by', { who: t('jobs.aiAssistant') })}</span> : t('jobs.by', { who: jobCreator(job) })}</span>
             <span>·</span><span>{timeAgo(job.created_at)}</span>
             {job.approved_by && <><span>·</span><span className={job.autonomy ? 'text-brandhi' : undefined} title={job.approved_by}>{job.autonomy ? t('jobs.autonomyBasis', { basis: jobApprover(job) }) : t('jobs.approvedBy', { who: jobApprover(job) })}</span></>}
@@ -203,18 +316,19 @@ function BatchCard({ jobs, devMap, defaultOpen }) {
   return (
     <Card className={cx('overflow-hidden transition-all', isAwaiting && 'border-warn/30')}>
       <div className="flex items-start gap-3 p-4">
-        <div className={cx('h-9 w-9 rounded-xl flex items-center justify-center shrink-0 border', ai ? 'bg-brandsoft border-brand/30 text-brandhi' : 'bg-elevated border-line text-muted')}>
+        <div className={cx('h-9 w-9 rounded-xl flex items-center justify-center shrink-0 border', ai ? 'bg-brandsoft border-brand/30 text-brandhi' : 'bg-raised border-line text-muted')}>
           <Icon name="devices" size={17} />
         </div>
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2 flex-wrap">
             <span className="text-[14px] font-semibold text-ink">{head.description || t('jobs.bulkDeployment')}</span>
-            <span className="inline-flex items-center gap-1 rounded-md bg-elevated border border-line text-muted px-1.5 py-0.5 text-[10px] font-semibold">{t('jobs.bulkN', { devices: tn('bulk.devices', jobs.length) })}</span>
+            <span className="inline-flex items-center gap-1 rounded-md bg-raised border border-line text-muted px-1.5 py-0.5 text-[10px] font-semibold">{t('jobs.bulkN', { devices: tn('bulk.devices', jobs.length) })}</span>
             {ai && <span className="inline-flex items-center gap-1 rounded-md bg-brandsoft border border-brand/25 text-brandhi px-1.5 py-0.5 text-[10px] font-semibold">{t('jobs.aiProposed')}</span>}
             {destructive && isAwaiting && <span className="inline-flex items-center gap-1 rounded-md bg-badsoft border border-bad/25 text-bad px-1.5 py-0.5 text-[10px] font-semibold"><Icon name="alert" size={10} />{t('jobs.destructive')}</span>}
           </div>
           <div className="text-[12px] text-faint mt-1 flex items-center gap-1.5 flex-wrap">
             <span className="mono">{head.shell}</span><span>·</span>
+            {head.timeout_sec && (isAwaiting || head.timeout_sec !== 600) && <><span>{t('jobs.timeoutValue', { duration: fmtDuration(head.timeout_sec) })}</span><span>·</span></>}
             <span>{ai ? <span className="text-brandhi">{t('jobs.by', { who: t('jobs.aiAssistant') })}</span> : t('jobs.by', { who: jobCreator(head) })}</span><span>·</span>
             <span>{timeAgo(head.created_at)}</span>
             {Object.entries(counts).map(([s, n]) => <span key={s} className="inline-flex items-center gap-1"><span>·</span><StatusPill status={s} size="sm" /> {n}</span>)}
@@ -335,7 +449,12 @@ function AuditScreen() {
   const displayTarget = (e) => {
     const target = e.target;
     const d = e.detail || {};
-    const snap = d.hostname || d.host || d.name;
+    // Account entries (user.*) snapshot the account name, as "username" or (the
+    // address changes) "user": once the account is deleted it is the only name
+    // left. Elsewhere those fields are not the target, so only account entries
+    // read them.
+    const account = String(e.action || '').startsWith('user.') ? d.username || d.user : undefined;
+    const snap = d.hostname || d.host || d.name || account;
     const live2 = target && (devMap[target]?.hostname || userMap[target]);
     const byAgent = d.agent && devMap[d.agent]?.hostname;
     return snap || e.target_label || live2 || byAgent || target;
@@ -404,15 +523,20 @@ function AuditScreen() {
             {(facetsQ.data?.actions || []).map((a) => <option key={a} value={a}>{tEnum('audit.res', a)}</option>)}
           </Select>
         </Field>
-        <Field label={t('audit.targetId')} className="flex-1 min-w-[200px]"
-          hint={t('audit.targetIdHint')}>
-          <Input className="mono" value={targetF} onChange={onFilter(setTargetF)} placeholder="uuid…" /> {/* i18n-ignore: a format, not words */}
-        </Field>
-        {hasFilters && <Button variant="ghost" onClick={resetFilters}>{t('action.clear')}</Button>}
-        <Button variant="secondary" icon="download" onClick={exportCSV}
-          disabled={!total || exporting}>
-          {exporting ? t('audit.exporting') : t('audit.exportCsv', { n: total })}
-        </Button>
+        {/* Target ID and the buttons wrap as one group, so Export CSV stays to
+            the right of the field instead of dropping under the dates. The
+            hint is the input's tooltip: as a line under the input it made this
+            field taller than the others, which lifted its label and box. */}
+        <div className="flex flex-1 basis-[380px] min-w-0 items-end gap-2">
+          <Field label={t('audit.targetId')} className="flex-1 min-w-0">
+            <Input className="mono" value={targetF} onChange={onFilter(setTargetF)} placeholder="uuid…" title={t('audit.targetIdHint')} /> {/* i18n-ignore: a format, not words */}
+          </Field>
+          {hasFilters && <Button variant="ghost" className="shrink-0" onClick={resetFilters}>{t('action.clear')}</Button>}
+          <Button variant="secondary" icon="download" className="shrink-0" onClick={exportCSV}
+            disabled={!total || exporting}>
+            {exporting ? t('audit.exporting') : t('audit.exportCsv', { n: total })}
+          </Button>
+        </div>
       </div></Card>
 
       <Card className="overflow-hidden">
@@ -442,7 +566,7 @@ function AuditScreen() {
                   <td className="px-3 py-3 text-[13px] text-ink [overflow-wrap:anywhere]" title={e.actor}>{displayActor(e.actor)}</td>
                   <td className="px-3 py-3" title={e.action}><span className={cx('flex items-start gap-1.5 text-[12.5px]', m.c)}><Icon name={m.icon} size={13} className="shrink-0 mt-[3px]" /><span className="min-w-0">{window.auditActionLabel(e.action)}</span></span></td>
                   <td className="px-3 py-3 text-[12.5px] text-muted [overflow-wrap:anywhere]" title={e.target}>{displayTarget(e)}</td>
-                  <td className="px-4 py-3 text-[12px] text-faint [overflow-wrap:anywhere]">{window.auditDetailText(e.detail, [e.target, displayTarget(e)])}</td>
+                  <td className="px-4 py-3 text-[12px] text-faint [overflow-wrap:anywhere]"><AuditDetail text={window.auditDetailText(e.detail, [e.target, displayTarget(e)])} /></td>
                 </tr>
               );
             })}
@@ -468,6 +592,38 @@ function AuditScreen() {
         </div>
       )}
     </Page>
+  );
+}
+
+// The detail cell shows two lines. A long detail (a whole policy, a list of ids)
+// made its row many lines tall and pushed the others apart. The button appears
+// only when the text is actually cut at the current width, and the CSV export
+// always carries the full detail.
+function AuditDetail({ text }) {
+  const ref = useRef(null);
+  const [open, setOpen] = useState(false);
+  const [clipped, setClipped] = useState(false);
+  React.useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || open) return undefined;
+    const measure = () => setClipped(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [text, open]);
+  if (!text) return null;
+  return (
+    <>
+      <div ref={ref} className={open ? undefined : 'line-clamp-2'}>{text}</div>
+      {(clipped || open) && (
+        <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}
+          className="mt-1 text-[11.5px] font-medium text-brand hover:text-brandhi">
+          {open ? t('audit.collapseDetail') : t('audit.expandDetail')}
+        </button>
+      )}
+    </>
   );
 }
 
@@ -516,7 +672,7 @@ function JobVariables({ names, oneOff }) {
   return (
     <div className="rounded-lg border border-line bg-elevated/40 px-3 py-2 text-[12px]" data-job="variables">
       <div className="text-faint mb-1">{t('jobs.variables')}</div>
-      <div className="flex flex-wrap gap-1.5">{names.map((name) => <code key={name} className="rounded-md border border-line bg-elevated px-1.5 py-0.5 text-[11.5px] text-ink">{name}</code>)}</div>
+      <div className="flex flex-wrap gap-1.5">{names.map((name) => <code key={name} className="rounded-md border border-line bg-raised px-1.5 py-0.5 text-[11.5px] text-ink">{name}</code>)}</div>
       {oneOff && <div className="text-warn mt-1.5 flex items-start gap-1.5" data-job="one-off"><Icon name="alert" size={12} className="mt-0.5 shrink-0" />{t('jobs.variablesOneOff')}</div>}
       <div className="text-faint mt-1">{t('jobs.variablesHint')}</div>
     </div>

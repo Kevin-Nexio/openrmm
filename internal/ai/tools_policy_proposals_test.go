@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -215,13 +216,37 @@ func TestPolicyProposalTargetingIsValidatedBeforeWriting(t *testing.T) {
 		}
 	}
 	tooMany := make([]string, maxProposalExclusions+1)
-	if _, err := proposalExclusions(ctx, ToolContext{}, tooMany); err == nil || !strings.Contains(err.Error(), "at most") {
+	if _, err := proposalExclusions(ctx, ToolContext{}, tooMany, nil); err == nil || !strings.Contains(err.Error(), "at most") {
 		t.Fatalf("too many exclusions: %v", err)
 	}
-	if _, err := proposalExclusions(ctx, ToolContext{}, []string{"PC-01"}); err == nil || !strings.Contains(err.Error(), "not a device id") {
+	if _, err := proposalExclusions(ctx, ToolContext{}, []string{"PC-01"}, nil); err == nil || !strings.Contains(err.Error(), "not a device id") {
 		t.Fatalf("a hostname as exclusion: %v", err)
 	}
+	const id = "0b9d3a52-6a0e-4f3e-9a51-3f1c7d2e4a10"
+	half := make([]string, maxProposalExclusions)
+	if _, err := proposalExclusions(ctx, ToolContext{}, half, []proposedScope{{ScopeType: "site", ScopeID: id}}); err == nil || !strings.Contains(err.Error(), "at most") {
+		t.Fatalf("both lists count towards the limit: %v", err)
+	}
+	for name, tc := range map[string]struct {
+		in   proposedScope
+		want string
+	}{
+		"every device":  {proposedScope{ScopeType: "global"}, "client, site, group or agent"},
+		"unknown scope": {proposedScope{ScopeType: "department", ScopeID: id}, "client, site, group or agent"},
+		"no id":         {proposedScope{ScopeType: "site"}, "scope_id"},
+		"a name":        {proposedScope{ScopeType: "client", ScopeID: "Acme"}, "is not an id"},
+		"only servers":  {proposedScope{ScopeType: "site", ScopeID: id, Role: "server"}, "no os or role"},
+		"only Windows":  {proposedScope{ScopeType: "site", ScopeID: id, OS: "windows"}, "no os or role"},
+	} {
+		if _, err := proposalExclusions(ctx, ToolContext{}, nil, []proposedScope{tc.in}); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s as exception: %v, want an error with %q", name, err, tc.want)
+		}
+	}
 	for _, tool := range ToolsForPermissions(map[string]bool{models.PermPoliciesManage: true, models.PermPatchPoliciesManage: true}) {
+		switch tool.Function.Name {
+		case "propose_policy", "propose_patch_policy", "propose_policy_edit", "propose_patch_policy_edit":
+			assertExceptionSchema(t, tool)
+		}
 		if tool.Function.Name != "propose_policy" && tool.Function.Name != "propose_patch_policy" {
 			continue
 		}
@@ -230,6 +255,41 @@ func TestPolicyProposalTargetingIsValidatedBeforeWriting(t *testing.T) {
 			if !strings.Contains(schema, want) {
 				t.Errorf("%s schema lacks %s", tool.Function.Name, want)
 			}
+		}
+	}
+}
+
+// assertExceptionSchema checks that a proposal tool offers every scope an
+// exception can have, a department in a patch policy included, and no filter.
+func assertExceptionSchema(t *testing.T, tool Tool) {
+	t.Helper()
+	var schema struct {
+		Properties map[string]struct {
+			Items struct {
+				Properties map[string]struct {
+					Enum []string `json:"enum"`
+				} `json:"properties"`
+				Required             []string `json:"required"`
+				AdditionalProperties *bool    `json:"additionalProperties"`
+			} `json:"items"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(tool.Function.Parameters, &schema); err != nil {
+		t.Fatalf("%s: %v", tool.Function.Name, err)
+	}
+	lists := []string{"exclude_scopes"}
+	if strings.HasSuffix(tool.Function.Name, "_edit") {
+		lists = append(lists, "include_scopes")
+	}
+	for _, name := range lists {
+		items := schema.Properties[name].Items
+		if !slices.Equal(items.Properties["scope_type"].Enum, models.ExceptionScopes) || len(items.Properties) != 2 || len(items.Required) != 2 ||
+			items.AdditionalProperties == nil || *items.AdditionalProperties {
+			t.Errorf("%s: %s items = %+v", tool.Function.Name, name, items)
+		}
+		device := strings.TrimSuffix(name, "scopes") + "devices"
+		if _, ok := schema.Properties[device]; !ok {
+			t.Errorf("%s: %s is gone", tool.Function.Name, device)
 		}
 	}
 }

@@ -123,8 +123,8 @@ bus; migration safety must not be mistaken for HA support.
 ## Startup and migrations
 
 Before opening the HTTP listener, the server applies embedded forward migrations
-in one transaction under an advisory lock. History runs from `001_baseline` to
-`019_oidc_browser_handoff` today; names and SHA-256 checksums are immutable and
+in one transaction under an advisory lock. They are the numbered files in
+`internal/store/migrations`; names and SHA-256 checksums are immutable and
 the database history must be a contiguous prefix. See
 [03-database-schema](03-database-schema.md) and the production rollback runbook.
 

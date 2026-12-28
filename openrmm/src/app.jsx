@@ -4,8 +4,13 @@ const { useState: uS, useEffect: uE, useContext: uC, createContext: cCtx } = Rea
 // Apply the persisted theme at module load so every entry point matches the
 // user's choice — including the standalone remote tab (?dev=…), which renders
 // before the console's theme effect runs and would otherwise fall back to dark.
+// A browser set to block site data throws on every access to storage: the
+// choice then lasts as long as the page.
+function storedTheme() {
+  try { return localStorage.getItem('rmm-theme') || 'dark'; } catch (e) { return 'dark'; }
+}
 (function applyStoredTheme() {
-  const stored = localStorage.getItem('rmm-theme') || 'dark';
+  const stored = storedTheme();
   document.documentElement.classList.toggle('dark', stored === 'dark');
   document.documentElement.classList.toggle('light', stored !== 'dark');
 })();
@@ -13,6 +18,34 @@ const { useState: uS, useEffect: uE, useContext: uC, createContext: cCtx } = Rea
 const AUTH_KEY = 'rmm-ai-auth';
 const AuthCtx = cCtx(null);
 function useAuth() { return uC(AuthCtx); }
+
+const { tabNote, SIGNED_OUT_KEY, TAB_USER_KEY, VIEWER_KEY } = window.SessionShare;
+// An invitation link (/join#<token>) is opened by a guest, who has no account.
+const GUEST_PAGE = /\/join\/?$/.test(location.pathname);
+// Lets a new tab use the sign-in of one already open. The guest page neither
+// asks for a session nor hands one out.
+const sessionShare = GUEST_PAGE ? null : window.SessionShare.create({
+  scope: api.API_BASE,
+  current: () => api.currentSession(),
+  onSignOut: leaveSession,
+});
+function leaveSession(token) { if (api.dropSession(token)) tabNote.set(SIGNED_OUT_KEY, '1'); }
+// A tab that was on another page, asleep or closed may have missed the message:
+// it looks for itself when it loads, when it comes into view and when another
+// tab writes the mark.
+let resetOpen = false; // the password form of a reset link, which a reload would lose
+function leaveIfSignedOut() {
+  const token = api.currentSession()?.token;
+  let stored = null;
+  try { stored = JSON.parse(tabNote.get(AUTH_KEY))?.token; } catch (e) {}
+  // The Back button can show a page from before this tab signed in again.
+  if (stored && stored !== token) { if (!resetOpen) location.reload(); }
+  else if (token && api.signedOutHere(token)) leaveSession(token);
+}
+if (!GUEST_PAGE) {
+  leaveIfSignedOut();
+  for (const type of ['visibilitychange', 'pageshow', 'storage']) window.addEventListener(type, leaveIfSignedOut);
+}
 
 /* -------------------------------- Login ----------------------------------- */
 // People sign in as themselves: a password (with its second factor) or SSO.
@@ -39,10 +72,18 @@ function LoginScreen({ onAuthed, onForgot }) {
   // an SSO button that fails is worse than none.
   const [sso, setSso] = useState({ enabled: false, label: '', button: false });
 
+  const ssoAnswer = React.useRef(null);
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  // Asked once, and again only when there was no answer.
+  const askSso = () => ssoAnswer.current ||= Promise.race([api.ssoStatus(), wait(15000)]).then((r) => { if (r) setSso(r); else ssoAnswer.current = null; return r; });
+
   uE(() => {
-    let live = true;
-    api.ssoStatus().then((r) => { if (live) setSso(r || { enabled: false }); });
-    return () => { live = false; };
+    // Only a tab in view asks: a sign-out brings every open tab here at once, and
+    // together they would use up the few requests the server allows for signing in.
+    const inView = () => { if (document.visibilityState !== 'hidden') askSso(); };
+    inView();
+    document.addEventListener('visibilitychange', inView);
+    return () => document.removeEventListener('visibilitychange', inView);
   }, []);
 
   // The callback sends the browser back with the outcome in the fragment.
@@ -52,7 +93,7 @@ function LoginScreen({ onAuthed, onForgot }) {
     const hash = new URLSearchParams((location.hash || '').replace(/^#/, ''));
     const reason = hash.get('sso_error');
     if (!reason) return;
-    history.replaceState(null, '', location.pathname + location.search);
+    history.replaceState(null, '', location.href.split('#')[0]);
     setErr(t({
       sso_denied: 'auth.err.ssoDenied',
       sso_expired: 'auth.err.ssoExpired',
@@ -64,19 +105,20 @@ function LoginScreen({ onAuthed, onForgot }) {
     if (busy || !username.trim()) return;
     setBusy(true); setErr(null);
     try {
-      const method = sso.enabled ? await api.authMethod(username.trim()) : 'password';
+      // Someone can type faster than the server answers, but does not wait long.
+      const answer = await Promise.race([askSso(), wait(3000)]);
+      const method = answer?.enabled ? await api.authMethod(username.trim()) : 'password';
       if (method === 'sso') { setStep('sso'); api.ssoStart(location.pathname + location.search); return; }
       setStep('password');
     } finally { setBusy(false); }
   };
-  const anotherAccount = () => { setStep('who'); setPassword(''); setCode(''); setNeed2fa(false); setErr(null); };
+  const anotherAccount = () => { removeDeviceLink(window); tabNote.drop(DEVICE_LINK_KEY); setStep('who'); setPassword(''); setCode(''); setNeed2fa(false); setErr(null); };
 
   const doLogin = async () => {
     if (busy || !username.trim() || !password) return;
     setBusy(true); setErr(null);
     try {
       const res = await api.login(username.trim(), password, code.trim() || undefined);
-      sessionStorage.setItem(AUTH_KEY, JSON.stringify({ token: res.token, user: res.user, role: res.role, permissions: res.permissions || res.user?.permissions || [] }));
       onAuthed(res);
     } catch (e) {
       if (e.totpRequired) { setNeed2fa(true); setErr(t(code ? 'auth.err.badCode' : 'auth.err.needCode')); }
@@ -187,16 +229,23 @@ function ForgotPasswordScreen({ onBack }) {
   );
 }
 
-// ResetPasswordScreen consumes the token from ?reset=<token>.
+// ResetPasswordScreen consumes the token from ?reset=<token>. The server holds
+// the new password to the same rules as a new account's
+// (internal/api/api_password_reset.go), so the form lists them as you type,
+// with the checklist the user list and Change password use.
 function ResetPasswordScreen({ token, onDone }) {
+  const { passwordProblem, PasswordFieldLabel, PasswordRules } = window;
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [err, setErr] = useState(null);
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState(false);
-  const tooShort = password.length > 0 && password.length < 12;
+  const problem = passwordProblem(password);
+  // An empty field is not an error: the rules turn red or green only once
+  // something is typed, and the button stays off until they all pass.
+  const active = password.length > 0;
   const mismatch = confirm.length > 0 && password !== confirm;
-  const canSubmit = password.length >= 12 && password === confirm && !busy;
+  const canSubmit = !problem && password === confirm && !busy;
 
   const submit = async () => {
     if (!canSubmit) return;
@@ -218,11 +267,15 @@ function ResetPasswordScreen({ token, onDone }) {
         </div>
       ) : (
         <form className="mt-4 space-y-3" onSubmit={(e) => { e.preventDefault(); submit(); }}>
-          <Field label={t('auth.new.password')} hint={tooShort ? t('auth.new.tooShort') : undefined}>
-            <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="new-password" autoFocus className={tooShort ? 'border-bad' : ''} />
+          <Field label={<PasswordFieldLabel met={password.length > 0 && !problem}><span>{t('auth.new.password')}</span></PasswordFieldLabel>}>
+            <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="new-password" autoFocus
+              aria-invalid={!!problem && active} aria-describedby="reset-password-rules" />
+            <PasswordRules id="reset-password-rules" password={password} active={active} />
           </Field>
-          <Field label={t('auth.new.confirm')} hint={mismatch ? t('auth.new.mismatch') : undefined}>
-            <Input type="password" value={confirm} onChange={(e) => setConfirm(e.target.value)} autoComplete="new-password" className={mismatch ? 'border-bad' : ''} />
+          <Field label={t('auth.new.confirm')}>
+            <Input type="password" value={confirm} onChange={(e) => setConfirm(e.target.value)} autoComplete="new-password"
+              aria-invalid={mismatch} aria-describedby={mismatch ? 'reset-password-mismatch' : undefined} />
+            {mismatch && <div id="reset-password-mismatch" aria-live="polite" className="mt-1.5 flex items-center gap-1.5 text-[11.5px] text-bad"><Icon name="alert" size={12} className="shrink-0" /><span>{t('auth.new.mismatch')}</span></div>}
           </Field>
           {err && <div className="text-[12.5px] text-bad flex items-center gap-1.5"><Icon name="alert" size={13} />{err}</div>}
           <Button type="submit" variant="primary" size="lg" className="w-full" loading={busy} disabled={!canSubmit}>{t('auth.new.submit')}</Button>
@@ -331,9 +384,9 @@ const NAV = [
 
 function Sidebar({ route, navigate, mobileOpen, onClose }) {
   const { user, role, logout, can } = useAuth();
-  const jobsQ = useQuery(['nav-jobs', role], () => can('jobs.view') ? api.listJobs() : Promise.resolve({ jobs: [] }), { invalidateOn: ['jobs'], poll: can('jobs.view') ? 5000 : 0 });
+  const jobsQ = useQuery(['nav-jobs', role], () => can('jobs.view') ? api.listJobs({ status: 'awaiting_approval', limit: 1, counts: '0' }) : Promise.resolve({ jobs: [] }), { invalidateOn: ['jobs'], poll: can('jobs.view') ? 5000 : 0 });
   const alertsQ = useQuery(['nav-alerts', role], () => can('alerts.view') ? api.listAlerts() : Promise.resolve({ alerts: [] }), { invalidateOn: ['alerts'], poll: can('alerts.view') ? 8000 : 0 });
-  const awaiting = (jobsQ.data?.jobs || []).filter((j) => j.status === 'awaiting_approval').length;
+  const awaiting = jobsQ.data?.total ?? jobsQ.data?.counts?.awaiting ?? (jobsQ.data?.jobs || []).filter((j) => j.status === 'awaiting_approval').length;
   const openAlerts = alertsQ.data?.counts?.new ?? (alertsQ.data?.alerts || []).filter((a) => a.status === 'new').length;
   const badges = { jobs: awaiting, alerts: openAlerts };
 
@@ -388,7 +441,7 @@ function Sidebar({ route, navigate, mobileOpen, onClose }) {
             <div className="text-[12.5px] text-ink font-medium truncate">{user.username}</div>
             <div className="mt-0.5"><RoleBadge role={role} /></div>
           </div>
-          <Tip label={t('nav.signOut')}><button onClick={logout} className="text-faint hover:text-bad transition p-1"><Icon name="logout" size={16} /></button></Tip>
+          <Tip label={t('nav.signOut')}><button aria-label={t('nav.signOut')} onClick={logout} className="text-faint hover:text-bad transition p-1"><Icon name="logout" size={16} /></button></Tip>
         </div>
       </div>
     </aside>
@@ -412,7 +465,7 @@ function Topbar({ route, navigate, onToggleTheme, theme, onOpenNav }) {
     reports: t('title.reports'), patches: t('title.patches'), docker: t('title.docker'),
   };
   return (
-    <header className="h-14 shrink-0 border-b border-line bg-panel/70 backdrop-blur-sm flex items-center gap-3 px-3 sm:px-5">
+    <header className="h-14 shrink-0 border-b border-line bg-panel flex items-center gap-3 px-3 sm:px-5">
       <button aria-label={t('app.openNav')} onClick={onOpenNav} className="h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-line2 text-muted hover:text-ink md:hidden flex"><Icon name="menu" size={18} /></button>
       <div className="text-[14.5px] font-semibold text-ink tracking-tight whitespace-nowrap">{titles[route.name] || ''}</div>
       <div className="flex-1" />
@@ -421,8 +474,8 @@ function Topbar({ route, navigate, onToggleTheme, theme, onOpenNav }) {
         <span>{t('app.askAi')}</span>
         <Kbd>⌘K</Kbd>
       </button>}
-      <Tip label={theme === 'dark' ? t('app.lightMode') : t('app.darkMode')}>
-        <button onClick={onToggleTheme} className="h-9 w-9 flex items-center justify-center rounded-lg border border-line2 bg-elevated/60 hover:bg-elevated text-muted hover:text-ink transition">
+      <Tip place="bottom-end" label={theme === 'dark' ? t('app.lightMode') : t('app.darkMode')}>
+        <button onClick={onToggleTheme} aria-label={theme === 'dark' ? t('app.lightMode') : t('app.darkMode')} className="h-9 w-9 flex items-center justify-center rounded-lg border border-line2 bg-elevated/60 hover:bg-elevated text-muted hover:text-ink transition">
           <Icon name={theme === 'dark' ? 'sun' : 'moon'} size={16} />
         </button>
       </Tip>
@@ -474,17 +527,67 @@ function SupportBanner() {
   );
 }
 
+// Device IDs are UUIDs in the agents table. Keep URL input out of API paths
+// unless it has exactly that shape; the server remains responsible for scope.
+function validDeviceLink(value) {
+  return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+}
+
+const DEVICE_LINK_KEY = 'rmm-pending-device-link';
+
+function savePendingDeviceLink(browser) {
+  const params = new URLSearchParams(browser.location.search);
+  const id = params.get('device');
+  const accountLink = params.has('reset') || params.has('verify-email');
+  if (!accountLink && validDeviceLink(id)) {
+    // Full or blocked: the link is still in the address, which is enough without
+    // single sign-on.
+    try { browser.sessionStorage.setItem(DEVICE_LINK_KEY, id.toLowerCase()); } catch (e) {}
+    return;
+  }
+  // The provider's answer can come back without the link, after a refusal for
+  // one: keep the copy, so that signing in again still opens the device. Any
+  // other address starts over, so an abandoned link does not wait in the tab
+  // for whoever signs in next.
+  const hash = new URLSearchParams((browser.location.hash || '').replace(/^#/, ''));
+  if (!accountLink && !params.has('device') && (hash.has('sso_code') || hash.has('sso_error'))) return;
+  try { browser.sessionStorage.removeItem(DEVICE_LINK_KEY); } catch (e) {}
+}
+
+function deviceLinkRoute(search, pending) {
+  const params = new URLSearchParams(search);
+  // Account links win, even one whose token is missing.
+  const accountLink = params.has('reset') || params.has('verify-email');
+  const id = accountLink ? null : params.get('device') || pending;
+  return validDeviceLink(id) ? { name: 'devices', params: { deviceId: id.toLowerCase() } } : { name: 'dashboard', params: {} };
+}
+
+function removeDeviceLink(browser) {
+  const url = new URL(browser.location.href);
+  url.searchParams.delete('device');
+  // The whole address, not its path: a path that starts with "//" would be read
+  // as another host, which the browser refuses with an exception.
+  browser.history.replaceState(null, '', url.href);
+}
+
 function Shell() {
   const { can } = useAuth();
-  const [route, setRoute] = useState({ name: 'dashboard', params: {} });
-  const [theme, setTheme] = useState(() => localStorage.getItem('rmm-theme') || 'dark');
+  const [route, setRoute] = useState(() => deviceLinkRoute(location.search, tabNote.get(DEVICE_LINK_KEY)));
+  const [theme, setTheme] = useState(storedTheme);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const navigate = (name, params = {}) => { setRoute({ name, params }); setMobileNavOpen(false); };
 
   uE(() => {
+    if (route.name === 'devices' && route.params.deviceId) {
+      removeDeviceLink(window);
+      tabNote.drop(DEVICE_LINK_KEY);
+    }
+  }, []);
+
+  uE(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
     document.documentElement.classList.toggle('light', theme === 'light');
-    localStorage.setItem('rmm-theme', theme);
+    try { localStorage.setItem('rmm-theme', theme); } catch (e) {}
   }, [theme]);
 
   uE(() => {
@@ -522,26 +625,59 @@ function Shell() {
 }
 
 /* --------------------------------- Root ----------------------------------- */
-// Restore a tab's own session, or redeem a handoff bound by the server to
-// this browser. A token received from a URL is never a login credential.
-async function restoreConsoleAuth(transport, browser, authKey) {
-  const { location, history, sessionStorage } = browser;
+// The viewer in its own tab. When its session ends, here or from another tab,
+// the tab leaves for the console, which closes the remote session with it.
+function ViewerTab(props) {
+  const RV = window.RemoteViewer;
+  uE(() => {
+    const leave = () => { tabNote.drop(VIEWER_KEY); window.location.replace(window.__BASE_PATH__ || '/'); };
+    window.addEventListener('rmm-auth-expired', leave);
+    if (!api.currentSession()) leave(); // signed out while this tab was opening
+    return () => window.removeEventListener('rmm-auth-expired', leave);
+  }, []);
+  return <RV {...props} />;
+}
+
+// Restore a tab's own session, redeem a handoff bound by the server to this
+// browser, or take over the sign-in of another tab. A token received from a URL
+// is never a login credential. accountLink: the page was opened from a password
+// reset or an e-mail confirmation.
+async function restoreConsoleAuth(transport, browser, authKey, share, accountLink = false) {
+  const { location, history } = browser;
   const hash = new URLSearchParams((location.hash || '').replace(/^#/, ''));
   const code = hash.get('sso_code');
   if (hash.has('sso_code') || hash.has('sso_token')) {
-    history.replaceState(null, '', location.pathname + location.search);
+    history.replaceState(null, '', location.href.split('#')[0]);
   }
+  // Someone is signing in on this very tab: single sign-on came back, or an
+  // account link was followed. Unless that gives it a session, or it has its own,
+  // it must not end up as whoever is signed in elsewhere, not even after a
+  // reload. Noted before anything is awaited, and dropped once it is signed in.
+  const signingIn = accountLink || ['sso_code', 'sso_token', 'sso_error'].some((key) => hash.has(key));
+  if (share && signingIn) tabNote.set(SIGNED_OUT_KEY, '1');
   if (code) {
     try {
       const res = await transport.exchangeSSO(code);
-      sessionStorage.setItem(authKey, JSON.stringify(res));
+      try { browser.sessionStorage.setItem(authKey, JSON.stringify(res)); } catch (e) { /* Blocked or full. */ }
       return res;
     } catch (e) { /* Preserve this tab's session after an unsolicited handoff. */ }
   }
+  let own = null;
   try {
-    const a = JSON.parse(sessionStorage.getItem(authKey) || 'null');
-    return a?.token ? await transport.loginWithToken(a.token) : null;
-  } catch (e) { return null; }
+    own = JSON.parse(browser.sessionStorage.getItem(authKey) || 'null');
+    // Kept for the next reload too: a refused session is forgotten below.
+    if (own?.user?.id) tabNote.set(TAB_USER_KEY, own.user.id);
+    if (own?.token) return await transport.loginWithToken(own.token);
+  } catch (e) { /* No longer valid: another tab may hold one that is. */ }
+  // Unless it was signed out in another tab: then this one was too.
+  if (own?.token && transport.signedOutHere(own.token)) tabNote.set(SIGNED_OUT_KEY, '1');
+  if (!share || signingIn || tabNote.get(SIGNED_OUT_KEY)) return null;
+  for (const token of await share.ask(own?.user?.id || tabNote.get(TAB_USER_KEY))) {
+    if (share.hasEnded(token)) continue; // while the one before it was checked
+    // The server decides: it is asked who this is before anything opens.
+    try { return await transport.loginWithToken(token); } catch (e) { /* Try the next one. */ }
+  }
+  return null;
 }
 
 function App() {
@@ -552,22 +688,22 @@ function App() {
   // Standalone native-remote tab: ?dev=<id>&host=<name>&os=<os> renders just the
   // viewer, which brokers its own session and auto-reconnects (auth via sessionStorage).
   const params = new URLSearchParams(location.search);
-  // An invitation link (/join#<token>) is opened by someone with no account:
-  // no sign-in and no console, only the guest page (screens-devices.jsx).
-  if (/\/join\/?$/.test(location.pathname)) {
+  // No sign-in and no console for a guest, only their page (screens-devices.jsx).
+  if (GUEST_PAGE) {
     const GJ = window.GuestJoinScreen;
     const guestCtx = { user: null, role: null, permissions: [], logout: () => {}, can: () => false };
     return <AuthCtx.Provider value={guestCtx}><ToastProvider><GJ /></ToastProvider></AuthCtx.Provider>;
   }
+  // The viewer connects by itself, so only the console's own button opens it: an
+  // address from anywhere else must not start a session on a device.
   const remoteDev = params.get('dev');
-  if (remoteDev) {
-    const RV = window.RemoteViewer;
+  if (remoteDev && tabNote.get(VIEWER_KEY) === remoteDev) {
     let stored = null;
     try { stored = JSON.parse(sessionStorage.getItem(AUTH_KEY) || 'null'); } catch (e) {}
     const permissions = stored?.permissions || stored?.user?.permissions || DEFAULT_ROLE_PERMS[stored?.role] || [];
     const permissionSet = new Set(permissions);
     const ctx = { user: stored?.user || null, role: stored?.role || null, permissions, logout: () => {}, can: (key) => permissionSet.has(PERM_ALIASES[key] || key) };
-    return <AuthCtx.Provider value={ctx}><ToastProvider><RV deviceId={remoteDev} hostname={params.get('host') || 'remote'} os={params.get('os') || ''} onClose={() => window.close()} /></ToastProvider></AuthCtx.Provider>;
+    return <AuthCtx.Provider value={ctx}><ToastProvider><ViewerTab deviceId={remoteDev} hostname={params.get('host') || 'remote'} os={params.get('os') || ''} onClose={() => window.close()} /></ToastProvider></AuthCtx.Provider>;
   }
 
   const [auth, setAuth] = useState(undefined); // undefined=loading, null=logged out
@@ -575,35 +711,78 @@ function App() {
   // the token arrives in the URL with no session behind it.
   const [resetToken, setResetToken] = useState(() => params.get('reset') || '');
   const [verifyToken, setVerifyToken] = useState(() => params.get('verify-email') || '');
+  // Read before the effect below takes them out of the address.
+  const [accountLink] = useState(() => params.has('reset') || params.has('verify-email'));
   const [forgot, setForgot] = useState(false);
+
+  uE(() => { resetOpen = !!resetToken; }, [resetToken]);
+
+  // This tab is a console now, no longer the viewer it may have been opened as.
+  uE(() => { tabNote.drop(VIEWER_KEY); }, []);
 
   // Drop the token from the address bar once it is in state: it should not stay
   // in history, or be re-sent as a Referer when the page loads anything.
   uE(() => {
     if (!resetToken && !verifyToken) return;
+    tabNote.drop(DEVICE_LINK_KEY);
     const url = new URL(window.location.href);
     url.searchParams.delete('reset');
     url.searchParams.delete('verify-email');
+    // Account links take precedence even after their one-time token is consumed.
+    url.searchParams.delete('device');
     window.history.replaceState({}, '', url);
   }, []);
 
+  // Only while signed in: a stored session that turns out to be expired as the
+  // page opens leaves a device link in place for the sign-in that follows.
   uE(() => {
-    const expired = () => setAuth(null);
+    if (!auth) return;
+    const expired = () => { tabNote.drop(DEVICE_LINK_KEY); setAuth(null); };
     window.addEventListener('rmm-auth-expired', expired);
+    if (!api.currentSession()) expired(); // signed out while this screen was opening
     return () => window.removeEventListener('rmm-auth-expired', expired);
+  }, [!!auth]);
+
+  uE(() => {
+    savePendingDeviceLink(window);
   }, []);
 
   uE(() => {
-    restoreConsoleAuth(api, window, AUTH_KEY).then(setAuth);
+    // Too late if someone used an account link and signed in meanwhile.
+    const restored = (next) => setAuth((current) => (current === undefined ? next : current));
+    restoreConsoleAuth(api, window, AUTH_KEY, sessionShare, accountLink).then(restored, () => restored(null));
   }, []);
 
-  const logout = async () => { setAuth(undefined); await api.logout(); setAuth(null); };
+  uE(() => {
+    if (!auth || !api.currentSession()) return;
+    tabNote.drop(SIGNED_OUT_KEY);
+    if (auth.user?.id) tabNote.set(TAB_USER_KEY, auth.user.id);
+  }, [auth]);
+
+  // Every tab leaves at once: none of them waits for the server to answer.
+  const logout = () => {
+    tabNote.drop(DEVICE_LINK_KEY);
+    tabNote.set(SIGNED_OUT_KEY, '1');
+    sessionShare?.signedOut(api.currentSession()?.token);
+    api.logout();
+    setAuth(null);
+  };
+
+  // The sign-in page comes next, so this tab must not hold a session behind it.
+  // The other tabs keep theirs.
+  const leaveReset = () => {
+    api.dropSession(api.currentSession()?.token);
+    tabNote.drop(AUTH_KEY); // or one from after this form, which the Back button brought back
+    tabNote.set(SIGNED_OUT_KEY, '1');
+    setResetToken('');
+    setAuth(null);
+  };
 
   // A reset link wins over a live session: the person following it is proving
   // control of the mailbox precisely because they cannot get in the normal way,
   // and an already-signed-in tab must not swallow the link.
   if (resetToken) {
-    return <ToastProvider><ResetPasswordScreen token={resetToken} onDone={() => { setResetToken(''); setAuth(null); }} /></ToastProvider>;
+    return <ToastProvider><ResetPasswordScreen token={resetToken} onDone={leaveReset} /></ToastProvider>;
   }
   if (verifyToken) {
     return <ToastProvider><VerifyEmailScreen token={verifyToken} onDone={() => setVerifyToken('')} /></ToastProvider>;

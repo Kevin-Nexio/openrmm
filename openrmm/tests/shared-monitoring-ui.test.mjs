@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
 import { transformSync } from 'esbuild';
+import { scopeGlobals } from './scope-tree-helpers.mjs';
 
 // Checks and tasks apply to any number of policies and devices: the editors
 // edit that list as chips, a save sends only what changed, an editor opened
@@ -23,6 +24,7 @@ const plain = (x) => JSON.parse(JSON.stringify(x));
 function harness(code, apiImpl = {}) {
   const states = []; let cursor = 0; const calls = []; const toasts = [];
   const sandbox = {
+    ...scopeGlobals(),
     React: { createElement(type, props, ...children) { return typeof type === 'function' ? type({ ...props, children }) : { type, props: props || {}, children }; } },
     useState(initial) { const i = cursor++; if (!(i in states)) states[i] = typeof initial === 'function' ? initial() : initial; return [states[i], (v) => { states[i] = typeof v === 'function' ? v(states[i]) : v; }]; },
     useEffect() {},
@@ -49,15 +51,23 @@ function harness(code, apiImpl = {}) {
 const devMap = { 'dev-1': { id: 'dev-1', hostname: 'FILES-01', os: 'windows' }, 'dev-2': { id: 'dev-2', hostname: 'BACKUP-01', os: 'windows' } };
 const policies = [{ id: 'pol-files', name: 'File server' }, { id: 'pol-backup', name: 'Backup server' }];
 
-test('the attachments field shows each target as a chip, offers only the others, and says when it is shared or applies nowhere', () => {
+test('the attachments field shows each target as a chip, offers only the other policies, and says when it is shared or applies nowhere', () => {
   const ui = harness(definitions + editors);
   let value = [{ policy_id: 'pol-files' }];
   const render = () => ui.render('AttachmentsField', { value, onChange: (v) => { value = v; }, devMap, policies });
   let tree = render();
   const picker = ui.find(tree, (n) => n.type === 'Combobox')[0];
-  assert.deepEqual([...picker.props.options].map((o) => o.value), ['dev:dev-1', 'dev:dev-2', 'pol:pol-backup'], 'what it already applies to is not offered');
-  picker.props.onChange('dev:dev-2');
-  assert.deepEqual(plain(value), [{ policy_id: 'pol-files' }, { agent_id: 'dev-2' }]);
+  assert.deepEqual([...picker.props.options].map((o) => o.value), ['pol-backup'], 'what it already applies to is not offered');
+  // Devices are chosen in the tree of clients and sites, once it is opened.
+  assert.equal(ui.find(tree, (n) => n.type === 'ScopeTree').length, 0);
+  ui.find(tree, (n) => n.type === 'Button' && n.props['aria-expanded'] === false)[0].props.onClick();
+  const devicesTree = () => ui.find(render(), (n) => n.type === 'ScopeTree')[0].props;
+  assert.deepEqual(['client', 'site', 'group', 'agent'].filter((type) => devicesTree().pickable({ type })), ['agent']);
+  devicesTree().onChange(['agent:dev-1', 'agent:dev-2']);
+  assert.deepEqual(plain(value), [{ policy_id: 'pol-files' }, { agent_id: 'dev-1' }, { agent_id: 'dev-2' }]);
+  assert.deepEqual([...devicesTree().selected], ['agent:dev-1', 'agent:dev-2']);
+  devicesTree().onChange(['agent:dev-2']);
+  assert.deepEqual(plain(value), [{ policy_id: 'pol-files' }, { agent_id: 'dev-2' }], 'the policy stays');
   tree = render();
   assert.match(ui.text(tree), /attach\.sharedNote \{\\"n\\":2\}/);
   assert.match(ui.text(tree), /File server/);
@@ -87,7 +97,9 @@ test('saving an edit sends the check, then only the attachments that changed', a
   let tree = ui.render('CheckEditor', props);
   ui.find(tree, (n) => n.type === 'button' && n.props['aria-label'] === 'action.remove: Backup server')[0].props.onClick();
   tree = ui.render('CheckEditor', props);
-  ui.find(tree, (n) => n.type === 'Combobox' && n.props.placeholder === 'attach.add')[0].props.onChange('dev:dev-1');
+  ui.find(tree, (n) => n.type === 'Button' && n.props['aria-expanded'] === false)[0].props.onClick();
+  tree = ui.render('CheckEditor', props);
+  ui.find(tree, (n) => n.type === 'ScopeTree')[0].props.onChange(['agent:dev-1']);
   tree = ui.render('CheckEditor', props);
   await ui.find(tree, (n) => n.type === 'Button' && n.children.includes('checks.save'))[0].props.onClick();
   assert.deepEqual(ui.calls.map((c) => c[0]), ['updateCheck', 'detachCheck', 'attachCheck']);
@@ -137,9 +149,9 @@ test('the device page lists every way a check reaches the device', () => {
   assert.match(text({}), /dmon\.direct/);
 });
 
-test('a policy can include an existing check or task, never one awaiting review or already in it', () => {
+test('a policy can include an existing check or task, never one awaiting review, one that runs on check failure or one already in it', () => {
   const detail = slice(rmm2, 'function PolicyDetail(', '/* ============================ CLIENTS & SITES');
-  assert.match(detail, /const attachable = \(items\) => \(items \|\| \[\]\)\.filter\(\(x\) => !awaitingReview\(x\) && !\(x\.attachments \|\| \[\]\)\.some\(\(a\) => a\.policy_id === policy\.id\)\)/);
+  assert.match(detail, /const attachable = \(items\) => \(items \|\| \[\]\)\.filter\(\(x\) => !awaitingReview\(x\) && x\.schedule_kind !== 'on_check_failure' && !\(x\.attachments \|\| \[\]\)\.some\(\(a\) => a\.policy_id === policy\.id\)\)/);
   assert.match(detail, /api\.attachCheck\(id, \{ policy_id: policy\.id \}\)/);
   assert.match(detail, /api\.attachTask\(id, \{ policy_id: policy\.id \}\)/);
   assert.match(detail, /placeholder=\{t\('attach\.addExistingCheck'\)\}/);

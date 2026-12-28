@@ -33,8 +33,8 @@ const RUNTIME_ACTIONS = [
   'alert.ack', 'alert.resolve', 'alert.suppress', // api_monitoring.go: "alert." + action
   'alert.bulk.ack', 'alert.bulk.resolve', 'alert.bulk.suppress', // "alert.bulk." + in.Action
   'alert_rule.create', 'alert_rule.update', 'alert_rule.delete', // api_alert_rules.go: "alert_rule." + action
-  // api_edit_proposals.go: p.Kind + ".edit." + decision
-  ...['script', 'check', 'task', 'policy', 'patch_policy'].flatMap((k) => ['apply', 'reject', 'fail'].map((d) => k + '.edit.' + d)),
+  // api_edit_proposals.go: p.Kind + ".edit." + decision; ai/tools_edit_proposals.go: kind + ".edit.propose"
+  ...['script', 'check', 'task', 'policy', 'patch_policy'].flatMap((k) => ['apply', 'reject', 'fail', 'propose'].map((d) => k + '.edit.' + d)),
 ];
 
 test('every audit action the server records has a label in every language', async () => {
@@ -42,12 +42,17 @@ test('every audit action the server records has a label in every language', asyn
   const literal = '"([a-z0-9_]+(?:\\.[a-z0-9_]+)+)"';
   const calls = new RegExp(`(?:AddAudit|AddAuditAt|\\baudit|auditShare)\\([^,]+,\\s*[^,]+,\\s*${literal}`, 'g');
   const picked = new RegExp(`\\baction\\s*:?=\\s*${literal}`, 'g');
+  // Configuration changes (api_config_audit.go) and AI proposals (ai/tools_config.go).
+  const config = new RegExp(`\\bauditConfig\\([^,]+,\\s*${literal}`, 'g');
+  const proposal = new RegExp(`\\bauditProposal\\([^,]+,\\s*[^,]+,\\s*${literal}`, 'g');
   for (const file of await goFiles(path.join(root, '..', 'internal'))) {
     const src = await readFile(file, 'utf8');
     for (const m of src.matchAll(calls)) actions.add(m[1]);
     for (const m of src.matchAll(picked)) actions.add(m[1]);
+    for (const m of src.matchAll(config)) actions.add(m[1]);
+    for (const m of src.matchAll(proposal)) actions.add(m[1]);
   }
-  for (const a of ['job.propose', 'remote.share.redeem', 'remote.share.accept', 'user.disable']) {
+  for (const a of ['job.propose', 'remote.share.redeem', 'remote.share.accept', 'user.disable', 'check.create', 'device.update', 'script_variable.propose', 'device_operation.propose']) {
     assert.ok(actions.has(a), `the scan no longer finds ${a}; it is broken`);
   }
   assert.ok(actions.size > 40, `found only ${actions.size} audit actions; the scan is broken`);

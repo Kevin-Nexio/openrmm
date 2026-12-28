@@ -96,7 +96,12 @@ func (s *Store) LockConfigTarget(ctx context.Context, kind, id string, scoped bo
 		children = []string{"SELECT 1 FROM check_attachments WHERE check_id=$1 FOR UPDATE"}
 	case models.EditTask:
 		table, agentLinks, itemKey = "tasks", "task_attachments", "task_id"
-		children = []string{"SELECT 1 FROM task_attachments WHERE task_id=$1 FOR UPDATE"}
+		children = []string{
+			"SELECT 1 FROM task_attachments WHERE task_id=$1 FOR UPDATE",
+			"SELECT 1 FROM task_check_triggers WHERE task_id=$1 FOR UPDATE",
+			"SELECT id FROM checks WHERE id IN (SELECT check_id FROM task_check_triggers WHERE task_id=$1) ORDER BY id FOR SHARE",
+			"SELECT 1 FROM check_attachments WHERE check_id IN (SELECT check_id FROM task_check_triggers WHERE task_id=$1) FOR SHARE",
+		}
 	case models.EditPolicy:
 		table = "policies"
 		children = []string{
@@ -130,10 +135,46 @@ func (s *Store) LockConfigTarget(ctx context.Context, kind, id string, scoped bo
 			" WHERE "+itemKey+"=$1) ORDER BY id FOR SHARE", id); err != nil {
 			return err
 		}
+		if kind == models.EditTask {
+			if _, err := s.pool.Exec(ctx, `SELECT 1 FROM agents WHERE id IN (
+				SELECT ca.agent_id FROM check_attachments ca
+				JOIN task_check_triggers tr ON tr.check_id=ca.check_id
+				WHERE tr.task_id=$1 AND ca.agent_id IS NOT NULL
+			) ORDER BY id FOR SHARE`, id); err != nil {
+				return err
+			}
+		}
 	}
 	for _, query := range children {
 		if _, err := s.pool.Exec(ctx, query, id); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// LockTriggerChecks freezes the checks an on_check_failure task is about to
+// link to (plus their attachments and, for scoped callers, their direct
+// devices) inside an active config transaction so concurrent policy attaches,
+// check-type edits, or device moves cannot race authorization.
+func (s *Store) LockTriggerChecks(ctx context.Context, ids []string, scoped bool) error {
+	if err := s.requireConfigTransaction(); err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	if _, err := s.pool.Exec(ctx, `SELECT id FROM checks WHERE id::text = ANY($1::text[]) ORDER BY id FOR SHARE`, ids); err != nil {
+		return configLockError(err)
+	}
+	if _, err := s.pool.Exec(ctx, `SELECT 1 FROM check_attachments WHERE check_id::text = ANY($1::text[]) FOR SHARE`, ids); err != nil {
+		return configLockError(err)
+	}
+	if scoped {
+		if _, err := s.pool.Exec(ctx, `SELECT 1 FROM agents WHERE id IN (
+			SELECT agent_id FROM check_attachments WHERE check_id::text = ANY($1::text[]) AND agent_id IS NOT NULL
+		) ORDER BY id FOR SHARE`, ids); err != nil {
+			return configLockError(err)
 		}
 	}
 	return nil

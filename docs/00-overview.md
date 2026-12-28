@@ -28,7 +28,7 @@ just read-only device queries and scripts an administrator released in advance
 
 ## What is built (this repo)
 
-As of v0.13.0, verified end-to-end against PostgreSQL:
+As of v0.15.1, verified end-to-end against PostgreSQL:
 
 - Agent enrollment + persistent WebSocket + heartbeat + inventory.
 - Job lifecycle: propose → **human approval** → dispatch → result, fully audited.
@@ -73,8 +73,8 @@ As of v0.13.0, verified end-to-end against PostgreSQL:
   see [10-monitoring-policies](10-monitoring-policies.md#switching-a-policy-on-and-off).
 - **Policy targeting**: an assignment can be narrowed to one OS and/or one
   device role (workstation, server) or cover every device, and a policy or
-  patch policy can leave chosen devices out; each policy has its own on/off
-  switch — see [10-monitoring-policies](10-monitoring-policies.md#targeting-by-os-and-device-role-and-exceptions).
+  patch policy can leave out clients, sites, departments or devices; each policy
+  has its own on/off switch — see [10-monitoring-policies](10-monitoring-policies.md#targeting-by-os-and-device-role-and-exceptions).
 - **Script variables and secrets**: one library script reads per-client, site,
   department or device values at run time; secrets are encrypted, write-only
   in the API and masked in results — see [25-script-variables](25-script-variables.md).
@@ -92,7 +92,7 @@ As of v0.13.0, verified end-to-end against PostgreSQL:
 - **Patch management**: missing-patch inventory (Windows KBs, Linux advisories),
   a catalog with approval + classification and Pending/Approved/Declined lists,
   patch policies (maintenance windows, auto-approve, KB exclusions, OS/role
-  filters and device exceptions), reboot orchestration and a compliance report — all
+  filters and exceptions), reboot orchestration and a compliance report — all
   approval/scope/audit-gated. See [16-patch-management](16-patch-management.md).
 - React frontend (`openrmm/`) wired to the backend, translated into nine
   languages; cross-platform Go agent that **self-updates** from the server

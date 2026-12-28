@@ -8,7 +8,16 @@ are strict; compatibility modes are explicit rollout/lab choices.
 Normal CI verifies module checksums, builds/cross-builds release targets, tests
 Go code, validates installers and nginx/Compose configuration, and runs frontend
 tests/build. `make security-check` runs `go mod verify` plus blocking
-`govulncheck`; Dependabot covers Go modules, Docker images and GitHub Actions.
+`govulncheck`. CI and the release gates also run
+`npm audit --omit=dev --audit-level=high` on the console: its runtime packages
+ship inside the built bundle, where the Trivy scan of the frontend image cannot
+see them. CI, the release gates and the image build install npm packages with
+`--ignore-scripts`, so no package's install script runs there. Trivy runs from
+the image `.github/trivy/Dockerfile` pins by digest, and the workflow policy
+check (`.github/scripts/check-workflow-policy.py`) refuses any `docker run`
+image without a digest. Dependabot covers Go modules, Docker images (the Trivy
+image included), GitHub Actions, and the npm packages of the console and the
+docs site.
 
 The release workflow triggers on a semantic `v*` tag. It requires the tagged
 commit to be on `main`, runs race/vet/test/migration/installer/deployment/frontend
@@ -173,6 +182,38 @@ staging configuration.
 The bearer session is kept in `sessionStorage`, not `localStorage`; non-secret UI
 preferences still use `localStorage`. CSP reduces script injection exposure but
 does not make a bearer safe if same-origin script execution is compromised.
+
+A new console tab takes over the sign-in of one already open in the same browser
+profile, so a link opened from another system does not ask for the password and
+second factor again. The tabs talk over a `BroadcastChannel`, which only pages of
+the console's own origin can use, and the session is not written to disk. The new tab
+checks the session with the server before it opens anything. What follows from it:
+
+- The tabs share one server session. **Sign out** signs all of them out at once,
+  and a remote session open in a tab of its own ends with them. A tab that was
+  signed out stays so until someone signs in on it.
+- The browser remembers the last 50 sessions signed out in it, as short checksums
+  in `localStorage` that open nothing. A tab that was on another page, asleep or
+  closed at that moment asks for the password when it comes back, also when the
+  server could not be reached to end the session. In that case the session stays
+  valid on the server until it expires; disabling the account, or changing its
+  password, ends it. A browser whose storage is blocked, full or cleared does not
+  remember.
+- A tab never changes to another person by itself. When its session ends, it takes
+  over only a session of the same person. A refused single sign-on, a password
+  reset link and an e-mail confirmation link lead to the sign-in page.
+- Closing one tab no longer ends the access from that browser: the session lasts
+  while any of its tabs is open, or until it expires.
+- When tabs are signed in as different people, a new tab shows the sign-in page
+  instead of choosing one. A tab the browser put to sleep cannot answer, so this
+  is not certain: for a second account, use a private window or another browser
+  profile.
+- A script running on the console's origin could ask an open tab for its session.
+  Serve the console on an address of its own, never beside another application on
+  the same origin, also when `OPENRMM_BASE_PATH` is set. The guest page (`/join`)
+  neither asks for a session nor hands one out.
+- The address of the remote viewer (`/?dev=…`) connects only in a tab the console
+  opened. From anywhere else it opens the console.
 
 ## Credentials and relay
 
