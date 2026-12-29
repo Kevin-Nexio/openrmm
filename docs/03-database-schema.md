@@ -6,9 +6,21 @@ of the **current** schema for review/manual use; it is not replayed as the
 migration mechanism.
 
 `schema_migrations` records a contiguous version/name/SHA-256 checksum history.
-Current versions run from 1 `baseline` to 19 `oidc_browser_handoff`. Startup accepts
-only an exact prefix of the binary's history and rejects gaps, unknown versions,
-renames, or changed SQL. The migration transaction uses a PostgreSQL advisory
+The [migration list](../internal/store/migrations.go) for the server revision
+you are running gives the expected order, starting with version 1 (`baseline`).
+On the docs site, this link opens `main`, which may already have newer
+migrations. On GitHub, switch to the tag of your version, for example `v0.15.1`.
+To see the latest migration recorded in your OpenRMM schema, run this read-only
+query with that schema on the search path.
+
+```sql
+SELECT version, name FROM schema_migrations ORDER BY version DESC LIMIT 1;
+```
+
+The last row alone cannot confirm compatibility. At startup the server checks
+the full history against the migrations embedded in the binary. It accepts
+only an exact prefix and rejects gaps, unknown versions, renames or changed
+SQL. The migration transaction uses a PostgreSQL advisory
 lock. Migrations are forward-only: once a newer version is applied, an older
 binary can reject it, so rollback requires restoring the pre-upgrade database as
 well as the application. `rmm-server -migrate-only` applies them with the
