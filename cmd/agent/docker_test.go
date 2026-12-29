@@ -47,6 +47,36 @@ func TestDockerInspectTemplateRendersOnlyAllowedJSON(t *testing.T) {
 	}
 }
 
+// The CLI gives the template the raw JSON of each container: labels may be null,
+// and one of them may be megabytes of text that an image brought along.
+func TestDockerInspectTemplateLabels(t *testing.T) {
+	tmpl := template.Must(template.New("inspect").Option("missingkey=error").Funcs(template.FuncMap{"json": func(v any) string { b, _ := json.Marshal(v); return string(b) }}).Parse(dockerInspectProjection))
+	for _, c := range []struct{ name, labels, want string }{
+		{"null", `null`, ""},
+		{"none", `{}`, ""},
+		{"unrelated", `{"private":"x"}`, ""},
+		{"compose", `{"com.docker.compose.project":"shop","com.docker.compose.service":"shop"}`, "shop"},
+		{"longest", `{"com.docker.compose.project":"` + strings.Repeat("a", 255) + `","com.docker.compose.service":"` + strings.Repeat("a", 255) + `"}`, strings.Repeat("a", 255)},
+		{"oversized", `{"com.docker.compose.project":"` + strings.Repeat("a", 3<<20) + `","com.docker.compose.service":"` + strings.Repeat("a", 256) + `"}`, ""},
+	} {
+		var raw any
+		if err := json.Unmarshal([]byte(`{"Id":"`+dockerTestID+`","Name":"/web","RestartCount":0,"State":{"Status":"running","StartedAt":"2026-01-02T03:04:05Z"},"Config":{"Image":"web:v1","Labels":`+c.labels+`}}`), &raw); err != nil {
+			t.Fatal(err)
+		}
+		var output bytes.Buffer
+		if err := tmpl.Execute(&output, raw); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if output.Len() > 1024 {
+			t.Fatalf("%s: %d bytes for one container", c.name, output.Len())
+		}
+		got, missing, err := parseDockerContainers(output.Bytes(), []string{dockerTestID})
+		if err != nil || len(missing) != 0 || got[0].ComposeProject != c.want || got[0].ComposeService != c.want {
+			t.Fatalf("%s: %+v missing=%v %v", c.name, got, missing, err)
+		}
+	}
+}
+
 func TestDockerCollectionProjectionAndMetrics(t *testing.T) {
 	var calls [][]string
 	run := func(_ context.Context, args ...string) ([]byte, error) {

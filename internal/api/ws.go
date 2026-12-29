@@ -127,8 +127,8 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.detachAgentConnection(ctx, agentID, ch)
 	go s.writePump(conn, ch)
+	s.sendDockerConfig(ctx, agentID) // before the pending jobs can fill the queue
 	go s.jobs.DispatchPending(ctx, agentID)
-	s.sendDockerConfig(ctx, agentID)
 
 	conn.SetPongHandler(func(string) error {
 		conn.SetReadDeadline(time.Now().Add(90 * time.Second))

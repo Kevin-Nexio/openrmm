@@ -364,7 +364,7 @@ const server = createServer(async (req, res) => {
         if (url.searchParams.get('scope') && url.searchParams.get('id') !== 'client-north') return json(res, 200, { hosts: [], hosts_total: 0, containers: [], total: 0, limit: 100, offset: 0 });
         return json(res, 200, { hosts: [{ agent_id: 'dev-3', hostname: 'BETA-SRV', agent_status: 'online', status: 'unavailable', stale: true, error_code: 'engine_unavailable' }, dockerHost()], hosts_total: 201, containers: rows, total: rows.length, limit: 100, offset: 0 });
       }
-      if (pathname === '/api/devices/dev-1/docker') return json(res, 200, { ...dockerHost(), containers:dockerContainers() });
+      if (pathname === '/api/devices/dev-1/docker') return json(res, 200, remoteConfig.devices.docker_monitoring ? { ...dockerHost(), containers:dockerContainers() } : { agent_id: 'dev-1', status: 'unknown', stale: true });
       if (pathname === '/api/devices/dev-1' && req.method === 'GET') return json(res, 200, smokeDevice());
       if (pathname === '/api/devices/dev-1/role' && req.method === 'PUT') {
         if (!['', 'workstation', 'server'].includes(payload?.role)) return json(res, 400, { error: 'invalid role' });
@@ -1276,6 +1276,13 @@ async function dockerBrowserFlow() {
   if (!document.querySelector('[data-docker-collection="unavailable"]')) throw new Error('Device collection failure hidden');
   change(search(),'worker');
   await wait(()=>rows().length===1 && rows()[0].dataset.dockerName==='worker');
+  // Turned off somewhere else while the tab is open: the panel shows another one.
+  const shown = (label) => [...document.querySelectorAll('button.border-brand')].some(el=>el.textContent.trim()===label);
+  if (!shown('Docker')) throw new Error('The Docker tab is not the open one');
+  await window.api.updateConfig({ devices: { docker_monitoring: false } });
+  window.dataBus.emit('devices');
+  await wait(()=>shown('Inventory') && rows().length===0);
+  await window.api.updateConfig({ devices: { docker_monitoring: true } });
   (await wait(()=>button('Checks'))).click();
   (await wait(()=>button('New check'))).click();
   change(await wait(()=>[...document.querySelectorAll('select')].find(el=>[...el.options].some(o=>o.value==='dockercontainer'))),'dockercontainer');

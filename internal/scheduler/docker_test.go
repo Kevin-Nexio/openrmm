@@ -10,6 +10,7 @@ import (
 	"github.com/p1ngu/rmm/internal/hub"
 	"github.com/p1ngu/rmm/internal/models"
 	"github.com/p1ngu/rmm/internal/protocol"
+	"github.com/p1ngu/rmm/internal/store"
 	"github.com/p1ngu/rmm/internal/store/storetest"
 )
 
@@ -32,13 +33,20 @@ func TestDockerCapabilityDispatchAndAlertLifecycle(t *testing.T) {
 	}
 	ctx := context.Background()
 	st := storetest.NewSchema(t, "docker_checks", url)
+	monitoring := func(on string) {
+		t.Helper()
+		if err := st.UpsertAppSetting(ctx, store.DockerMonitoringSetting, on, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	monitoring("true")
 	live := hub.New()
 	s := New(st, live, nil, nil)
 	a, err := st.CreateAgent(ctx, "docker-agent", "linux", "amd64", "0.1.0", "hash", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := st.CreateCheck(ctx, &models.Check{Attachments: []models.Attachment{{AgentID: &a.ID}}, Type: models.CheckDockerContainer, Name: "Web health", Config: json.RawMessage(`{"container":"web","mode":"healthy"}`), IntervalSec: 30, TimeoutSec: 10, FailureCount: 2, RecoveryCount: 2, Enabled: true, CooldownSec: 300})
+	c, err := st.CreateCheck(ctx, &models.Check{Attachments: []models.Attachment{{AgentID: &a.ID}}, Type: models.CheckDockerContainer, Name: "Web health", Config: json.RawMessage(`{"container":"web","mode":"healthy"}`), IntervalSec: 30, TimeoutSec: 10, FailureCount: 2, RecoveryCount: 2, Enabled: true, CooldownSec: 300, TimeoutPolicy: models.TimeoutPolicyIgnore})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,9 +96,16 @@ func TestDockerCapabilityDispatchAndAlertLifecycle(t *testing.T) {
 		if err != nil || !created {
 			t.Fatalf("execution %v %v", created, err)
 		}
-		ack, err := s.OnCheckResult(ctx, a.ID, protocol.CheckResultMsg{CheckID: c.ID, ExecutionID: execution.ID, Success: success, Unknown: unknown, Output: "Docker observation"})
+		// An engine that hangs is unknown at the check's own timeout, too.
+		ack, err := s.OnCheckResult(ctx, a.ID, protocol.CheckResultMsg{CheckID: c.ID, ExecutionID: execution.ID, Success: success, Unknown: unknown, TimedOut: unknown, Output: "Docker observation"})
 		if err != nil || !ack {
 			t.Fatalf("result ack=%v err=%v", ack, err)
+		}
+	}
+	status := func(want string) {
+		t.Helper()
+		if state, err := st.GetCheckState(ctx, c.ID, a.ID); err != nil || state.Status != want {
+			t.Fatalf("state %+v %v, want %s", state, err, want)
 		}
 	}
 	alerts := func() []models.Alert {
@@ -115,6 +130,7 @@ func TestDockerCapabilityDispatchAndAlertLifecycle(t *testing.T) {
 		t.Fatal("first success recovered early")
 	}
 	report(false, true)
+	status(models.CheckUnknown)
 	if alerts()[0].Status == models.AlertResolved {
 		t.Fatal("unknown falsely recovered")
 	}
@@ -126,6 +142,23 @@ func TestDockerCapabilityDispatchAndAlertLifecycle(t *testing.T) {
 	if alerts()[0].Status != models.AlertResolved {
 		t.Fatal("two fresh successes did not recover")
 	}
+	status(models.CheckPassing)
+	// A run under way when monitoring is turned off says nothing any more.
+	monitoring("false")
+	report(false, false)
+	status(models.CheckUnknown)
+	report(true, false)
+	status(models.CheckUnknown)
+	monitoring("true")
+	// Nor does one that never answers, on a connection without Docker by then.
+	report(true, false)
+	status(models.CheckPassing)
+	if _, created, err := st.CreateCheckExecution(ctx, c.ID, a.ID, time.Now(), 10*time.Second); err != nil || !created {
+		t.Fatalf("execution %v %v", created, err)
+	}
+	live.SetDockerSupport(a.ID, newer, false)
+	s.evaluateTimedOutChecks(ctx, time.Now().Add(time.Hour))
+	status(models.CheckUnknown)
 	windows, err := st.CreateAgent(ctx, "windows", "windows", "amd64", "new", "hash", nil, nil)
 	if err != nil {
 		t.Fatal(err)

@@ -44,9 +44,10 @@ test('a device has a Docker tab once an engine was found there', () => {
 test('all nine locales provide Docker keys with identical placeholders', async () => {
   const entries = async locale => {
     const text = await readFile(new URL(`../src/locales/${locale}.jsx`,import.meta.url),'utf8');
-    return Object.fromEntries([...text.matchAll(/"((?:docker\.|check\.type\.dockercontainer|check\.cfg\.container|nav\.docker|title\.docker)[^"]*)":\s*("(?:[^"\\]|\\.)*")/g)].map(m=>[m[1],JSON.parse(m[2])]));
+    return Object.fromEntries([...text.matchAll(/["']((?:docker\.|check\.type\.dockercontainer|check\.cfg\.dockercontainer|cfg\.dockerMonitoring|nav\.docker|title\.docker)[^"']*)["']:\s*("(?:[^"\\]|\\.)*")/g)].map(m=>[m[1],JSON.parse(m[2])]));
   };
   const english = await entries('en'); assert.ok(Object.keys(english).length>50);
+  for(const key of ['check.cfg.dockercontainer','cfg.dockerMonitoring','cfg.dockerMonitoringHint']) assert.ok(english[key],key);
   for(const locale of ['de','es','ja','ko','ms','pt-BR','ru','zh-CN']) {
     const translated = await entries(locale); assert.deepEqual(Object.keys(translated).sort(),Object.keys(english).sort(),locale);
     for(const key of Object.keys(english)) assert.deepEqual(translated[key].match(/\{\w+\}/g)?.sort(),english[key].match(/\{\w+\}/g)?.sort(),locale+': '+key);

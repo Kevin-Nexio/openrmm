@@ -8,7 +8,7 @@ Docker monitoring is **off** until an administrator turns it on in **Users & Set
 
 - While it is off, no agent looks for Docker or reports anything about it, the server refuses such a report, and the console shows no Docker menu, tab or check type.
 - Turning it on asks the connected agents at once, and the others when they connect. No agent has to be restarted.
-- Turning it off stops the collection and deletes everything that was collected. Docker checks stay configured and become **Unknown**.
+- Turning it off stops the collection and deletes everything that was collected. Docker checks stay configured and become **Unknown**, on an offline device once it reconnects.
 
 Agents report only to this server. Neither the agent nor the server contacts a registry or any other address for this feature.
 
@@ -30,7 +30,7 @@ A container can be removed while a collection runs, as `docker run --rm` jobs ar
 
 For each container, the snapshot contains its full ID, name, image reference, state, health state, current CPU percentage, current memory usage and limit, restart count, start time, and the two Compose labels `com.docker.compose.project` and `com.docker.compose.service`. The CLI's inspect template projects only those metadata fields. Environment variables, commands, logs, mounts, health-check output and other labels are not collected or stored. A Compose label with anything other than letters, digits, `.`, `_` and `-`, or longer than 255 characters, is left out, because an image can set it to any text. Collection errors expose a fixed code, not raw CLI stderr.
 
-CPU can exceed 100% on multiple cores. Linux memory usage follows [`docker stats`](https://docs.docker.com/reference/cli/docker/container/stats/), including its subtraction of inactive cache. Values retain the precision supplied by the CLI. Stopped containers and running containers without a returned sample show **Not sampled**, not a fabricated zero. So do all of them when only the resource samples could not be read. A zero or absent memory limit is shown as unavailable. The restart count is the container's cumulative counter, not a restart rate or a permanent restart-loop alert.
+CPU can exceed 100% on multiple cores. Linux memory usage follows [`docker stats`](https://docs.docker.com/reference/cli/docker/container/stats/), including its subtraction of inactive cache. Values retain the precision supplied by the CLI. Stopped containers and running containers without a returned sample show **Not sampled**, not a fabricated zero. So do all of them when only the resource samples could not be read, and a zero or absent memory limit. The restart count is the container's cumulative counter, not a restart rate or a permanent restart-loop alert.
 
 The implementation uses [`docker inspect --type container --format`](https://docs.docker.com/reference/cli/docker/inspect/) and fixed argument arrays. Docker configuration precedence is described in the [CLI reference](https://docs.docker.com/reference/cli/docker/).
 

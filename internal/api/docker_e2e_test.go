@@ -3,7 +3,9 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -87,6 +89,13 @@ func TestDockerMonitoringSettingE2E(t *testing.T) {
 		t.Fatal("a report was kept while off, or its agent was not told to stop")
 	}
 
+	// Nor does saving something else write the switch: the value it read could
+	// undo what another administrator has just chosen.
+	config(f.admin, http.MethodPut, map[string]any{"devices": map[string]any{"macos_name": "hostname"}}, http.StatusOK)
+	if _, err := f.st.GetAppSetting(f.ctx, store.DockerMonitoringSetting); !errors.Is(err, store.ErrNotFound) || len(told()) != 0 {
+		t.Fatalf("an unrelated save wrote the switch: %v", err)
+	}
+
 	config(f.tech, http.MethodPut, set(true), http.StatusForbidden)
 	config(f.scoped, http.MethodPut, set(true), http.StatusForbidden)
 	if !config(f.admin, http.MethodPut, set(true), http.StatusOK) || !config(f.tech, http.MethodGet, nil, http.StatusOK) {
@@ -125,7 +134,7 @@ func TestDockerMonitoringSettingE2E(t *testing.T) {
 		t.Fatalf("%d changes in the audit log, want 2", changes)
 	}
 
-	// The administrator's browser leaves right after the setting is saved: the
+	// The administrator's browser leaves right after the switch is saved: the
 	// data is still deleted and the agent still told.
 	config(f.admin, http.MethodPut, set(true), http.StatusOK)
 	report()
@@ -133,17 +142,38 @@ func TestDockerMonitoringSettingE2E(t *testing.T) {
 	if stored() != 1 {
 		t.Fatal("a report was not kept after turning it on again")
 	}
-	if err := f.st.UpsertAppSetting(f.ctx, store.DockerMonitoringSetting, "false", false); err != nil {
-		t.Fatal(err)
-	}
-	gone, leave := context.WithCancel(f.ctx)
-	leave()
-	if err := s.applyDockerMonitoring(gone); err != nil {
-		t.Fatal(err)
+	body := strings.NewReader(`{"devices":{"macos_name":"hostname","docker_monitoring":false}}`)
+	r := httptest.NewRequest(http.MethodPut, "/api/config", body).WithContext(leavingContext{f.ctx, f.st})
+	r.Header.Set("Authorization", "Bearer "+f.admin)
+	f.handler.ServeHTTP(httptest.NewRecorder(), r)
+	if on, err := f.st.DockerMonitoringEnabled(f.ctx); err != nil || on {
+		t.Fatalf("the switch was not saved: %v %v", on, err)
 	}
 	if stored() != 0 || h.SupportsDocker(f.a1) || !reflect.DeepEqual(told(), []bool{false}) {
 		t.Fatal("an interrupted request left data, a capability or a collecting agent")
 	}
+}
+
+// leavingContext is canceled from the moment Docker monitoring is saved as off.
+type leavingContext struct {
+	context.Context
+	st *store.Store
+}
+
+func (c leavingContext) Err() error {
+	if on, err := c.st.DockerMonitoringEnabled(c.Context); err == nil && !on {
+		return context.Canceled
+	}
+	return c.Context.Err()
+}
+
+func (c leavingContext) Done() <-chan struct{} {
+	if c.Err() == nil {
+		return c.Context.Done()
+	}
+	done := make(chan struct{})
+	close(done)
+	return done
 }
 
 func TestDockerSnapshotScopedAPIAndConnectionLease(t *testing.T) {

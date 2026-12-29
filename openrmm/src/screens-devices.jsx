@@ -682,7 +682,7 @@ function DeviceRemoteApproval({ device, sites, clients, groups, canEdit, onUpdat
 function DeviceDetail({ id, onClose, navigate, sites, clients, initialTab }) {
   const { can } = useAuth();
   const toast = useToast();
-  const [tab, setTab] = useState(initialTab || 'inventory');
+  const [chosenTab, setTab] = useState(initialTab || 'inventory');
   useEffect(() => { setTab(initialTab || 'inventory'); }, [id, initialTab]);
   const devQ = useQuery([id, 'dev'], () => id ? api.getDevice(id) : Promise.resolve(null), { invalidateOn: ['devices'], poll: 15000 });
   const d = devQ.data;
@@ -697,6 +697,8 @@ function DeviceDetail({ id, onClose, navigate, sites, clients, initialTab }) {
   const dockerOn = d?.os === 'linux' && !!cfgQ.data?.devices?.docker_monitoring;
   const dockerQ = useQuery([id, 'docker-tab', dockerOn], () => (dockerOn ? api.getDeviceDocker(id) : Promise.resolve(null)), { invalidateOn: ['devices'], poll: dockerOn ? 60000 : 0 });
   const hasDocker = dockerOn && dockerQ.data?.agent_id === id && window.dockerFound(dockerQ.data);
+  // The tab can go away while it is open, when Docker monitoring is turned off.
+  const tab = chosenTab === 'docker' && !hasDocker ? 'inventory' : chosenTab;
   const capsQ = useQuery([id, 'remote-capabilities'], () => id ? api.getRemoteCapabilities(id) : Promise.resolve(null), { invalidateOn: ['devices'] });
   const nativeCaps = capsQ.data;
   const nativeUnavailable = nativeCaps?.capture === 'unavailable';
@@ -836,7 +838,7 @@ function DeviceDetail({ id, onClose, navigate, sites, clients, initialTab }) {
 
           <div className="flex-1 overflow-y-auto scroll-area p-5">
             {tab === 'inventory' && <InventoryView id={id} />}
-            {tab === 'docker' && hasDocker && <window.DeviceDocker key={id} id={id} />}
+            {tab === 'docker' && <window.DeviceDocker key={id} id={id} />}
             {tab === 'history' && can('devices.view') && window.DeviceHistory && <window.DeviceHistory device={d} navigate={navigate} onClose={onClose} />}
             {tab === 'jobs' && can('jobs.view') && <DeviceJobs id={id} navigate={navigate} onClose={onClose} />}
             {tab === 'checks' && can('checks.view') && <DeviceChecks id={id} navigate={navigate} onClose={onClose} />}

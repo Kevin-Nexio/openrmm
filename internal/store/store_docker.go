@@ -62,7 +62,7 @@ func (s *Store) RecordDockerSnapshot(ctx context.Context, id string, snapshot pr
 	}
 	tag, err := s.pool.Exec(ctx, `INSERT INTO docker_inventory(agent_id,status,error_code,containers,last_attempt_at,last_success_at)
  SELECT id,$2,$3,CASE WHEN $2='available' THEN $4::jsonb ELSE '[]'::jsonb END,now(),CASE WHEN $2='available' THEN now() END
- FROM agents WHERE id=$1 AND revoked_at IS NULL
+ FROM agents WHERE id=$1 AND revoked_at IS NULL AND lower(os)='linux'
  ON CONFLICT(agent_id) DO UPDATE SET status=EXCLUDED.status,error_code=EXCLUDED.error_code,last_attempt_at=now(),
  containers=CASE WHEN EXCLUDED.status IN ('available','unsupported') THEN EXCLUDED.containers ELSE docker_inventory.containers END,
  last_success_at=CASE EXCLUDED.status WHEN 'available' THEN now() WHEN 'unsupported' THEN NULL ELSE docker_inventory.last_success_at END`, id, snapshot.Status, snapshot.ErrorCode, data)

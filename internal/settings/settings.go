@@ -389,10 +389,6 @@ func Save(ctx context.Context, st *store.Store, cfg *config.Config, in SaveReque
 	if n := strings.TrimSpace(in.Devices.MacOSName); n != "" {
 		macOSName = n
 	}
-	dockerMonitoring := current.DockerMonitoring
-	if in.Devices.DockerMonitoring != nil {
-		dockerMonitoring = *in.Devices.DockerMonitoring
-	}
 	for _, op := range []struct{ key, value string }{
 		{KeyAIProvider, in.AI.Provider},
 		{KeyAIBaseURL, in.AI.BaseURL},
@@ -411,9 +407,15 @@ func Save(ctx context.Context, st *store.Store, cfg *config.Config, in SaveReque
 		{KeyAIAutonomyPaused, strconv.FormatBool(autonomyPaused)},
 		{KeyJobsAllowUnapproved, strconv.FormatBool(allowUnapproved)},
 		{KeyDevicesMacOSName, macOSName},
-		{KeyDevicesDockerMonitoring, strconv.FormatBool(dockerMonitoring)},
 	} {
 		if err := writePublic(op.key, op.value); err != nil {
+			return current, err
+		}
+	}
+	// Written only when the request carries it. The value read above may be older
+	// than another administrator's choice, and nobody would apply it.
+	if on := in.Devices.DockerMonitoring; on != nil {
+		if err := writePublic(KeyDevicesDockerMonitoring, strconv.FormatBool(*on)); err != nil {
 			return current, err
 		}
 	}

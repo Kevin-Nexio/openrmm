@@ -941,6 +941,12 @@ func (s *Server) updateConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Before anything else can end the request: the switch may be saved although
+	// a later setting was not. Saving again repeats what this left undone.
+	var dockerErr error
+	if in.Devices.DockerMonitoring != nil {
+		dockerErr = s.applyDockerMonitoring(r.Context())
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -983,12 +989,9 @@ func (s *Server) updateConfig(w http.ResponseWriter, r *http.Request) {
 			log.Printf("config: devices.macos_name=%s renamed %d Mac(s)", eff.MacOSNameSource, n)
 		}
 	}
-	// Likewise, saving again repeats what a failed or missed notice left undone.
-	if before.DockerMonitoring != eff.DockerMonitoring || in.Devices.DockerMonitoring != nil {
-		if err := s.applyDockerMonitoring(r.Context()); err != nil {
-			writeErr(w, http.StatusInternalServerError, "devices.docker_monitoring saved, but applying it failed (save again to retry): "+err.Error())
-			return
-		}
+	if dockerErr != nil {
+		writeErr(w, http.StatusInternalServerError, "devices.docker_monitoring saved, but applying it failed (save again to retry): "+dockerErr.Error())
+		return
 	}
 	s.getConfig(w, r)
 }

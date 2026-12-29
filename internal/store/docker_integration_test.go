@@ -37,6 +37,13 @@ func TestDockerSnapshotPersistenceAndPagination(t *testing.T) {
 	if err != nil || good.LastSuccessAt == nil || len(good.Containers) != 2 {
 		t.Fatalf("good: %+v %v", good, err)
 	}
+	w, err := s.CreateAgent(ctx, "windows-host", "windows", "amd64", "test", "hash-w", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.RecordDockerSnapshot(ctx, w.ID, report); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("a Windows device reported Linux containers: %v", err)
+	}
 	success := *good.LastSuccessAt
 	if err = s.RecordDockerSnapshot(ctx, a.ID, protocol.DockerSnapshot{Status: protocol.DockerUnavailable, ErrorCode: "engine_unavailable"}); err != nil {
 		t.Fatal(err)
