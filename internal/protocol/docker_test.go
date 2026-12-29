@@ -21,6 +21,11 @@ func TestDockerSnapshotBounds(t *testing.T) {
 		{"identity", func(s *DockerSnapshot) { s.Containers[0].ID = "--host=remote" }},
 		{"name", func(s *DockerSnapshot) { s.Containers[0].Name = "web;id" }},
 		{"label", func(s *DockerSnapshot) { s.Containers[0].ComposeService = "secret\x00" }},
+		{"reordered label", func(s *DockerSnapshot) { s.Containers[0].ComposeProject = "a\u202eb" }},
+		{"long label", func(s *DockerSnapshot) { s.Containers[0].ComposeProject = strings.Repeat("a", 256) }},
+		{"no image", func(s *DockerSnapshot) { s.Containers[0].Image = "" }},
+		{"invisible image", func(s *DockerSnapshot) { s.Containers[0].Image = "web\u200b:1" }},
+		{"long image", func(s *DockerSnapshot) { s.Containers[0].Image = strings.Repeat("a", 1025) }},
 		{"cpu", func(s *DockerSnapshot) { v := math.Inf(1); s.Containers[0].CPUPercent = &v }},
 		{"memory", func(s *DockerSnapshot) { v := int64(-1); s.Containers[0].MemoryUsedBytes = &v }},
 	}
@@ -33,8 +38,13 @@ func TestDockerSnapshotBounds(t *testing.T) {
 			}
 		})
 	}
-	if err := (DockerSnapshot{Status: DockerAvailable, Containers: []DockerContainer{valid}}).Validate(); err != nil {
-		t.Fatal(err)
+	named := valid
+	named.Image = "[2001:db8::1]:5000/Team/web_app:v1.2@sha256:" + strings.Repeat("a", 64)
+	named.ComposeProject, named.ComposeService = "_shop-2", "web.front_1"
+	for _, c := range []DockerContainer{valid, named} {
+		if err := (DockerSnapshot{Status: DockerAvailable, Containers: []DockerContainer{c}}).Validate(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := (DockerSnapshot{Status: DockerAvailable, Containers: []DockerContainer{}}).Validate(); err != nil {
 		t.Fatal(err)

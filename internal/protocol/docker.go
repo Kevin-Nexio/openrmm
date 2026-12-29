@@ -9,7 +9,6 @@ import (
 	"regexp"
 	"strings"
 	"time"
-	"unicode"
 )
 
 const (
@@ -57,11 +56,16 @@ type DockerContainer struct {
 var dockerID = regexp.MustCompile(`^[a-f0-9]{64}$`)
 var dockerName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,254}$`)
 
+// An image reference is ASCII without spaces, and so are the names Compose
+// writes in its labels. Invisible or reordered text never reaches the console.
+var dockerImage = regexp.MustCompile(`^[!-~]+$`)
+var dockerCompose = regexp.MustCompile(`^[a-zA-Z0-9_.-]{0,255}$`)
+
 func ValidDockerID(id string) bool { return dockerID.MatchString(id) }
 
-func dockerText(s string, max int) bool {
-	return len(s) <= max && !strings.ContainsFunc(s, unicode.IsControl)
-}
+// ValidDockerCompose reports whether a label holds what Compose writes in it.
+// Any image or container can set those labels to something else.
+func ValidDockerCompose(name string) bool { return dockerCompose.MatchString(name) }
 
 func (s DockerSnapshot) Validate() error {
 	switch s.Status {
@@ -86,7 +90,7 @@ func (s DockerSnapshot) Validate() error {
 	seen := map[string]bool{}
 	seenNames := map[string]bool{}
 	for _, c := range s.Containers {
-		if !ValidDockerID(c.ID) || seen[c.ID] || !dockerName.MatchString(c.Name) || seenNames[c.Name] || c.Image == "" || !dockerText(c.Image, 1024) || !dockerText(c.ComposeProject, 255) || !dockerText(c.ComposeService, 255) {
+		if !ValidDockerID(c.ID) || seen[c.ID] || !dockerName.MatchString(c.Name) || seenNames[c.Name] || len(c.Image) > 1024 || !dockerImage.MatchString(c.Image) || !ValidDockerCompose(c.ComposeProject) || !ValidDockerCompose(c.ComposeService) {
 			return fmt.Errorf("invalid Docker container identity")
 		}
 		seen[c.ID] = true

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"reflect"
@@ -122,6 +123,26 @@ func TestDockerMonitoringSettingE2E(t *testing.T) {
 	}
 	if changes != 2 {
 		t.Fatalf("%d changes in the audit log, want 2", changes)
+	}
+
+	// The administrator's browser leaves right after the setting is saved: the
+	// data is still deleted and the agent still told.
+	config(f.admin, http.MethodPut, set(true), http.StatusOK)
+	report()
+	told()
+	if stored() != 1 {
+		t.Fatal("a report was not kept after turning it on again")
+	}
+	if err := f.st.UpsertAppSetting(f.ctx, store.DockerMonitoringSetting, "false", false); err != nil {
+		t.Fatal(err)
+	}
+	gone, leave := context.WithCancel(f.ctx)
+	leave()
+	if err := s.applyDockerMonitoring(gone); err != nil {
+		t.Fatal(err)
+	}
+	if stored() != 0 || h.SupportsDocker(f.a1) || !reflect.DeepEqual(told(), []bool{false}) {
+		t.Fatal("an interrupted request left data, a capability or a collecting agent")
 	}
 }
 

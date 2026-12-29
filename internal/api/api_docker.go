@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/go-chi/chi/v5"
@@ -59,8 +60,11 @@ func (s *Server) recordDockerSnapshot(ctx context.Context, agentID string, ch ch
 }
 
 // applyDockerMonitoring makes every connected agent follow the saved setting.
-// Turning it off also deletes what the agents had reported.
+// Turning it off also deletes what the agents had reported. The setting is saved
+// by now, so this runs to its end even if the administrator's request does not.
 func (s *Server) applyDockerMonitoring(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
 	s.dockerMu.Lock()
 	defer s.dockerMu.Unlock()
 	enabled, err := s.store.DockerMonitoringEnabled(ctx)

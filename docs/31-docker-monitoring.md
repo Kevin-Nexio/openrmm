@@ -28,7 +28,7 @@ A separate collector runs as soon as the server asks for it and then every 60 se
 
 A container can be removed while a collection runs, as `docker run --rm` jobs are on a build host. The collection is then repeated once, and if containers vanish again the others are reported. A container that still exists but cannot be read fails the collection. A device without Docker says so once per connection instead of every minute.
 
-For each container, the snapshot contains its full ID, name, image reference, state, health state, current CPU percentage, current memory usage and limit, restart count, start time, and the two Compose labels `com.docker.compose.project` and `com.docker.compose.service`. The CLI's inspect template projects only those metadata fields. Environment variables, commands, logs, mounts, health-check output and other labels are not collected or stored. Collection errors expose a fixed code, not raw CLI stderr.
+For each container, the snapshot contains its full ID, name, image reference, state, health state, current CPU percentage, current memory usage and limit, restart count, start time, and the two Compose labels `com.docker.compose.project` and `com.docker.compose.service`. The CLI's inspect template projects only those metadata fields. Environment variables, commands, logs, mounts, health-check output and other labels are not collected or stored. A Compose label with anything other than letters, digits, `.`, `_` and `-`, or longer than 255 characters, is left out, because an image can set it to any text. Collection errors expose a fixed code, not raw CLI stderr.
 
 CPU can exceed 100% on multiple cores. Linux memory usage follows [`docker stats`](https://docs.docker.com/reference/cli/docker/container/stats/), including its subtraction of inactive cache. Values retain the precision supplied by the CLI. Stopped containers and running containers without a returned sample show **Not sampled**, not a fabricated zero. So do all of them when only the resource samples could not be read. A zero or absent memory limit is shown as unavailable. The restart count is the container's cumulative counter, not a restart rate or a permanent restart-loop alert.
 
@@ -67,7 +67,7 @@ The server dispatches this check only after the current agent connection has rep
 
 ## Tests
 
-The ordinary Go tests work without Docker installed. The switch, containers that vanish during a collection, protocol, command bounds, projection rendering, unit parsing, fresh check observations, connection capabilities, database retention, scoped APIs and failure/recovery behavior have dedicated tests. Frontend tests cover filtering, missing metrics, polling races, denied access and all nine locales. The Chrome smoke suite exercises fleet filters, errors, stale device inventory turning the switch on, choosing a client in the tree and creating a healthy-mode check.
+The ordinary Go tests work without Docker installed. The switch, containers that vanish during a collection, protocol, command bounds, projection rendering, unit parsing, fresh check observations, connection capabilities, database retention, scoped APIs and failure/recovery behavior have dedicated tests. Frontend tests cover filtering, missing metrics, polling races, denied access and all nine locales. The Chrome smoke suite exercises fleet filters, errors, stale device inventory, turning the switch on, choosing a client in the tree and creating a healthy-mode check.
 
 An explicit opt-in Linux integration test uses the local Docker socket and a cached `alpine:latest` image:
 

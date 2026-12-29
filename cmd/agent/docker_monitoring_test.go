@@ -253,3 +253,30 @@ func TestDockerMonitoringFollowsTheServer(t *testing.T) {
 	}
 	nothingQueued(t, a)
 }
+
+// An image can bring any text in the Compose labels. It is left out, and the
+// container and its neighbours stay in the inventory.
+func TestDockerIgnoresLabelsComposeDidNotWrite(t *testing.T) {
+	odd, plain := dockerFakeID("a"), dockerFakeID("b")
+	for _, label := range []string{"a\nb", "a\u202eb", "a b", strings.Repeat("x", 256)} {
+		quoted, _ := json.Marshal(label)
+		row := func(id, project, service string) string {
+			return `{"id":"` + id + `","name":"/c-` + id[:1] + `","image":"job","state":"exited","health":"none","restart_count":0,"compose_project":` + project + `,"compose_service":` + service + "}\n"
+		}
+		got := collectDockerWith(context.Background(), func(_ context.Context, args ...string) ([]byte, error) {
+			if args[0] == "container" {
+				return []byte(odd + "\n" + plain), nil
+			}
+			return []byte(row(odd, string(quoted), string(quoted)) + row(plain, `"shop"`, `"web"`)), nil
+		})
+		if got.Status != protocol.DockerAvailable || len(got.Containers) != 2 {
+			t.Fatalf("%q cost the inventory: %+v", label, got)
+		}
+		if c := got.Containers[0]; c.ComposeProject != "" || c.ComposeService != "" {
+			t.Fatalf("%q was reported: %+v", label, c)
+		}
+		if c := got.Containers[1]; c.ComposeProject != "shop" || c.ComposeService != "web" {
+			t.Fatalf("a real label was lost: %+v", c)
+		}
+	}
+}

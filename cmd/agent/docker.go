@@ -173,6 +173,14 @@ func parseDockerContainers(out []byte, ids []string) ([]protocol.DockerContainer
 		}
 		delete(missing, c.ID)
 		c.Name = strings.TrimPrefix(c.Name, "/")
+		// Labels are free text that an image can bring along. One that Compose
+		// did not write is left out; it must not cost the whole inventory.
+		if !protocol.ValidDockerCompose(c.ComposeProject) {
+			c.ComposeProject = ""
+		}
+		if !protocol.ValidDockerCompose(c.ComposeService) {
+			c.ComposeService = ""
+		}
 		if c.StartedAt != nil && c.StartedAt.IsZero() {
 			c.StartedAt = nil
 		}
